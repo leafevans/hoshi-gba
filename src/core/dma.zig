@@ -70,6 +70,18 @@ pub const Dma = struct {
         }
     }
 
+    pub fn triggerTiming(self: *Dma, timing: u2) void {
+        for (&self.channels, 0..) |*ch, idx| {
+            if (ch.enabled() and ch.startTiming() == timing) {
+                ch.internal_count = if (ch.count == 0)
+                    (if (idx == 3) @as(u32, 0x1_0000) else 0x4000)
+                else
+                    ch.count;
+                ch.pending = true;
+            }
+        }
+    }
+
     /// Execute any pending DMA transfers (highest priority channel 0..3 first).
     /// Returns the newly raised IRQ mask (bits 8-11).
     pub fn runPending(self: *Dma, bus: anytype) !u16 {

@@ -55,12 +55,13 @@ pub const Emulator = struct {
                 self.fault = .{ .pc = pc, .instruction = self.cpu.instruction };
                 return err;
             };
+            self.bus.irq_flags |= self.bus.timers.advance(cycles);
+            const wrapped = self.video.advance(&self.bus, cycles);
             self.bus.irq_flags |= self.bus.dma.runPending(&self.bus) catch |err| {
                 self.fault = .{ .pc = pc, .instruction = self.cpu.instruction };
                 return err;
             };
-            self.bus.irq_flags |= self.bus.timers.advance(cycles);
-            if (self.video.advance(&self.bus, cycles)) break;
+            if (wrapped) break;
         }
         self.video.capture(&self.bus);
     }
