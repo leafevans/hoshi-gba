@@ -86,6 +86,7 @@ pub const Video = struct {
             if (bus.dispcnt & (@as(u16, 0x0100) << @intCast(bg)) == 0) continue;
             self.renderBackground(bus, @intCast(bg), line, pixels, &priority);
         }
+        if (bus.dispcnt & 0x1000 != 0) renderObjects(bus, line, pixels, &priority);
     }
 
     fn renderBackground(self: *Video, bus: *const Bus, bg: u2, line: usize, pixels: []u16, priority: *[screen_width]u8) void {
@@ -121,6 +122,7 @@ pub const Video = struct {
             } else blk: {
                 const byte = bus.vram[char_base + tile * 32 + py * 4 + px / 2];
                 const nibble = if (px & 1 == 0) byte & 0x0f else byte >> 4;
+                if (nibble == 0) continue;
                 break :blk (@as(u16, entry >> 12) & 0x0f) * 16 + nibble;
             };
             if (index == 0) continue;
@@ -129,6 +131,53 @@ pub const Video = struct {
         }
     }
 };
+
+fn renderObjects(bus: *const Bus, line: usize, pixels: []u16, bg_priority: *const [screen_width]u8) void {
+    const dimensions = [3][4][2]u32{
+        .{ .{ 8, 8 }, .{ 16, 16 }, .{ 32, 32 }, .{ 64, 64 } },
+        .{ .{ 16, 8 }, .{ 32, 8 }, .{ 32, 16 }, .{ 64, 32 } },
+        .{ .{ 8, 16 }, .{ 8, 32 }, .{ 16, 32 }, .{ 32, 64 } },
+    };
+    var obj_priority: [screen_width]u8 = @splat(4);
+    const linear = bus.dispcnt & 0x0040 != 0;
+    for (0..128) |slot| {
+        const offset: u32 = @intCast(slot * 8);
+        const attr0 = readHalf(&bus.oam, offset);
+        // Skip affine, disabled, and non-normal objects.
+        if (attr0 & 0x0f00 != 0) continue;
+        const shape = attr0 >> 14;
+        if (shape == 3) continue;
+        const attr1 = readHalf(&bus.oam, offset + 2);
+        const width, const height = dimensions[shape][attr1 >> 14];
+        const y: u8 = @as(u8, @intCast(line)) -% @as(u8, @truncate(attr0));
+        if (y >= height) continue;
+        const attr2 = readHalf(&bus.oam, offset + 4);
+        const priority: u8 = @intCast((attr2 >> 10) & 3);
+        const eight_bpp = attr0 & 0x2000 != 0;
+        const units: u32 = if (eight_bpp) 2 else 1;
+        const tile_base: u32 = (attr2 & 0x03ff) & ~(if (linear) @as(u32, 0) else units - 1);
+        const py: u32 = if (attr1 & 0x2000 != 0) height - 1 - y else y;
+        const origin: u9 = @truncate(attr1);
+        for (0..width) |local_x| {
+            const x = origin +% @as(u9, @intCast(local_x));
+            // OBJ is above BG on ties; earlier OAM entries win OBJ ties.
+            if (x >= screen_width or priority > bg_priority[x] or priority >= obj_priority[x]) continue;
+            const px: u32 = if (attr1 & 0x1000 != 0) width - 1 - @as(u32, @intCast(local_x)) else @intCast(local_x);
+            const tile_x = (px / 8) * units;
+            const tile = if (linear)
+                tile_base + (py / 8) * (width / 8) * units + tile_x
+            else
+                (tile_base & ~@as(u32, 31)) + (py / 8) * 32 + ((tile_base + tile_x) & 31);
+            const row_offset = ((tile & 1023) * 32) + (py & 7) * 4 * units;
+            const byte = bus.vram[0x10000 + row_offset + (px & 7) * units / 2];
+            const index = if (eight_bpp) byte else if (px & 1 == 0) byte & 15 else byte >> 4;
+            if (index == 0) continue;
+            const bank: u16 = if (eight_bpp) 0 else (attr2 >> 12) * 16;
+            pixels[x] = paletteColor(bus, 256 + bank + index);
+            obj_priority[x] = priority;
+        }
+    }
+}
 
 fn readHalf(bytes: []const u8, offset: u32) u16 {
     return std.mem.readInt(u16, bytes[offset..][0..2], .little);
@@ -300,6 +349,51 @@ test "Mode 0 layers backgrounds by priority and breaks ties on BG number" {
     try bus.write(u16, 0x0400_0008, 0x0100); // BG0 now also priority 0
     _ = video.advance(&bus, cycles_per_line);
     try std.testing.expectEqual(@as(u16, 0x001f), video.frame[screen_width]); // Lower BG wins the tie
+}
+
+test "Mode 0 OBJ uses its own palette and composites with BG and OAM priority" {
+    var bus: Bus = .{ .rom = &.{} };
+    var video: Video = .{};
+    try bus.write(u16, 0x0400_0000, 0x1100); // BG0 and OBJ
+    try bus.write(u16, 0x0400_0008, 0x0101);
+    try bus.write(u16, 0x0500_0002, 0x7c00);
+    try bus.write(u16, 0x0600_0000, 0x1111);
+    try bus.write(u16, 0x0500_0200 + 17 * 2, 0x001f);
+    try bus.write(u16, 0x0500_0200 + 2 * 2, 0x03e0);
+    try bus.write(u16, 0x0601_0000, 0x0010); // Transparent x=0; red x=1.
+    try bus.write(u16, 0x0601_0020, 0x0222);
+    try bus.write(u16, 0x0700_0004, 0x1400); // OBJ0: bank 1, priority 1
+    try bus.write(u16, 0x0700_000c, 0x0401); // OBJ1: tile 1, priority 1
+    for (2..128) |slot| {
+        // Zero-filled OAM entries are enabled sprites, not empty slots.
+        try bus.write(u16, 0x0700_0000 + @as(u32, @intCast(slot * 8)), 0x0200);
+    }
+    _ = video.advance(&bus, hblank_start);
+    try std.testing.expectEqualSlices(u16, &.{ 0x03e0, 0x001f, 0x03e0, 0x7c00 }, video.frame[0..4]);
+
+    try bus.write(u16, 0x0400_0008, 0x0100); // BG0 now in front.
+    try bus.write(u16, 0x0600_0004, 0x1111);
+    try bus.write(u16, 0x0601_0004, 0x0010);
+    _ = video.advance(&bus, cycles_per_line);
+    try std.testing.expectEqual(@as(u16, 0x7c00), video.frame[screen_width + 1]);
+}
+
+test "Mode 0 8bpp OBJ selects the correct tile row for both mappings" {
+    var bus: Bus = .{ .rom = &.{} };
+    var video: Video = .{};
+    try bus.write(u16, 0x0400_0000, 0x1000);
+    try bus.write(u16, 0x0700_0000, 0x20f8); // y=-8, 8bpp
+    try bus.write(u16, 0x0700_0002, 0x51ff); // x=-1, H-flip, 16x16
+    try bus.write(u16, 0x0700_0004, 1); // 8bpp aligns tile number down.
+    try bus.write(u16, 0x0500_0202, 0x001f);
+    try bus.write(u16, 0x0500_0204, 0x03e0);
+    try bus.write(u16, 0x0601_0446, 1); // 2D: tile 34, row 0, column 6
+    try bus.write(u16, 0x0601_00ee, 2); // 1D: tile 7, row 1, column 6
+    _ = video.advance(&bus, hblank_start);
+    try std.testing.expectEqual(@as(u16, 0x001f), video.frame[0]);
+    try bus.write(u16, 0x0400_0000, 0x1040);
+    _ = video.advance(&bus, cycles_per_line);
+    try std.testing.expectEqual(@as(u16, 0x03e0), video.frame[screen_width]);
 }
 
 test "VBlank transition triggers VBlank DMA" {
