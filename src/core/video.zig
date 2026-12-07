@@ -79,17 +79,18 @@ pub const Video = struct {
     fn renderText(self: *Video, bus: *const Bus, line: usize, pixels: []u16) void {
         @memset(pixels, paletteColor(bus, 0));
         var priority: [screen_width]u8 = @splat(4);
+        var targets: [screen_width]u3 = @splat(5); // Backdrop
         var bg: usize = 4;
         // Lower BG numbers win ties, so draw from BG3 down to BG0.
         while (bg > 0) {
             bg -= 1;
             if (bus.dispcnt & (@as(u16, 0x0100) << @intCast(bg)) == 0) continue;
-            self.renderBackground(bus, @intCast(bg), line, pixels, &priority);
+            self.renderBackground(bus, @intCast(bg), line, pixels, &priority, &targets);
         }
-        if (bus.dispcnt & 0x1000 != 0) renderObjects(bus, line, pixels, &priority);
+        if (bus.dispcnt & 0x1000 != 0) renderObjects(bus, line, pixels, &priority, &targets);
     }
 
-    fn renderBackground(self: *Video, bus: *const Bus, bg: u2, line: usize, pixels: []u16, priority: *[screen_width]u8) void {
+    fn renderBackground(self: *Video, bus: *const Bus, bg: u2, line: usize, pixels: []u16, priority: *[screen_width]u8, targets: *[screen_width]u3) void {
         _ = self;
         const control = bus.bgcnt[bg];
         const bg_priority: u8 = @truncate(control & 3);
@@ -128,23 +129,27 @@ pub const Video = struct {
             if (index == 0) continue;
             pixel.* = paletteColor(bus, index);
             priority[x] = bg_priority;
+            targets[x] = bg;
         }
     }
 };
 
-fn renderObjects(bus: *const Bus, line: usize, pixels: []u16, bg_priority: *const [screen_width]u8) void {
+fn renderObjects(bus: *const Bus, line: usize, pixels: []u16, bg_priority: *const [screen_width]u8, targets: *const [screen_width]u3) void {
     const dimensions = [3][4][2]u32{
         .{ .{ 8, 8 }, .{ 16, 16 }, .{ 32, 32 }, .{ 64, 64 } },
         .{ .{ 16, 8 }, .{ 32, 8 }, .{ 32, 16 }, .{ 64, 32 } },
         .{ .{ 8, 16 }, .{ 8, 32 }, .{ 16, 32 }, .{ 32, 64 } },
     };
     var obj_priority: [screen_width]u8 = @splat(4);
+    var colors: [screen_width]u16 = undefined;
+    var semi_transparent: [screen_width]bool = undefined;
     const linear = bus.dispcnt & 0x0040 != 0;
     for (0..128) |slot| {
         const offset: u32 = @intCast(slot * 8);
         const attr0 = readHalf(&bus.oam, offset);
         const affine = attr0 & 0x0100 != 0;
-        if (attr0 & 0x0c00 != 0 or (!affine and attr0 & 0x0200 != 0)) continue;
+        const object_mode = (attr0 >> 10) & 3;
+        if (object_mode >= 2 or (!affine and attr0 & 0x0200 != 0)) continue;
         const shape = attr0 >> 14;
         if (shape == 3) continue;
         const attr1 = readHalf(&bus.oam, offset + 2);
@@ -186,10 +191,34 @@ fn renderObjects(bus: *const Bus, line: usize, pixels: []u16, bg_priority: *cons
             const index = if (eight_bpp) byte else if (px & 1 == 0) byte & 15 else byte >> 4;
             if (index == 0) continue;
             const bank: u16 = if (eight_bpp) 0 else (attr2 >> 12) * 16;
-            pixels[x] = paletteColor(bus, 256 + bank + index);
+            colors[x] = paletteColor(bus, 256 + bank + index);
+            semi_transparent[x] = object_mode == 1;
             obj_priority[x] = priority;
         }
     }
+
+    // Resolve the winning OBJ first; overlapping sprites never blend together.
+    const eva = @min(bus.blend_alpha & 31, 16);
+    const evb = @min((bus.blend_alpha >> 8) & 31, 16);
+    for (pixels, 0..) |*pixel, x| {
+        if (obj_priority[x] == 4) continue;
+        const target = @as(u16, 0x0100) << targets[x];
+        pixel.* = if (semi_transparent[x] and bus.blend_control & target != 0)
+            alphaBlend(colors[x], pixel.*, eva, evb)
+        else
+            colors[x];
+    }
+}
+
+fn alphaBlend(top: u16, bottom: u16, eva: u16, evb: u16) u16 {
+    var result: u16 = 0;
+    inline for (.{ 0, 5, 10 }) |shift| {
+        const a = (top >> shift) & 31;
+        const b = (bottom >> shift) & 31;
+        const channel: u16 = @min((a * eva + b * evb) >> 4, 31);
+        result |= channel << shift;
+    }
+    return result;
 }
 
 fn readObjMatrix(bus: *const Bus, index: u5) [4]i32 {
@@ -447,6 +476,42 @@ test "Mode 0 affine OBJ samples identity, rotation and double-size scaling" {
     video = .{};
     _ = video.advance(&bus, 9 * cycles_per_line + hblank_start);
     try std.testing.expectEqualSlices(u16, &.{ 0, 0x001f, 0x001f, 0 }, video.frame[9 * screen_width + 3 ..][0..4]);
+}
+
+test "Mode 0 semi-transparent OBJ blends only with the visible selected background" {
+    var bus: Bus = .{ .rom = &.{} };
+    var video: Video = .{};
+    try bus.write(u16, 0x0400_0000, 0x1100);
+    try bus.write(u16, 0x0400_0008, 0x0101);
+    try bus.write(u16, 0x0500_0000, 0x03e0); // Green backdrop.
+    try bus.write(u16, 0x0500_0002, 0x7c00); // Blue BG0.
+    try bus.write(u16, 0x0500_0202, 0x001f); // Red OBJ.
+    try bus.write(u32, 0x0600_0000, 0x11111101); // Transparent BG at x=1.
+    try bus.write(u32, 0x0601_0000, 0x00111111);
+    try bus.write(u16, 0x0700_0000, 0x0400);
+    for (1..128) |slot| try bus.write(u16, 0x0700_0000 + @as(u32, @intCast(slot * 8)), 0x0200);
+
+    // Only BG0 is a second target; semi-transparent OBJ forces alpha mode.
+    try bus.write(u32, 0x0400_0050, 0x0808_0100);
+    _ = video.advance(&bus, hblank_start);
+    try std.testing.expectEqualSlices(u16, &.{ 0x3c0f, 0x001f, 0x3c0f }, video.frame[0..3]);
+
+    try bus.write(u32, 0x0600_0004, 0x11111101);
+    try bus.write(u32, 0x0601_0004, 0x00111111);
+    try bus.write(u16, 0x0400_0050, 0x2000); // Backdrop only; don't skip BG0.
+    _ = video.advance(&bus, cycles_per_line);
+    try std.testing.expectEqualSlices(u16, &.{ 0x001f, 0x01ef, 0x001f }, video.frame[screen_width..][0..3]);
+    try bus.write(u32, 0x0600_0008, 0x11111101);
+    try bus.write(u32, 0x0601_0008, 0x00111111);
+    try bus.write(u32, 0x0601_0028, 0x00222222);
+    try bus.write(u16, 0x0500_0204, 0x7c00); // Blue OBJ behind the red OBJ.
+    try bus.write(u16, 0x0700_0008, 0);
+    try bus.write(u16, 0x0700_000c, 0x0401);
+    try bus.write(u32, 0x0400_0050, 0x1f1f_3000); // OBJ + backdrop; coefficients clamp to 16.
+    _ = video.advance(&bus, cycles_per_line);
+    try std.testing.expectEqual(@as(u16, 0x001f), video.frame[2 * screen_width]); // BG0 blocks blending.
+    try std.testing.expectEqual(@as(u16, 0x03ff), video.frame[2 * screen_width + 1]); // Blend with backdrop, never the other OBJ.
+    try std.testing.expectEqual(@as(u16, 0x001f), alphaBlend(0x001f, 0x001f, 16, 16));
 }
 
 test "VBlank transition triggers VBlank DMA" {

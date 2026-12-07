@@ -16,6 +16,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 - `DISPSTAT` VBlank, HBlank, and VCOUNT-match status and interrupts.
 - Scanline rendering for Mode 3, paletted Mode 4 page flipping, and Mode 0 tile backgrounds with priority layering.
 - Normal Mode 0 sprites with 4/8-bit palettes, 1D/2D tile mapping, and background priority composition.
+- Semi-transparent Mode 0 sprites can alpha-blend with an eligible background or backdrop.
 
 ### Changed
 
