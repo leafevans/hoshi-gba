@@ -2,6 +2,16 @@ const std = @import("std");
 const gba = @import("hoshi_gba");
 
 const rom = @embedFile("fixtures/mode3.gba");
+const thumb_rom = @embedFile("fixtures/thumb_mode3.gba");
+
+fn expectColoredBlock(frame: *const gba.Frame, x: usize, y: usize, color: u16) !void {
+    for (frame, 0..) |pixel, i| {
+        const px = i % gba.screen_width;
+        const py = i / gba.screen_width;
+        const inside = px >= x and px < x + 16 and py >= y and py < y + 16;
+        try std.testing.expectEqual(@as(u16, if (inside) color else 0), pixel);
+    }
+}
 
 fn expectBlock(frame: *const gba.Frame, x: usize, y: usize) !void {
     for (frame, 0..) |pixel, i| {
@@ -59,4 +69,22 @@ test "unsupported ARM instruction records its address and encoding" {
     try emu.init(&invalid);
     try std.testing.expectError(error.UnsupportedInstruction, emu.runFrame());
     try std.testing.expectEqual(gba.Emulator.Fault{ .pc = 0x0800_0000, .instruction = 0xef00_0000 }, emu.fault.?);
+}
+
+test "C/Thumb Mode 3 ROM runs stack calls, moves block, and changes color" {
+    const allocator = std.testing.allocator;
+    const emu = try allocator.create(gba.Emulator);
+    defer allocator.destroy(emu);
+
+    try emu.init(thumb_rom);
+    try tick(emu);
+    try expectColoredBlock(emu.framebuffer(), 40, 60, 0x03e0);
+
+    emu.setKeys((1 << 4) | (1 << 0)); // Right + A
+    try tick(emu);
+    try expectColoredBlock(emu.framebuffer(), 42, 60, 0x7c00);
+
+    emu.setKeys(0);
+    try tick(emu);
+    try expectColoredBlock(emu.framebuffer(), 42, 60, 0x03e0);
 }
