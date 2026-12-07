@@ -1,80 +1,113 @@
-//! Memory regions and I/O needed by the initial Mode 3 milestone.
+//! Memory regions, alignment rules, and I/O needed by the GBA core.
 const std = @import("std");
 
 pub const rom_base: u32 = 0x0800_0000;
-pub const Error = error{ UnmappedAddress, UnalignedAccess, ReadOnly };
+pub const Error = error{ UnmappedAddress, ReadOnly };
 
 pub const Bus = struct {
     rom: []const u8,
     ewram: [0x40000]u8 = @splat(0),
     iwram: [0x8000]u8 = @splat(0),
+    palette: [0x400]u8 = @splat(0),
     vram: [0x18000]u8 = @splat(0),
+    oam: [0x400]u8 = @splat(0),
     dispcnt: u16 = 0x0080,
     vcount: u16 = 0,
     keys: u10 = 0,
+    ie: u16 = 0,
+    irq_flags: u16 = 0,
+    ime: u16 = 0,
 
+    /// Read a value of type T (u8, u16, or u32) from the guest bus.
+    /// Halfword and word reads align the address down; ARM7TDMI rotates
+    /// unaligned word reads (handled by the CPU for LDR, or here if needed).
     pub fn read(self: *const Bus, comptime T: type, address: u32) Error!T {
-        if (address % @sizeOf(T) != 0) return error.UnalignedAccess;
-        if (address >= rom_base and address < 0x0e00_0000) {
-            const offset = (address - rom_base) & 0x01ff_ffff;
+        const aligned = address & ~@as(u32, @sizeOf(T) - 1);
+        if (aligned >= rom_base and aligned < 0x0e00_0000) {
+            const offset = (aligned - rom_base) & 0x01ff_ffff;
             if (offset + @sizeOf(T) > self.rom.len) return error.UnmappedAddress;
             return std.mem.readInt(T, self.rom[offset..][0..@sizeOf(T)], .little);
         }
-        if (address >> 24 == 4) {
+        if (aligned >> 24 == 4) {
             var value: T = 0;
             inline for (0..@sizeOf(T)) |i| {
-                const addr = address + @as(u32, @intCast(i));
+                const addr = aligned + @as(u32, @intCast(i));
                 const half = try self.ioRead(addr & ~@as(u32, 1));
                 const byte: u8 = @truncate(half >> @as(u4, @intCast((addr & 1) * 8)));
                 value |= @as(T, byte) << (i * 8);
             }
             return value;
         }
-        const offset = try ramOffset(address);
-        const bytes: []const u8 = switch (address >> 24) {
-            2 => &self.ewram,
-            3 => &self.iwram,
-            6 => &self.vram,
-            else => unreachable,
-        };
-        return std.mem.readInt(T, bytes[offset..][0..@sizeOf(T)], .little);
+        const slice = try self.ramSliceConst(aligned);
+        return std.mem.readInt(T, slice[0..@sizeOf(T)], .little);
     }
 
+    /// Write a value of type T (u8, u16, or u32) to the guest bus.
+    /// Halfword and word writes force-align the address down.
     pub fn write(self: *Bus, comptime T: type, address: u32, value: T) Error!void {
-        if (address % @sizeOf(T) != 0) return error.UnalignedAccess;
-        if (address >= rom_base and address < 0x0e00_0000) return error.ReadOnly;
-        if (address == 0x0400_0000) {
-            if (T == u8) self.dispcnt = (self.dispcnt & 0xff00) | value else self.dispcnt = @truncate(value);
-            return;
-        }
-        // The Mode 3 renderer currently supports only the identity BG2 transform.
-        if (address >> 24 == 4) {
-            const identity: T = switch (address) {
-                0x0400_0020, 0x0400_0026 => if (T == u16) 0x0100 else return error.UnmappedAddress,
-                0x0400_0022, 0x0400_0024 => if (T == u16) 0 else return error.UnmappedAddress,
-                0x0400_0028, 0x0400_002c => if (T == u32) 0 else return error.UnmappedAddress,
+        const aligned = address & ~@as(u32, @sizeOf(T) - 1);
+        if (aligned >= rom_base and aligned < 0x0e00_0000) return error.ReadOnly;
+        if (aligned >> 24 == 4) {
+            switch (aligned) {
+                0x0400_0000 => {
+                    if (T == u8) self.dispcnt = (self.dispcnt & 0xff00) | value else self.dispcnt = @truncate(value);
+                    return;
+                },
+                0x0400_0200 => {
+                    if (T == u32) {
+                        self.ie = @truncate(value);
+                        self.irq_flags &= ~@as(u16, @truncate(value >> 16));
+                    } else if (T == u16) {
+                        self.ie = value;
+                    } else {
+                        self.ie = (self.ie & 0xff00) | value;
+                    }
+                    return;
+                },
+                0x0400_0202 => {
+                    const clear: u16 = if (T == u8) value else @truncate(value);
+                    self.irq_flags &= ~clear;
+                    return;
+                },
+                0x0400_0208 => {
+                    self.ime = @as(u16, @truncate(value)) & 1;
+                    return;
+                },
+                // The Mode 3 renderer currently supports only the identity BG2 transform.
+                0x0400_0020, 0x0400_0026 => if (T != u16 or value != 0x0100) return error.UnmappedAddress else return,
+                0x0400_0022, 0x0400_0024 => if (T != u16 or value != 0) return error.UnmappedAddress else return,
+                0x0400_0028, 0x0400_002c => if (T != u32 or value != 0) return error.UnmappedAddress else return,
                 else => return error.UnmappedAddress,
-            };
-            if (value != identity) return error.UnmappedAddress;
-            return;
-        }
-        const offset = try ramOffset(address);
-        const bytes: []u8 = switch (address >> 24) {
-            2 => &self.ewram,
-            3 => &self.iwram,
-            6 => &self.vram,
-            else => unreachable,
-        };
-        // In bitmap modes VRAM byte writes duplicate the value into the aligned halfword.
-        if (T == u8 and address >> 24 == 6) {
-            if (self.dispcnt & 7 == 3 and offset < 0x14000) {
-                bytes[offset & ~@as(usize, 1)] = value;
-                bytes[offset | 1] = value;
-                return;
             }
-            return error.UnmappedAddress;
         }
-        std.mem.writeInt(T, bytes[offset..][0..@sizeOf(T)], value, .little);
+
+        const region = aligned >> 24;
+        // 8-bit writes to Palette RAM and VRAM duplicate the byte into the aligned halfword;
+        // 8-bit writes to OAM are ignored by hardware.
+        if (T == u8) {
+            switch (region) {
+                5 => {
+                    const offset = aligned & 0x3fe;
+                    self.palette[offset] = value;
+                    self.palette[offset + 1] = value;
+                    return;
+                },
+                6 => {
+                    const offset = vramOffset(aligned) & ~@as(usize, 1);
+                    if (self.dispcnt & 7 == 3 and offset < 0x14000) {
+                        self.vram[offset] = value;
+                        self.vram[offset + 1] = value;
+                        return;
+                    }
+                    return error.UnmappedAddress;
+                },
+                7 => return,
+                else => {},
+            }
+        }
+
+        const slice = try self.ramSlice(aligned);
+        std.mem.writeInt(T, slice[0..@sizeOf(T)], value, .little);
     }
 
     fn ioRead(self: *const Bus, address: u32) Error!u16 {
@@ -85,18 +118,36 @@ pub const Bus = struct {
             0x0400_0006 => self.vcount,
             0x0400_0130 => @as(u16, ~self.keys),
             0x0400_0132 => 0,
+            0x0400_0200 => self.ie,
+            0x0400_0202 => self.irq_flags,
+            0x0400_0208 => self.ime,
             else => error.UnmappedAddress,
         };
     }
 
-    fn ramOffset(address: u32) Error!usize {
+    fn vramOffset(address: u32) usize {
+        const offset = address & 0x1ffff;
+        return if (offset >= 0x18000) offset - 0x8000 else offset;
+    }
+
+    fn ramSliceConst(self: *const Bus, address: u32) Error![]const u8 {
         return switch (address >> 24) {
-            2 => address & 0x3ffff,
-            3 => address & 0x7fff,
-            6 => blk: {
-                const offset = address & 0x1ffff;
-                break :blk if (offset >= 0x18000) offset - 0x8000 else offset;
-            },
+            2 => self.ewram[address & 0x3ffff ..],
+            3 => self.iwram[address & 0x7fff ..],
+            5 => self.palette[address & 0x3ff ..],
+            6 => self.vram[vramOffset(address)..],
+            7 => self.oam[address & 0x3ff ..],
+            else => error.UnmappedAddress,
+        };
+    }
+
+    fn ramSlice(self: *Bus, address: u32) Error![]u8 {
+        return switch (address >> 24) {
+            2 => self.ewram[address & 0x3ffff ..],
+            3 => self.iwram[address & 0x7fff ..],
+            5 => self.palette[address & 0x3ff ..],
+            6 => self.vram[vramOffset(address)..],
+            7 => self.oam[address & 0x3ff ..],
             else => error.UnmappedAddress,
         };
     }
@@ -113,4 +164,13 @@ test "VRAM is little endian and mirrors its upper 32 KiB" {
     try bus.write(u16, 0x0601_0000, 0x1234);
     try std.testing.expectEqual(@as(u16, 0x1234), try bus.read(u16, 0x0601_8000));
     try std.testing.expectEqual(@as(u8, 0x34), try bus.read(u8, 0x0601_0000));
+}
+
+test "Palette and OAM support aligned writes and hardware 8-bit quirks" {
+    var bus: Bus = .{ .rom = &.{} };
+    try bus.write(u8, 0x0500_0001, 0xab);
+    try std.testing.expectEqual(@as(u16, 0xabab), try bus.read(u16, 0x0500_0000));
+    try bus.write(u16, 0x0700_0000, 0x1234);
+    try bus.write(u8, 0x0700_0000, 0xff); // Ignored on OAM
+    try std.testing.expectEqual(@as(u16, 0x1234), try bus.read(u16, 0x0700_0000));
 }

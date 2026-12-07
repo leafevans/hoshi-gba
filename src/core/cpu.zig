@@ -1,169 +1,1232 @@
-//! ARM7TDMI interpreter for the ARM instruction subset used by the Mode 3 fixture.
+//! ARM7TDMI interpreter supporting ARM and Thumb instruction sets, banked modes,
+//! and GBA hardware alignment/shifter edge cases.
 const std = @import("std");
-const Bus = @import("bus.zig").Bus;
 const bus_mod = @import("bus.zig");
+const Bus = bus_mod.Bus;
 
 pub const Error = bus_mod.Error || error{UnsupportedInstruction};
 
+pub const Mode = enum(u5) {
+    user = 0x10,
+    fiq = 0x11,
+    irq = 0x12,
+    supervisor = 0x13,
+    abort = 0x17,
+    undefined = 0x1b,
+    system = 0x1f,
+
+    fn bankIndex(self: Mode) ?usize {
+        return switch (self) {
+            .user, .system => 0,
+            .fiq => 1,
+            .irq => 2,
+            .supervisor => 3,
+            .abort => 4,
+            .undefined => 5,
+        };
+    }
+
+    fn fromBits(bits: u5) ?Mode {
+        return switch (bits) {
+            0x10 => .user,
+            0x11 => .fiq,
+            0x12 => .irq,
+            0x13 => .supervisor,
+            0x17 => .abort,
+            0x1b => .undefined,
+            0x1f => .system,
+            else => null,
+        };
+    }
+};
+
 pub const Cpu = struct {
     regs: [16]u32 = @splat(0),
-    n: bool = false,
-    z: bool = false,
-    c: bool = false,
-    v: bool = false,
-    thumb: bool = false,
+    cpsr: u32 = @backingInt(Mode.system),
+    spsr: u32 = 0,
+    banked_sp: [6]u32 = @splat(0),
+    banked_lr: [6]u32 = @splat(0),
+    banked_spsr: [6]u32 = @splat(0),
+    banked_r8_r12_usr: [5]u32 = @splat(0),
+    banked_r8_r12_fiq: [5]u32 = @splat(0),
     instruction: ?u32 = null,
+
+    const flag_n: u32 = 1 << 31;
+    const flag_z: u32 = 1 << 30;
+    const flag_c: u32 = 1 << 29;
+    const flag_v: u32 = 1 << 28;
+    const flag_i: u32 = 1 << 7;
+    const flag_f: u32 = 1 << 6;
+    const flag_t: u32 = 1 << 5;
 
     pub fn init() Cpu {
         var cpu: Cpu = .{};
         cpu.regs[13] = 0x0300_7f00;
         cpu.regs[15] = bus_mod.rom_base;
+        cpu.banked_sp[0] = 0x0300_7f00;
+        cpu.banked_sp[2] = 0x0300_7fa0; // IRQ SP
+        cpu.banked_sp[3] = 0x0300_7fe0; // SVC SP
         return cpu;
+    }
+
+    pub inline fn isThumb(self: *const Cpu) bool {
+        return self.cpsr & flag_t != 0;
+    }
+
+    pub inline fn flagN(self: *const Cpu) bool {
+        return self.cpsr & flag_n != 0;
+    }
+
+    pub inline fn flagZ(self: *const Cpu) bool {
+        return self.cpsr & flag_z != 0;
+    }
+
+    pub inline fn flagC(self: *const Cpu) bool {
+        return self.cpsr & flag_c != 0;
+    }
+
+    pub inline fn flagV(self: *const Cpu) bool {
+        return self.cpsr & flag_v != 0;
+    }
+
+    fn setFlag(self: *Cpu, mask: u32, on: bool) void {
+        if (on) self.cpsr |= mask else self.cpsr &= ~mask;
+    }
+
+    pub fn currentMode(self: *const Cpu) Mode {
+        return Mode.fromBits(@truncate(self.cpsr)) orelse .system;
+    }
+
+    pub fn setMode(self: *Cpu, new_mode: Mode) void {
+        const old_mode = self.currentMode();
+        if (old_mode == new_mode) return;
+        const old_bank = old_mode.bankIndex() orelse 0;
+        const new_bank = new_mode.bankIndex() orelse 0;
+
+        if (old_mode == .fiq or new_mode == .fiq) {
+            if (old_mode == .fiq) {
+                self.banked_r8_r12_fiq = self.regs[8..13].*;
+                self.regs[8..13].* = self.banked_r8_r12_usr;
+            } else {
+                self.banked_r8_r12_usr = self.regs[8..13].*;
+                self.regs[8..13].* = self.banked_r8_r12_fiq;
+            }
+        }
+
+        if (old_bank != new_bank) {
+            self.banked_sp[old_bank] = self.regs[13];
+            self.banked_lr[old_bank] = self.regs[14];
+            self.banked_spsr[old_bank] = self.spsr;
+
+            self.regs[13] = self.banked_sp[new_bank];
+            self.regs[14] = self.banked_lr[new_bank];
+            self.spsr = self.banked_spsr[new_bank];
+        }
+
+        self.cpsr = (self.cpsr & ~@as(u32, 0x1f)) | @backingInt(new_mode);
+    }
+
+    fn writeCpsr(self: *Cpu, value: u32) void {
+        const mode_bits: u5 = @truncate(value);
+        if (Mode.fromBits(mode_bits)) |m| {
+            self.setMode(m);
+        }
+        self.cpsr = (value & ~@as(u32, 0x1f)) | (self.cpsr & 0x1f);
     }
 
     pub fn step(self: *Cpu, bus: *Bus) Error!u32 {
         const pc = self.regs[15];
         self.instruction = null;
-        // BX changes execution state, but Thumb decoding is outside this milestone.
-        if (self.thumb) {
-            self.instruction = try bus.read(u16, pc);
-            return error.UnsupportedInstruction;
+        if (self.isThumb()) {
+            const half = try bus.read(u16, pc);
+            self.instruction = half;
+            return try thumb_table[half >> 6](self, bus, half);
         }
         const word = try bus.read(u32, pc);
         self.instruction = word;
-        if (word >> 28 == 15) return error.UnsupportedInstruction;
         if (!self.condition(@truncate(word >> 28))) {
             self.regs[15] = pc +% 4;
             return 1;
         }
-        if (word & 0x0fff_fff0 == 0x012f_ff10) {
-            const destination = self.reg(@truncate(word));
-            self.thumb = destination & 1 != 0;
-            self.regs[15] = destination & (if (self.thumb) @as(u32, 0xffff_fffe) else 0xffff_fffc);
-            return 3;
-        }
-        if (word & 0x0e00_0000 == 0x0a00_0000) {
-            const offset: i24 = @bitCast(@as(u24, @truncate(word)));
-            if (word & (1 << 24) != 0) self.regs[14] = pc +% 4;
-            self.regs[15] = pc +% 8 +% @as(u32, @bitCast(@as(i32, offset) * 4));
-            return 3;
-        }
-        const cycles = if (word & 0x0e40_0090 == 0x0040_0090 and word & 0x60 == 0x20)
-            try self.transfer(bus, word, .half)
-        else if (word & 0x0e00_0000 == 0x0400_0000)
-            try self.transfer(bus, word, if (word & (1 << 22) != 0) .byte else .word)
-        else if (word & 0x0c00_0000 == 0 and (word & (1 << 25) != 0 or word & 0x10 == 0))
-            try self.dataProcessing(word)
-        else
-            return error.UnsupportedInstruction;
-        self.regs[15] = pc +% 4;
-        return cycles;
-    }
-
-    fn reg(self: *const Cpu, index: u4) u32 {
-        return self.regs[index] +% (if (index == 15) @as(u32, 8) else 0);
+        const idx = (((word >> 20) & 0xff) << 4) | ((word >> 4) & 0xf);
+        return try arm_table[idx](self, bus, word);
     }
 
     fn condition(self: *const Cpu, cond: u4) bool {
+        if (cond == 15) return false;
         const yes = switch (@as(u3, @truncate(cond >> 1))) {
-            0 => self.z,
-            1 => self.c,
-            2 => self.n,
-            3 => self.v,
-            4 => self.c and !self.z,
-            5 => self.n == self.v,
-            6 => !self.z and self.n == self.v,
+            0 => self.flagZ(),
+            1 => self.flagC(),
+            2 => self.flagN(),
+            3 => self.flagV(),
+            4 => self.flagC() and !self.flagZ(),
+            5 => self.flagN() == self.flagV(),
+            6 => !self.flagZ() and self.flagN() == self.flagV(),
             7 => true,
         };
         return yes != (cond & 1 != 0);
     }
 
-    const Operand = struct { value: u32, carry: bool };
-
-    fn operand(self: *const Cpu, word: u32) Operand {
-        if (word & (1 << 25) != 0) {
-            const rotation: u5 = @as(u5, @truncate(word >> 8)) *% 2;
-            const result = std.math.rotr(u32, word & 0xff, rotation);
-            return .{ .value = result, .carry = if (rotation == 0) self.c else result >> 31 != 0 };
-        }
-        const value = self.reg(@truncate(word));
-        const amount: u5 = @truncate(word >> 7);
-        const sign = value >> 31 != 0;
-        return switch (@as(u2, @truncate(word >> 5))) {
-            0 => if (amount == 0) .{ .value = value, .carry = self.c } else .{ .value = value << amount, .carry = value >> (0 -% amount) & 1 != 0 },
-            1 => if (amount == 0) .{ .value = 0, .carry = sign } else .{ .value = value >> amount, .carry = value >> (amount - 1) & 1 != 0 },
-            2 => if (amount == 0) .{ .value = if (sign) 0xffff_ffff else 0, .carry = sign } else .{ .value = @bitCast(@as(i32, @bitCast(value)) >> amount), .carry = value >> (amount - 1) & 1 != 0 },
-            3 => if (amount == 0) .{ .value = value >> 1 | (@as(u32, @intFromBool(self.c)) << 31), .carry = value & 1 != 0 } else .{ .value = std.math.rotr(u32, value, amount), .carry = value >> (amount - 1) & 1 != 0 },
-        };
+    fn armReg(self: *const Cpu, index: u4, pc_offset: u32) u32 {
+        return self.regs[index] +% (if (index == 15) pc_offset else 0);
     }
 
-    fn dataProcessing(self: *Cpu, word: u32) Error!u32 {
-        const op: u4 = @truncate(word >> 21);
-        const flags = word & (1 << 20) != 0;
-        const rd: u4 = @truncate(word >> 12);
-        const writes_result = op != 8 and op != 10;
-        if ((writes_result and rd == 15) or (!writes_result and (!flags or rd != 0))) return error.UnsupportedInstruction;
-        const a = self.reg(@truncate(word >> 16));
-        const shifted = self.operand(word);
-        const b = shifted.value;
-        const result = switch (op) {
-            0, 8 => a & b,
-            1 => a ^ b,
-            2, 10 => a -% b,
-            4 => a +% b,
-            12 => a | b,
-            13 => b,
-            14 => a & ~b,
-            15 => ~b,
-            else => return error.UnsupportedInstruction,
-        };
-        if (writes_result) self.regs[rd] = result;
-        if (flags) {
-            self.n = result >> 31 != 0;
-            self.z = result == 0;
-            switch (op) {
-                2, 10 => {
-                    self.c = a >= b;
-                    self.v = ((a ^ b) & (a ^ result)) >> 31 != 0;
-                },
-                4 => {
-                    self.c = result < a;
-                    self.v = (~(a ^ b) & (a ^ result)) >> 31 != 0;
-                },
-                else => self.c = shifted.carry,
-            }
+    fn setNz(self: *Cpu, result: u32) void {
+        self.setFlag(flag_n, result >> 31 != 0);
+        self.setFlag(flag_z, result == 0);
+    }
+
+    fn setAddFlags(self: *Cpu, a: u32, b: u32, result: u32) void {
+        self.setNz(result);
+        self.setFlag(flag_c, result < a);
+        self.setFlag(flag_v, (~(a ^ b) & (a ^ result)) >> 31 != 0);
+    }
+
+    fn setAdcFlags(self: *Cpu, a: u32, b: u32, carry_in: bool, result: u32) void {
+        const wide: u64 = @as(u64, a) + @as(u64, b) + @intFromBool(carry_in);
+        self.setNz(result);
+        self.setFlag(flag_c, wide > 0xffff_ffff);
+        self.setFlag(flag_v, (~(a ^ b) & (a ^ result)) >> 31 != 0);
+    }
+
+    fn setSubFlags(self: *Cpu, a: u32, b: u32, result: u32) void {
+        self.setNz(result);
+        self.setFlag(flag_c, a >= b);
+        self.setFlag(flag_v, ((a ^ b) & (a ^ result)) >> 31 != 0);
+    }
+
+    fn setSbcFlags(self: *Cpu, a: u32, b: u32, carry_in: bool, result: u32) void {
+        const borrow: u64 = @intFromBool(!carry_in);
+        self.setNz(result);
+        self.setFlag(flag_c, @as(u64, a) >= @as(u64, b) + borrow);
+        self.setFlag(flag_v, ((a ^ b) & (a ^ result)) >> 31 != 0);
+    }
+
+    // --- ARM Decoder Table (4096 entries) ---
+
+    const ArmFn = *const fn (*Cpu, *Bus, u32) Error!u32;
+
+    const arm_table: [4096]ArmFn = blk: {
+        @setEvalBranchQuota(20000);
+        var table: [4096]ArmFn = undefined;
+        for (0..4096) |i| {
+            const hi = (i >> 4) & 0xff; // bits 27..20
+            const lo = i & 0xf; // bits 7..4
+            table[i] = decodeArmEntry(hi, lo);
         }
+        break :blk table;
+    };
+
+    fn decodeArmEntry(hi: usize, lo: usize) ArmFn {
+        // BX: 0001_0010 ... 0001
+        if (hi == 0x12 and lo == 0x1) return armBx;
+        // SWP / SWPB: 0001_0B00 ... 1001
+        if ((hi & 0xfb) == 0x10 and lo == 0x9) return armSwp;
+        // MUL / MLA: 0000_00AS ... 1001
+        if ((hi & 0xfc) == 0x00 and lo == 0x9) return armMul;
+        // UMULL / UMLAL / SMULL / SMLAL: 0000_1UAS ... 1001
+        if ((hi & 0xf8) == 0x08 and lo == 0x9) return armMulLong;
+        // Halfword / Signed transfer: 000P_UWL ... 1SH1 (lo has bit3=1, bit0=1, SH != 00)
+        if ((hi & 0xe0) == 0x00 and (lo & 0x9) == 0x9 and (lo & 0x6) != 0) return armHalfTransfer;
+        // MRS: 0001_0R00 ... 0000
+        if ((hi & 0xfb) == 0x10 and lo == 0x0) return armMrs;
+        // MSR: 0001_0R10 ... 0000 or 0011_0R10
+        if (((hi & 0xfb) == 0x12 and lo == 0x0) or (hi & 0xfb) == 0x32) return armMsr;
+        // Data Processing: 00I_opcode_S
+        if ((hi & 0xc0) == 0x00) {
+            if ((hi & 0x20) == 0 and (lo & 0x9) == 0x9) return armUnimplemented;
+            return armDataProcessing;
+        }
+        // Single Data Transfer: 01I_P_U_B_W_L
+        if ((hi & 0xc0) == 0x40) {
+            if ((hi & 0x20) != 0 and (lo & 0x1) != 0) return armUnimplemented;
+            return armSingleTransfer;
+        }
+        // Block Data Transfer: 100P_U_S_W_L
+        if ((hi & 0xe0) == 0x80) return armBlockTransfer;
+        // Branch / Branch with Link: 101L
+        if ((hi & 0xe0) == 0xa0) return armBranch;
+        return armUnimplemented;
+    }
+
+    fn armUnimplemented(_: *Cpu, _: *Bus, _: u32) Error!u32 {
+        return error.UnsupportedInstruction;
+    }
+
+    fn armBx(self: *Cpu, _: *Bus, word: u32) Error!u32 {
+        if (word & 0x0fff_fff0 != 0x012f_ff10) return error.UnsupportedInstruction;
+        const rm: u4 = @truncate(word);
+        const dest = self.armReg(rm, 8);
+        const thumb = dest & 1 != 0;
+        self.setFlag(flag_t, thumb);
+        self.regs[15] = dest & (if (thumb) @as(u32, 0xffff_fffe) else 0xffff_fffc);
+        return 3;
+    }
+
+    fn armBranch(self: *Cpu, _: *Bus, word: u32) Error!u32 {
+        const pc = self.regs[15];
+        const offset: i24 = @bitCast(@as(u24, @truncate(word)));
+        if (word & (1 << 24) != 0) self.regs[14] = pc +% 4;
+        self.regs[15] = pc +% 8 +% @as(u32, @bitCast(@as(i32, offset) * 4));
+        return 3;
+    }
+
+    fn armMrs(self: *Cpu, _: *Bus, word: u32) Error!u32 {
+        if (word & 0x0fbf_0fff != 0x010f_0000) return error.UnsupportedInstruction;
+        const rd: u4 = @truncate(word >> 12);
+        if (rd == 15) return error.UnsupportedInstruction;
+        const use_spsr = word & (1 << 22) != 0;
+        self.regs[rd] = if (use_spsr) self.spsr else self.cpsr;
+        self.regs[15] +%= 4;
         return 1;
     }
 
-    const Width = enum { byte, half, word };
+    fn armMsr(self: *Cpu, _: *Bus, word: u32) Error!u32 {
+        const imm = word & (1 << 25) != 0;
+        const use_spsr = word & (1 << 22) != 0;
+        const value: u32 = if (imm) blk: {
+            const rot: u5 = @as(u5, @truncate(word >> 8)) *% 2;
+            break :blk std.math.rotr(u32, word & 0xff, rot);
+        } else blk: {
+            if (word & 0x0000_0ff0 != 0) return error.UnsupportedInstruction;
+            break :blk self.armReg(@truncate(word), 8);
+        };
 
-    fn transfer(self: *Cpu, bus: *Bus, word: u32, width: Width) Error!u32 {
+        var mask: u32 = 0;
+        if (word & (1 << 19) != 0) mask |= 0xf000_0000; // f (flags)
+        if (word & (1 << 18) != 0) mask |= 0x0f00_0000; // s
+        if (word & (1 << 17) != 0) mask |= 0x00ff_0000; // x
+        if (word & (1 << 16) != 0 and self.currentMode() != .user) mask |= 0x0000_00ff; // c
+
+        if (use_spsr) {
+            if (self.currentMode() != .user and self.currentMode() != .system) {
+                self.spsr = (self.spsr & ~mask) | (value & mask);
+            }
+        } else {
+            // MSR cannot directly change the T bit on ARM7TDMI.
+            mask &= ~flag_t;
+            self.writeCpsr((self.cpsr & ~mask) | (value & mask));
+        }
+        self.regs[15] +%= 4;
+        return 1;
+    }
+
+    const Shifted = struct { value: u32, carry: bool, extra_cycle: u32 };
+
+    fn shifterOperand(self: *const Cpu, word: u32) Shifted {
+        if (word & (1 << 25) != 0) {
+            const rot: u5 = @as(u5, @truncate(word >> 8)) *% 2;
+            const res = std.math.rotr(u32, word & 0xff, rot);
+            return .{
+                .value = res,
+                .carry = if (rot == 0) self.flagC() else res >> 31 != 0,
+                .extra_cycle = 0,
+            };
+        }
+
+        const rm: u4 = @truncate(word);
+        const shift_type: u2 = @truncate(word >> 5);
+        const by_reg = word & (1 << 4) != 0;
+
+        if (by_reg) {
+            // Register-specified shift reads PC + 12 when Rm or Rn is R15.
+            const val = self.armReg(rm, 12);
+            const rs: u4 = @truncate(word >> 8);
+            const shift: u8 = @truncate(self.armReg(rs, 12));
+            if (shift == 0) return .{ .value = val, .carry = self.flagC(), .extra_cycle = 1 };
+
+            const s5: u5 = @truncate(shift);
+            const res: Shifted = switch (shift_type) {
+                0 => if (shift < 32)
+                    .{ .value = val << s5, .carry = (val >> @as(u5, @intCast(32 - @as(u6, s5)))) & 1 != 0, .extra_cycle = 1 }
+                else if (shift == 32)
+                    .{ .value = 0, .carry = val & 1 != 0, .extra_cycle = 1 }
+                else
+                    .{ .value = 0, .carry = false, .extra_cycle = 1 },
+                1 => if (shift < 32)
+                    .{ .value = val >> s5, .carry = (val >> @as(u5, @intCast(shift - 1))) & 1 != 0, .extra_cycle = 1 }
+                else if (shift == 32)
+                    .{ .value = 0, .carry = val >> 31 != 0, .extra_cycle = 1 }
+                else
+                    .{ .value = 0, .carry = false, .extra_cycle = 1 },
+                2 => if (shift < 32)
+                    .{ .value = @bitCast(@as(i32, @bitCast(val)) >> s5), .carry = (val >> @as(u5, @intCast(shift - 1))) & 1 != 0, .extra_cycle = 1 }
+                else
+                    .{ .value = if (val >> 31 != 0) 0xffff_ffff else 0, .carry = val >> 31 != 0, .extra_cycle = 1 },
+                3 => if (s5 == 0)
+                    .{ .value = val, .carry = val >> 31 != 0, .extra_cycle = 1 }
+                else
+                    .{ .value = std.math.rotr(u32, val, s5), .carry = (val >> @as(u5, @intCast(s5 - 1))) & 1 != 0, .extra_cycle = 1 },
+            };
+            return res;
+        }
+
+        const val = self.armReg(rm, 8);
+        const amount: u5 = @truncate(word >> 7);
+        const sign = val >> 31 != 0;
+        return switch (shift_type) {
+            0 => if (amount == 0)
+                .{ .value = val, .carry = self.flagC(), .extra_cycle = 0 }
+            else
+                .{ .value = val << amount, .carry = (val >> (0 -% amount)) & 1 != 0, .extra_cycle = 0 },
+            1 => if (amount == 0)
+                .{ .value = 0, .carry = sign, .extra_cycle = 0 }
+            else
+                .{ .value = val >> amount, .carry = (val >> (amount - 1)) & 1 != 0, .extra_cycle = 0 },
+            2 => if (amount == 0)
+                .{ .value = if (sign) 0xffff_ffff else 0, .carry = sign, .extra_cycle = 0 }
+            else
+                .{ .value = @bitCast(@as(i32, @bitCast(val)) >> amount), .carry = (val >> (amount - 1)) & 1 != 0, .extra_cycle = 0 },
+            3 => if (amount == 0)
+                .{ .value = (val >> 1) | (@as(u32, @intFromBool(self.flagC())) << 31), .carry = val & 1 != 0, .extra_cycle = 0 }
+            else
+                .{ .value = std.math.rotr(u32, val, amount), .carry = (val >> (amount - 1)) & 1 != 0, .extra_cycle = 0 },
+        };
+    }
+
+    fn armDataProcessing(self: *Cpu, _: *Bus, word: u32) Error!u32 {
+        const op: u4 = @truncate(word >> 21);
+        const set_flags = word & (1 << 20) != 0;
         const rn: u4 = @truncate(word >> 16);
         const rd: u4 = @truncate(word >> 12);
-        const pre = word & (1 << 24) != 0;
-        const writeback = word & (1 << 21) != 0;
-        const load = word & (1 << 20) != 0;
-        if (rd == 15 or (!pre and writeback) or ((!pre or writeback) and (rn == 15 or (load and rn == rd)))) return error.UnsupportedInstruction;
-        const offset = if (width == .half) ((word >> 4) & 0xf0) | (word & 0xf) else word & 0xfff;
-        const base = self.reg(rn);
-        const adjusted = if (word & (1 << 23) != 0) base +% offset else base -% offset;
-        const address = if (pre) adjusted else base;
-        if (load) {
-            self.regs[rd] = switch (width) {
-                .byte => try bus.read(u8, address),
-                .half => try bus.read(u16, address),
-                .word => try bus.read(u32, address),
-            };
-        } else {
-            switch (width) {
-                .byte => try bus.write(u8, address, @truncate(self.regs[rd])),
-                .half => try bus.write(u16, address, @truncate(self.regs[rd])),
-                .word => try bus.write(u32, address, self.regs[rd]),
+        const reg_shift = (word & (1 << 25) == 0) and (word & (1 << 4) != 0);
+
+        const shifted = self.shifterOperand(word);
+        const a = self.armReg(rn, if (reg_shift) 12 else 8);
+        const b = shifted.value;
+        const c_in: u32 = @intFromBool(self.flagC());
+
+        const writes_result = switch (op) {
+            8, 9, 10, 11 => false,
+            else => true,
+        };
+
+        const result: u32 = switch (op) {
+            0, 8 => a & b, // AND, TST
+            1, 9 => a ^ b, // EOR, TEQ
+            2, 10 => a -% b, // SUB, CMP
+            3 => b -% a, // RSB
+            4, 11 => a +% b, // ADD, CMN
+            5 => a +% b +% c_in, // ADC
+            6 => a -% b -% @intFromBool(!self.flagC()), // SBC
+            7 => b -% a -% @intFromBool(!self.flagC()), // RSC
+            12 => a | b, // ORR
+            13 => b, // MOV
+            14 => a & ~b, // BIC
+            15 => ~b, // MVN
+        };
+
+        if (writes_result) self.regs[rd] = result;
+
+        if (set_flags) {
+            if (rd == 15 and writes_result) {
+                if (self.currentMode() != .user and self.currentMode() != .system) {
+                    self.writeCpsr(self.spsr);
+                }
+            } else {
+                switch (op) {
+                    0, 1, 8, 9, 12, 13, 14, 15 => {
+                        self.setNz(result);
+                        self.setFlag(flag_c, shifted.carry);
+                    },
+                    2, 10 => self.setSubFlags(a, b, result),
+                    3 => self.setSubFlags(b, a, result),
+                    4, 11 => self.setAddFlags(a, b, result),
+                    5 => self.setAdcFlags(a, b, self.flagC(), result),
+                    6 => self.setSbcFlags(a, b, self.flagC(), result),
+                    7 => self.setSbcFlags(b, a, self.flagC(), result),
+                }
             }
         }
-        if (!pre or writeback) self.regs[rn] = adjusted;
+
+        if (writes_result and rd == 15) {
+            if (self.isThumb()) self.regs[15] &= 0xffff_fffe else self.regs[15] &= 0xffff_fffc;
+            return 3 + shifted.extra_cycle;
+        }
+        self.regs[15] +%= 4;
+        return 1 + shifted.extra_cycle;
+    }
+
+    fn armMul(self: *Cpu, _: *Bus, word: u32) Error!u32 {
+        const accumulate = word & (1 << 21) != 0;
+        const set_flags = word & (1 << 20) != 0;
+        const rd: u4 = @truncate(word >> 16);
+        const rn: u4 = @truncate(word >> 12);
+        const rs: u4 = @truncate(word >> 8);
+        const rm: u4 = @truncate(word);
+        if (rd == 15) return error.UnsupportedInstruction;
+
+        var res = self.armReg(rm, 8) *% self.armReg(rs, 8);
+        if (accumulate) res +%= self.armReg(rn, 8);
+        self.regs[rd] = res;
+        if (set_flags) self.setNz(res);
+        self.regs[15] +%= 4;
+        return if (accumulate) 3 else 2;
+    }
+
+    fn armMulLong(self: *Cpu, _: *Bus, word: u32) Error!u32 {
+        const signed = word & (1 << 22) != 0;
+        const accumulate = word & (1 << 21) != 0;
+        const set_flags = word & (1 << 20) != 0;
+        const rd_hi: u4 = @truncate(word >> 16);
+        const rd_lo: u4 = @truncate(word >> 12);
+        const rs: u4 = @truncate(word >> 8);
+        const rm: u4 = @truncate(word);
+        if (rd_hi == 15 or rd_lo == 15 or rd_hi == rd_lo) return error.UnsupportedInstruction;
+
+        const m_val = self.armReg(rm, 8);
+        const s_val = self.armReg(rs, 8);
+        var res: u64 = if (signed) blk: {
+            const p: i64 = @as(i64, @as(i32, @bitCast(m_val))) * @as(i64, @as(i32, @bitCast(s_val)));
+            break :blk @bitCast(p);
+        } else @as(u64, m_val) * @as(u64, s_val);
+
+        if (accumulate) {
+            const acc: u64 = (@as(u64, self.regs[rd_hi]) << 32) | self.regs[rd_lo];
+            res +%= acc;
+        }
+
+        self.regs[rd_lo] = @truncate(res);
+        self.regs[rd_hi] = @truncate(res >> 32);
+        if (set_flags) {
+            self.setFlag(flag_n, res >> 63 != 0);
+            self.setFlag(flag_z, res == 0);
+        }
+        self.regs[15] +%= 4;
+        return if (accumulate) 4 else 3;
+    }
+
+    fn armSingleTransfer(self: *Cpu, bus: *Bus, word: u32) Error!u32 {
+        const reg_offset = word & (1 << 25) != 0;
+        const pre = word & (1 << 24) != 0;
+        const up = word & (1 << 23) != 0;
+        const byte_mode = word & (1 << 22) != 0;
+        const writeback = word & (1 << 21) != 0;
+        const load = word & (1 << 20) != 0;
+        const rn: u4 = @truncate(word >> 16);
+        const rd: u4 = @truncate(word >> 12);
+
+        const offset: u32 = if (reg_offset) blk: {
+            const rm: u4 = @truncate(word);
+            const val = self.armReg(rm, 8);
+            const amount: u5 = @truncate(word >> 7);
+            const sign = val >> 31 != 0;
+            break :blk switch (@as(u2, @truncate(word >> 5))) {
+                0 => val << amount,
+                1 => if (amount == 0) 0 else val >> amount,
+                2 => if (amount == 0) (if (sign) 0xffff_ffff else 0) else @bitCast(@as(i32, @bitCast(val)) >> amount),
+                3 => if (amount == 0) (val >> 1) | (@as(u32, @intFromBool(self.flagC())) << 31) else std.math.rotr(u32, val, amount),
+            };
+        } else word & 0xfff;
+
+        const base = self.armReg(rn, 8);
+        const adjusted = if (up) base +% offset else base -% offset;
+        const addr = if (pre) adjusted else base;
+
+        if (load) {
+            const val: u32 = if (byte_mode)
+                try bus.read(u8, addr)
+            else blk: {
+                const raw = try bus.read(u32, addr);
+                const rot: u5 = @intCast((addr & 3) * 8);
+                break :blk std.math.rotr(u32, raw, rot);
+            };
+            if (!pre or writeback) self.regs[rn] = adjusted;
+            self.regs[rd] = val;
+            if (rd == 15) {
+                self.regs[15] &= 0xffff_fffc;
+                return 5;
+            }
+        } else {
+            const stored = self.armReg(rd, 12);
+            if (byte_mode) {
+                try bus.write(u8, addr, @truncate(stored));
+            } else {
+                try bus.write(u32, addr, stored);
+            }
+            if (!pre or writeback) self.regs[rn] = adjusted;
+        }
+
+        self.regs[15] +%= 4;
         return if (load) 3 else 2;
+    }
+
+    fn armHalfTransfer(self: *Cpu, bus: *Bus, word: u32) Error!u32 {
+        const pre = word & (1 << 24) != 0;
+        const up = word & (1 << 23) != 0;
+        const imm_mode = word & (1 << 22) != 0;
+        const writeback = word & (1 << 21) != 0;
+        const load = word & (1 << 20) != 0;
+        const rn: u4 = @truncate(word >> 16);
+        const rd: u4 = @truncate(word >> 12);
+        const sh: u2 = @truncate(word >> 5);
+
+        const offset: u32 = if (imm_mode)
+            ((word >> 4) & 0xf0) | (word & 0xf)
+        else
+            self.armReg(@truncate(word), 8);
+
+        const base = self.armReg(rn, 8);
+        const adjusted = if (up) base +% offset else base -% offset;
+        const addr = if (pre) adjusted else base;
+
+        if (load) {
+            const val: u32 = switch (sh) {
+                1 => blk: {
+                    const raw: u32 = try bus.read(u16, addr);
+                    break :blk if (addr & 1 != 0) std.math.rotr(u32, raw, 8) else raw;
+                },
+                2 => @bitCast(@as(i32, @as(i8, @bitCast(try bus.read(u8, addr))))),
+                3 => if (addr & 1 != 0)
+                    @bitCast(@as(i32, @as(i8, @bitCast(try bus.read(u8, addr)))))
+                else
+                    @bitCast(@as(i32, @as(i16, @bitCast(try bus.read(u16, addr))))),
+                0 => unreachable,
+            };
+            if (!pre or writeback) self.regs[rn] = adjusted;
+            self.regs[rd] = val;
+            if (rd == 15) {
+                self.regs[15] &= 0xffff_fffc;
+                return 5;
+            }
+        } else {
+            if (sh != 1) return error.UnsupportedInstruction;
+            try bus.write(u16, addr, @truncate(self.armReg(rd, 12)));
+            if (!pre or writeback) self.regs[rn] = adjusted;
+        }
+
+        self.regs[15] +%= 4;
+        return if (load) 3 else 2;
+    }
+
+    fn armBlockTransfer(self: *Cpu, bus: *Bus, word: u32) Error!u32 {
+        const pre = word & (1 << 24) != 0;
+        const up = word & (1 << 23) != 0;
+        const psr_user = word & (1 << 22) != 0;
+        const writeback = word & (1 << 21) != 0;
+        const load = word & (1 << 20) != 0;
+        const rn: u4 = @truncate(word >> 16);
+        const rlist: u16 = @truncate(word);
+
+        const base = self.armReg(rn, 8);
+        const empty = rlist == 0;
+        const count: u32 = if (empty) 16 else @popCount(rlist);
+        const total_bytes = count * 4;
+        const final_base = if (up) base +% total_bytes else base -% total_bytes;
+
+        var addr: u32 = if (up)
+            (if (pre) base +% 4 else base)
+        else
+            (if (pre) final_base else final_base +% 4);
+
+        const user_bank = psr_user and (!load or (rlist & (1 << 15) == 0));
+        const saved_mode = self.currentMode();
+        if (user_bank and saved_mode != .user and saved_mode != .system) {
+            self.setMode(.user);
+        }
+        defer if (user_bank and saved_mode != self.currentMode()) {
+            self.setMode(saved_mode);
+        };
+
+        var cycles: u32 = 1;
+        if (empty) {
+            if (load) {
+                self.regs[15] = try bus.read(u32, addr) & 0xffff_fffc;
+                if (writeback) self.regs[rn] = final_base;
+                return 5;
+            } else {
+                try bus.write(u32, addr, self.armReg(15, 12));
+                if (writeback) self.regs[rn] = final_base;
+                self.regs[15] +%= 4;
+                return 3;
+            }
+        }
+
+        const first_reg: u4 = @intCast(@ctz(rlist));
+        var i: u5 = 0;
+        while (i < 16) : (i += 1) {
+            const bit = @as(u16, 1) << @as(u4, @intCast(i));
+            if (rlist & bit == 0) continue;
+            const reg_idx: u4 = @intCast(i);
+            if (load) {
+                self.regs[reg_idx] = try bus.read(u32, addr);
+            } else {
+                const val = if (reg_idx == rn and writeback and reg_idx != first_reg)
+                    final_base
+                else
+                    self.armReg(reg_idx, 12);
+                try bus.write(u32, addr, val);
+            }
+            addr +%= 4;
+            cycles += 1;
+        }
+
+        if (writeback and (!load or (rlist & (@as(u16, 1) << rn) == 0))) {
+            self.regs[rn] = final_base;
+        }
+
+        if (load and (rlist & (1 << 15) != 0)) {
+            if (psr_user and saved_mode != .user and saved_mode != .system) {
+                self.writeCpsr(self.spsr);
+            }
+            if (self.isThumb()) self.regs[15] &= 0xffff_fffe else self.regs[15] &= 0xffff_fffc;
+            return cycles + 2;
+        }
+
+        self.regs[15] +%= 4;
+        return cycles;
+    }
+
+    fn armSwp(self: *Cpu, bus: *Bus, word: u32) Error!u32 {
+        if (word & 0x0fb0_0ff0 != 0x0100_0090) return error.UnsupportedInstruction;
+        const byte_mode = word & (1 << 22) != 0;
+        const rn: u4 = @truncate(word >> 16);
+        const rd: u4 = @truncate(word >> 12);
+        const rm: u4 = @truncate(word);
+        if (rn == 15 or rd == 15 or rm == 15) return error.UnsupportedInstruction;
+
+        const addr = self.regs[rn];
+        if (byte_mode) {
+            const old = try bus.read(u8, addr);
+            try bus.write(u8, addr, @truncate(self.regs[rm]));
+            self.regs[rd] = old;
+        } else {
+            const raw = try bus.read(u32, addr);
+            const rot: u5 = @intCast((addr & 3) * 8);
+            const old = std.math.rotr(u32, raw, rot);
+            try bus.write(u32, addr, self.regs[rm]);
+            self.regs[rd] = old;
+        }
+        self.regs[15] +%= 4;
+        return 4;
+    }
+
+    // --- Thumb Decoder Table (1024 entries) ---
+
+    const ThumbFn = *const fn (*Cpu, *Bus, u16) Error!u32;
+
+    const thumb_table: [1024]ThumbFn = blk: {
+        @setEvalBranchQuota(10000);
+        var table: [1024]ThumbFn = undefined;
+        for (0..1024) |i| {
+            table[i] = decodeThumbEntry(@intCast(i));
+        }
+        break :blk table;
+    };
+
+    fn decodeThumbEntry(top10: u10) ThumbFn {
+        if (top10 >> 7 == 0b000) {
+            if ((top10 >> 5) == 0b000_11) return thumbAddSub;
+            return thumbShiftImm;
+        }
+        if (top10 >> 7 == 0b001) return thumbImmAlu;
+        if (top10 >> 4 == 0b010000) return thumbAlu;
+        if (top10 >> 4 == 0b010001) return thumbHiRegBx;
+        if (top10 >> 5 == 0b01001) return thumbLdrPc;
+        if (top10 >> 6 == 0b0101) {
+            return if (top10 & (1 << 3) != 0) thumbLoadStoreRegExt else thumbLoadStoreReg;
+        }
+        if (top10 >> 7 == 0b011) return thumbLoadStoreImm;
+        if (top10 >> 6 == 0b1000) return thumbLoadStoreHalfImm;
+        if (top10 >> 6 == 0b1001) return thumbLoadStoreSp;
+        if (top10 >> 6 == 0b1010) return thumbLoadAddr;
+        if (top10 >> 6 == 0b1011) {
+            if (top10 >> 2 == 0b1011_0000) return thumbAddSp;
+            if ((top10 & 0b1111_0110_00) == 0b1011_0100_00) return thumbPushPop;
+            return thumbUnimplemented;
+        }
+        if (top10 >> 6 == 0b1100) return thumbMultiLoadStore;
+        if (top10 >> 6 == 0b1101) {
+            if (top10 >> 2 == 0b1101_1111) return thumbUnimplemented; // SWI
+            if (top10 >> 2 == 0b1101_1110) return thumbUnimplemented; // Undefined
+            return thumbBranchCond;
+        }
+        if (top10 >> 5 == 0b11100) return thumbBranchUncond;
+        if (top10 >> 5 == 0b11110) return thumbBlPrefix;
+        if (top10 >> 5 == 0b11111) return thumbBlSuffix;
+        return thumbUnimplemented;
+    }
+
+    fn thumbUnimplemented(_: *Cpu, _: *Bus, _: u16) Error!u32 {
+        return error.UnsupportedInstruction;
+    }
+
+    fn thumbShiftImm(self: *Cpu, _: *Bus, op: u16) Error!u32 {
+        const kind: u2 = @truncate(op >> 11);
+        const imm: u5 = @truncate(op >> 6);
+        const rm: u3 = @truncate(op >> 3);
+        const rd: u3 = @truncate(op);
+        const val = self.regs[rm];
+
+        const res: u32 = switch (kind) {
+            0 => if (imm == 0) val else blk: {
+                self.setFlag(flag_c, (val >> (0 -% imm)) & 1 != 0);
+                break :blk val << imm;
+            },
+            1 => if (imm == 0) blk: {
+                self.setFlag(flag_c, val >> 31 != 0);
+                break :blk 0;
+            } else blk: {
+                self.setFlag(flag_c, (val >> (imm - 1)) & 1 != 0);
+                break :blk val >> imm;
+            },
+            2 => if (imm == 0) blk: {
+                const sign = val >> 31 != 0;
+                self.setFlag(flag_c, sign);
+                break :blk if (sign) 0xffff_ffff else 0;
+            } else blk: {
+                self.setFlag(flag_c, (val >> (imm - 1)) & 1 != 0);
+                break :blk @bitCast(@as(i32, @bitCast(val)) >> imm);
+            },
+            3 => unreachable,
+        };
+        self.regs[rd] = res;
+        self.setNz(res);
+        self.regs[15] +%= 2;
+        return 1;
+    }
+
+    fn thumbAddSub(self: *Cpu, _: *Bus, op: u16) Error!u32 {
+        const is_imm = op & (1 << 10) != 0;
+        const is_sub = op & (1 << 9) != 0;
+        const rn_or_imm: u3 = @truncate(op >> 6);
+        const rs: u3 = @truncate(op >> 3);
+        const rd: u3 = @truncate(op);
+
+        const a = self.regs[rs];
+        const b: u32 = if (is_imm) rn_or_imm else self.regs[rn_or_imm];
+        const res = if (is_sub) a -% b else a +% b;
+        self.regs[rd] = res;
+        if (is_sub) self.setSubFlags(a, b, res) else self.setAddFlags(a, b, res);
+        self.regs[15] +%= 2;
+        return 1;
+    }
+
+    fn thumbImmAlu(self: *Cpu, _: *Bus, op: u16) Error!u32 {
+        const kind: u2 = @truncate(op >> 11);
+        const rd: u3 = @truncate(op >> 8);
+        const imm: u32 = op & 0xff;
+        const a = self.regs[rd];
+
+        switch (kind) {
+            0 => { // MOV
+                self.regs[rd] = imm;
+                self.setNz(imm);
+            },
+            1 => self.setSubFlags(a, imm, a -% imm), // CMP
+            2 => { // ADD
+                const res = a +% imm;
+                self.regs[rd] = res;
+                self.setAddFlags(a, imm, res);
+            },
+            3 => { // SUB
+                const res = a -% imm;
+                self.regs[rd] = res;
+                self.setSubFlags(a, imm, res);
+            },
+        }
+        self.regs[15] +%= 2;
+        return 1;
+    }
+
+    fn thumbAlu(self: *Cpu, _: *Bus, op: u16) Error!u32 {
+        const alu_op: u4 = @truncate(op >> 6);
+        const rs: u3 = @truncate(op >> 3);
+        const rd: u3 = @truncate(op);
+        const a = self.regs[rd];
+        const b = self.regs[rs];
+        var cycles: u32 = 1;
+
+        switch (alu_op) {
+            0 => {
+                self.regs[rd] = a & b;
+                self.setNz(self.regs[rd]);
+            },
+            1 => {
+                self.regs[rd] = a ^ b;
+                self.setNz(self.regs[rd]);
+            },
+            2 => { // LSL
+                const s: u8 = @truncate(b);
+                const s5: u5 = @truncate(s);
+                const res: u32 = if (s == 0) a else if (s < 32) blk: {
+                    self.setFlag(flag_c, (a >> @as(u5, @intCast(32 - @as(u6, s5)))) & 1 != 0);
+                    break :blk a << s5;
+                } else if (s == 32) blk: {
+                    self.setFlag(flag_c, a & 1 != 0);
+                    break :blk 0;
+                } else blk: {
+                    self.setFlag(flag_c, false);
+                    break :blk 0;
+                };
+                self.regs[rd] = res;
+                self.setNz(res);
+                cycles = 2;
+            },
+            3 => { // LSR
+                const s: u8 = @truncate(b);
+                const s5: u5 = @truncate(s);
+                const res: u32 = if (s == 0) a else if (s < 32) blk: {
+                    self.setFlag(flag_c, (a >> @as(u5, @intCast(s - 1))) & 1 != 0);
+                    break :blk a >> s5;
+                } else if (s == 32) blk: {
+                    self.setFlag(flag_c, a >> 31 != 0);
+                    break :blk 0;
+                } else blk: {
+                    self.setFlag(flag_c, false);
+                    break :blk 0;
+                };
+                self.regs[rd] = res;
+                self.setNz(res);
+                cycles = 2;
+            },
+            4 => { // ASR
+                const s: u8 = @truncate(b);
+                const s5: u5 = @truncate(s);
+                const res: u32 = if (s == 0) a else if (s < 32) blk: {
+                    self.setFlag(flag_c, (a >> @as(u5, @intCast(s - 1))) & 1 != 0);
+                    break :blk @bitCast(@as(i32, @bitCast(a)) >> s5);
+                } else blk: {
+                    const sign = a >> 31 != 0;
+                    self.setFlag(flag_c, sign);
+                    break :blk if (sign) 0xffff_ffff else 0;
+                };
+                self.regs[rd] = res;
+                self.setNz(res);
+                cycles = 2;
+            },
+            5 => { // ADC
+                const res = a +% b +% @intFromBool(self.flagC());
+                self.regs[rd] = res;
+                self.setAdcFlags(a, b, self.flagC(), res);
+            },
+            6 => { // SBC
+                const res = a -% b -% @intFromBool(!self.flagC());
+                self.regs[rd] = res;
+                self.setSbcFlags(a, b, self.flagC(), res);
+            },
+            7 => { // ROR
+                const s: u8 = @truncate(b);
+                const s5: u5 = @truncate(s);
+                const res: u32 = if (s == 0) a else if (s5 == 0) blk: {
+                    self.setFlag(flag_c, a >> 31 != 0);
+                    break :blk a;
+                } else blk: {
+                    self.setFlag(flag_c, (a >> @as(u5, @intCast(s5 - 1))) & 1 != 0);
+                    break :blk std.math.rotr(u32, a, s5);
+                };
+                self.regs[rd] = res;
+                self.setNz(res);
+                cycles = 2;
+            },
+            8 => self.setNz(a & b), // TST
+            9 => { // NEG
+                const res = 0 -% b;
+                self.regs[rd] = res;
+                self.setSubFlags(0, b, res);
+            },
+            10 => self.setSubFlags(a, b, a -% b), // CMP
+            11 => self.setAddFlags(a, b, a +% b), // CMN
+            12 => {
+                self.regs[rd] = a | b;
+                self.setNz(self.regs[rd]);
+            },
+            13 => { // MUL
+                self.regs[rd] = a *% b;
+                self.setNz(self.regs[rd]);
+                cycles = 2;
+            },
+            14 => {
+                self.regs[rd] = a & ~b;
+                self.setNz(self.regs[rd]);
+            },
+            15 => {
+                self.regs[rd] = ~b;
+                self.setNz(self.regs[rd]);
+            },
+        }
+        self.regs[15] +%= 2;
+        return cycles;
+    }
+
+    fn thumbHiRegBx(self: *Cpu, _: *Bus, op: u16) Error!u32 {
+        const kind: u2 = @truncate(op >> 8);
+        const h1 = (op >> 7) & 1;
+        const h2 = (op >> 6) & 1;
+        const rs: u4 = @intCast((h2 << 3) | ((op >> 3) & 7));
+        const rd: u4 = @intCast((h1 << 3) | (op & 7));
+
+        const rs_val = self.regs[rs] +% (if (rs == 15) @as(u32, 4) else 0);
+        const rd_val = self.regs[rd] +% (if (rd == 15) @as(u32, 4) else 0);
+
+        switch (kind) {
+            0 => { // ADD
+                self.regs[rd] = rd_val +% rs_val;
+                if (rd == 15) {
+                    self.regs[15] &= 0xffff_fffe;
+                    return 3;
+                }
+            },
+            1 => self.setSubFlags(rd_val, rs_val, rd_val -% rs_val), // CMP
+            2 => { // MOV
+                self.regs[rd] = rs_val;
+                if (rd == 15) {
+                    self.regs[15] &= 0xffff_fffe;
+                    return 3;
+                }
+            },
+            3 => { // BX
+                const thumb = rs_val & 1 != 0;
+                self.setFlag(flag_t, thumb);
+                self.regs[15] = rs_val & (if (thumb) @as(u32, 0xffff_fffe) else 0xffff_fffc);
+                return 3;
+            },
+        }
+        self.regs[15] +%= 2;
+        return 1;
+    }
+
+    fn thumbLdrPc(self: *Cpu, bus: *Bus, op: u16) Error!u32 {
+        const rd: u3 = @truncate(op >> 8);
+        const offset: u32 = @as(u32, op & 0xff) * 4;
+        const pc_aligned = (self.regs[15] +% 4) & 0xffff_fffc;
+        self.regs[rd] = try bus.read(u32, pc_aligned +% offset);
+        self.regs[15] +%= 2;
+        return 3;
+    }
+
+    fn thumbLoadStoreReg(self: *Cpu, bus: *Bus, op: u16) Error!u32 {
+        const load = op & (1 << 11) != 0;
+        const byte_mode = op & (1 << 10) != 0;
+        const ro: u3 = @truncate(op >> 6);
+        const rb: u3 = @truncate(op >> 3);
+        const rd: u3 = @truncate(op);
+        const addr = self.regs[rb] +% self.regs[ro];
+
+        if (load) {
+            self.regs[rd] = if (byte_mode)
+                try bus.read(u8, addr)
+            else blk: {
+                const raw = try bus.read(u32, addr);
+                break :blk std.math.rotr(u32, raw, @as(u5, @intCast((addr & 3) * 8)));
+            };
+        } else {
+            if (byte_mode) try bus.write(u8, addr, @truncate(self.regs[rd])) else try bus.write(u32, addr, self.regs[rd]);
+        }
+        self.regs[15] +%= 2;
+        return if (load) 3 else 2;
+    }
+
+    fn thumbLoadStoreRegExt(self: *Cpu, bus: *Bus, op: u16) Error!u32 {
+        const kind: u2 = @truncate(op >> 10);
+        const ro: u3 = @truncate(op >> 6);
+        const rb: u3 = @truncate(op >> 3);
+        const rd: u3 = @truncate(op);
+        const addr = self.regs[rb] +% self.regs[ro];
+
+        switch (kind) {
+            0 => try bus.write(u16, addr, @truncate(self.regs[rd])), // STRH
+            1 => self.regs[rd] = @bitCast(@as(i32, @as(i8, @bitCast(try bus.read(u8, addr))))), // LDSB
+            2 => { // LDRH
+                const raw: u32 = try bus.read(u16, addr);
+                self.regs[rd] = if (addr & 1 != 0) std.math.rotr(u32, raw, 8) else raw;
+            },
+            3 => self.regs[rd] = if (addr & 1 != 0) // LDSH
+                @bitCast(@as(i32, @as(i8, @bitCast(try bus.read(u8, addr)))))
+            else
+                @bitCast(@as(i32, @as(i16, @bitCast(try bus.read(u16, addr))))),
+        }
+        self.regs[15] +%= 2;
+        return if (kind == 0) 2 else 3;
+    }
+
+    fn thumbLoadStoreImm(self: *Cpu, bus: *Bus, op: u16) Error!u32 {
+        const byte_mode = op & (1 << 12) != 0;
+        const load = op & (1 << 11) != 0;
+        const imm5: u32 = (op >> 6) & 0x1f;
+        const rb: u3 = @truncate(op >> 3);
+        const rd: u3 = @truncate(op);
+        const addr = self.regs[rb] +% (if (byte_mode) imm5 else imm5 * 4);
+
+        if (load) {
+            self.regs[rd] = if (byte_mode)
+                try bus.read(u8, addr)
+            else blk: {
+                const raw = try bus.read(u32, addr);
+                break :blk std.math.rotr(u32, raw, @as(u5, @intCast((addr & 3) * 8)));
+            };
+        } else {
+            if (byte_mode) try bus.write(u8, addr, @truncate(self.regs[rd])) else try bus.write(u32, addr, self.regs[rd]);
+        }
+        self.regs[15] +%= 2;
+        return if (load) 3 else 2;
+    }
+
+    fn thumbLoadStoreHalfImm(self: *Cpu, bus: *Bus, op: u16) Error!u32 {
+        const load = op & (1 << 11) != 0;
+        const imm5: u32 = (op >> 6) & 0x1f;
+        const rb: u3 = @truncate(op >> 3);
+        const rd: u3 = @truncate(op);
+        const addr = self.regs[rb] +% (imm5 * 2);
+
+        if (load) {
+            const raw: u32 = try bus.read(u16, addr);
+            self.regs[rd] = if (addr & 1 != 0) std.math.rotr(u32, raw, 8) else raw;
+        } else {
+            try bus.write(u16, addr, @truncate(self.regs[rd]));
+        }
+        self.regs[15] +%= 2;
+        return if (load) 3 else 2;
+    }
+
+    fn thumbLoadStoreSp(self: *Cpu, bus: *Bus, op: u16) Error!u32 {
+        const load = op & (1 << 11) != 0;
+        const rd: u3 = @truncate(op >> 8);
+        const addr = self.regs[13] +% (@as(u32, op & 0xff) * 4);
+
+        if (load) {
+            const raw = try bus.read(u32, addr);
+            self.regs[rd] = std.math.rotr(u32, raw, @as(u5, @intCast((addr & 3) * 8)));
+        } else {
+            try bus.write(u32, addr, self.regs[rd]);
+        }
+        self.regs[15] +%= 2;
+        return if (load) 3 else 2;
+    }
+
+    fn thumbLoadAddr(self: *Cpu, _: *Bus, op: u16) Error!u32 {
+        const use_sp = op & (1 << 11) != 0;
+        const rd: u3 = @truncate(op >> 8);
+        const imm = @as(u32, op & 0xff) * 4;
+        const base = if (use_sp) self.regs[13] else ((self.regs[15] +% 4) & 0xffff_fffc);
+        self.regs[rd] = base +% imm;
+        self.regs[15] +%= 2;
+        return 1;
+    }
+
+    fn thumbAddSp(self: *Cpu, _: *Bus, op: u16) Error!u32 {
+        const imm = @as(u32, op & 0x7f) * 4;
+        if (op & (1 << 7) != 0) self.regs[13] -%= imm else self.regs[13] +%= imm;
+        self.regs[15] +%= 2;
+        return 1;
+    }
+
+    fn thumbPushPop(self: *Cpu, bus: *Bus, op: u16) Error!u32 {
+        const load = op & (1 << 11) != 0;
+        const pc_lr = op & (1 << 8) != 0;
+        const rlist: u8 = @truncate(op);
+        var cycles: u32 = 1;
+
+        if (load) {
+            var addr = self.regs[13];
+            var i: u4 = 0;
+            while (i < 8) : (i += 1) {
+                if (rlist & (@as(u8, 1) << @as(u3, @intCast(i))) != 0) {
+                    self.regs[i] = try bus.read(u32, addr);
+                    addr +%= 4;
+                    cycles += 1;
+                }
+            }
+            if (pc_lr) {
+                self.regs[15] = try bus.read(u32, addr) & 0xffff_fffe;
+                addr +%= 4;
+                self.regs[13] = addr;
+                return cycles + 3;
+            }
+            self.regs[13] = addr;
+        } else {
+            const count: u32 = @popCount(rlist) + @intFromBool(pc_lr);
+            var addr = self.regs[13] -% (count * 4);
+            self.regs[13] = addr;
+            var i: u4 = 0;
+            while (i < 8) : (i += 1) {
+                if (rlist & (@as(u8, 1) << @as(u3, @intCast(i))) != 0) {
+                    try bus.write(u32, addr, self.regs[i]);
+                    addr +%= 4;
+                    cycles += 1;
+                }
+            }
+            if (pc_lr) {
+                try bus.write(u32, addr, self.regs[14]);
+                cycles += 1;
+            }
+        }
+        self.regs[15] +%= 2;
+        return cycles;
+    }
+
+    fn thumbMultiLoadStore(self: *Cpu, bus: *Bus, op: u16) Error!u32 {
+        const load = op & (1 << 11) != 0;
+        const rb: u3 = @truncate(op >> 8);
+        const rlist: u8 = @truncate(op);
+
+        if (rlist == 0) {
+            const addr = self.regs[rb];
+            self.regs[rb] = addr +% 0x40;
+            if (load) {
+                self.regs[15] = try bus.read(u32, addr) & 0xffff_fffe;
+                return 5;
+            } else {
+                try bus.write(u32, addr, self.regs[15] +% 6);
+                self.regs[15] +%= 2;
+                return 3;
+            }
+        }
+
+        var addr = self.regs[rb];
+        const final_base = addr +% (@as(u32, @popCount(rlist)) * 4);
+        const first_reg: u3 = @intCast(@ctz(rlist));
+        var cycles: u32 = 1;
+        var i: u4 = 0;
+        while (i < 8) : (i += 1) {
+            const reg_idx: u3 = @intCast(i);
+            if (rlist & (@as(u8, 1) << reg_idx) == 0) continue;
+            if (load) {
+                self.regs[reg_idx] = try bus.read(u32, addr);
+            } else {
+                const val = if (reg_idx == rb and reg_idx != first_reg) final_base else self.regs[reg_idx];
+                try bus.write(u32, addr, val);
+            }
+            addr +%= 4;
+            cycles += 1;
+        }
+        if (!load or (rlist & (@as(u8, 1) << rb) == 0)) {
+            self.regs[rb] = final_base;
+        }
+        self.regs[15] +%= 2;
+        return cycles;
+    }
+
+    fn thumbBranchCond(self: *Cpu, _: *Bus, op: u16) Error!u32 {
+        const cond: u4 = @truncate(op >> 8);
+        if (!self.condition(cond)) {
+            self.regs[15] +%= 2;
+            return 1;
+        }
+        const imm: i8 = @bitCast(@as(u8, @truncate(op)));
+        self.regs[15] = self.regs[15] +% 4 +% @as(u32, @bitCast(@as(i32, imm) * 2));
+        return 3;
+    }
+
+    fn thumbBranchUncond(self: *Cpu, _: *Bus, op: u16) Error!u32 {
+        const imm: i11 = @bitCast(@as(u11, @truncate(op)));
+        self.regs[15] = self.regs[15] +% 4 +% @as(u32, @bitCast(@as(i32, imm) * 2));
+        return 3;
+    }
+
+    fn thumbBlPrefix(self: *Cpu, _: *Bus, op: u16) Error!u32 {
+        const imm: i11 = @bitCast(@as(u11, @truncate(op)));
+        self.regs[14] = (self.regs[15] +% 4) +% @as(u32, @bitCast(@as(i32, imm) << 12));
+        self.regs[15] +%= 2;
+        return 1;
+    }
+
+    fn thumbBlSuffix(self: *Cpu, _: *Bus, op: u16) Error!u32 {
+        const next_pc = self.regs[15] +% 2;
+        const offset: u32 = @as(u32, op & 0x7ff) << 1;
+        self.regs[15] = self.regs[14] +% offset;
+        self.regs[14] = next_pc | 1;
+        return 3;
     }
 };
 
@@ -175,20 +1238,74 @@ test "ARM ADD wraps and sets flags followed by a conditional MOV" {
     cpu.regs[0] = 0xffff_ffff;
     _ = try cpu.step(&bus);
     try std.testing.expectEqual(@as(u32, 0), cpu.regs[0]);
-    try std.testing.expect(cpu.z and cpu.c and !cpu.v and !cpu.n);
+    try std.testing.expect(cpu.flagZ() and cpu.flagC() and !cpu.flagV() and !cpu.flagN());
     _ = try cpu.step(&bus);
     try std.testing.expectEqual(@as(u32, 0), cpu.regs[1]);
     _ = try cpu.step(&bus);
     try std.testing.expectEqual(@as(u32, 2), cpu.regs[1]);
 }
 
-test "ARM BX selects Thumb state and aligns its target" {
-    const rom = [_]u8{ 0x10, 0xff, 0x2f, 0xe1, 0, 0 };
+test "ARM BX enters Thumb and executes PUSH/POP/ADD" {
+    // ARM: bx r0 (0xe12fff10)
+    // Thumb at +4: push {r0, lr} (0xb501), adds r0, #5 (0x3005), pop {r1, pc} (0xbd02)
+    const rom = [_]u8{
+        0x10, 0xff, 0x2f, 0xe1,
+        0x01, 0xb5, 0x05, 0x30,
+        0x02, 0xbd,
+    };
     var bus: Bus = .{ .rom = &rom };
     var cpu = Cpu.init();
     cpu.regs[0] = bus_mod.rom_base + 5;
+    cpu.regs[14] = bus_mod.rom_base + 0x10;
     _ = try cpu.step(&bus);
-    try std.testing.expect(cpu.thumb);
+    try std.testing.expect(cpu.isThumb());
     try std.testing.expectEqual(bus_mod.rom_base + 4, cpu.regs[15]);
-    try std.testing.expectError(error.UnsupportedInstruction, cpu.step(&bus));
+    _ = try cpu.step(&bus); // push {r0, lr}
+    _ = try cpu.step(&bus); // adds r0, #5
+    try std.testing.expectEqual(bus_mod.rom_base + 10, cpu.regs[0]);
+    _ = try cpu.step(&bus); // pop {r1, pc}
+    try std.testing.expectEqual(bus_mod.rom_base + 5, cpu.regs[1]);
+    try std.testing.expectEqual(bus_mod.rom_base + 0x10, cpu.regs[15]);
+}
+
+test "ARM unaligned LDR rotates bytes and register shift reads PC+12" {
+    // ldr r0, [r1] (0xe5910000); mov r2, r15, lsl r3 (0xe1a0231f)
+    const rom = [_]u8{ 0x00, 0x00, 0x91, 0xe5, 0x1f, 0x23, 0xa0, 0xe1 };
+    var bus: Bus = .{ .rom = &rom };
+    try bus.write(u32, 0x0300_0000, 0x1122_3344);
+    var cpu = Cpu.init();
+    cpu.regs[1] = 0x0300_0001;
+    cpu.regs[3] = 0;
+    _ = try cpu.step(&bus);
+    try std.testing.expectEqual(@as(u32, 0x4411_2233), cpu.regs[0]);
+    _ = try cpu.step(&bus);
+    try std.testing.expectEqual(bus_mod.rom_base + 4 + 12, cpu.regs[2]);
+}
+
+test "ARM mode switching preserves banked SP, LR, and SPSR" {
+    var cpu = Cpu.init();
+    cpu.regs[14] = 0x1234_5678;
+    cpu.setMode(.irq);
+    try std.testing.expectEqual(@as(u32, 0x0300_7fa0), cpu.regs[13]);
+    cpu.regs[14] = 0xaaaa_bbbb;
+    cpu.spsr = 0x6000_001f;
+    cpu.setMode(.system);
+    try std.testing.expectEqual(@as(u32, 0x0300_7f00), cpu.regs[13]);
+    try std.testing.expectEqual(@as(u32, 0x1234_5678), cpu.regs[14]);
+    cpu.setMode(.irq);
+    try std.testing.expectEqual(@as(u32, 0xaaaa_bbbb), cpu.regs[14]);
+    try std.testing.expectEqual(@as(u32, 0x6000_001f), cpu.spsr);
+}
+
+test "ARM SMULL produces signed 64-bit product with flags" {
+    // smulls r0, r1, r2, r3 (0xe0d1_0392)
+    const rom = [_]u8{ 0x92, 0x03, 0xd1, 0xe0 };
+    var bus: Bus = .{ .rom = &rom };
+    var cpu = Cpu.init();
+    cpu.regs[2] = @bitCast(@as(i32, -0x1_0000));
+    cpu.regs[3] = 0x2_0000;
+    _ = try cpu.step(&bus);
+    try std.testing.expectEqual(@as(u32, 0), cpu.regs[0]);
+    try std.testing.expectEqual(@as(u32, 0xffff_fffe), cpu.regs[1]);
+    try std.testing.expect(cpu.flagN() and !cpu.flagZ());
 }
