@@ -143,26 +143,39 @@ fn renderObjects(bus: *const Bus, line: usize, pixels: []u16, bg_priority: *cons
     for (0..128) |slot| {
         const offset: u32 = @intCast(slot * 8);
         const attr0 = readHalf(&bus.oam, offset);
-        // Skip affine, disabled, and non-normal objects.
-        if (attr0 & 0x0f00 != 0) continue;
+        const affine = attr0 & 0x0100 != 0;
+        if (attr0 & 0x0c00 != 0 or (!affine and attr0 & 0x0200 != 0)) continue;
         const shape = attr0 >> 14;
         if (shape == 3) continue;
         const attr1 = readHalf(&bus.oam, offset + 2);
         const width, const height = dimensions[shape][attr1 >> 14];
+        const double = affine and attr0 & 0x0200 != 0;
+        const area_width = if (double) width * 2 else width;
+        const area_height = if (double) height * 2 else height;
         const y: u8 = @as(u8, @intCast(line)) -% @as(u8, @truncate(attr0));
-        if (y >= height) continue;
+        if (y >= area_height) continue;
+        const matrix = if (affine) readObjMatrix(bus, @truncate(attr1 >> 9)) else null;
         const attr2 = readHalf(&bus.oam, offset + 4);
         const priority: u8 = @intCast((attr2 >> 10) & 3);
         const eight_bpp = attr0 & 0x2000 != 0;
         const units: u32 = if (eight_bpp) 2 else 1;
         const tile_base: u32 = (attr2 & 0x03ff) & ~(if (linear) @as(u32, 0) else units - 1);
-        const py: u32 = if (attr1 & 0x2000 != 0) height - 1 - y else y;
         const origin: u9 = @truncate(attr1);
-        for (0..width) |local_x| {
+        for (0..area_width) |local_x| {
             const x = origin +% @as(u9, @intCast(local_x));
             // OBJ is above BG on ties; earlier OAM entries win OBJ ties.
             if (x >= screen_width or priority > bg_priority[x] or priority >= obj_priority[x]) continue;
-            const px: u32 = if (attr1 & 0x1000 != 0) width - 1 - @as(u32, @intCast(local_x)) else @intCast(local_x);
+            const px, const py = if (matrix) |m| coords: {
+                const dx = @as(i32, @intCast(local_x)) - @as(i32, @intCast(area_width / 2));
+                const dy = @as(i32, y) - @as(i32, @intCast(area_height / 2));
+                const sx = ((m[0] * dx + m[1] * dy) >> 8) + @as(i32, @intCast(width / 2));
+                const sy = ((m[2] * dx + m[3] * dy) >> 8) + @as(i32, @intCast(height / 2));
+                if (sx < 0 or sy < 0 or sx >= width or sy >= height) continue;
+                break :coords .{ @as(u32, @intCast(sx)), @as(u32, @intCast(sy)) };
+            } else .{
+                if (attr1 & 0x1000 != 0) width - 1 - @as(u32, @intCast(local_x)) else @as(u32, @intCast(local_x)),
+                if (attr1 & 0x2000 != 0) height - 1 - y else @as(u32, y),
+            };
             const tile_x = (px / 8) * units;
             const tile = if (linear)
                 tile_base + (py / 8) * (width / 8) * units + tile_x
@@ -177,6 +190,15 @@ fn renderObjects(bus: *const Bus, line: usize, pixels: []u16, bg_priority: *cons
             obj_priority[x] = priority;
         }
     }
+}
+
+fn readObjMatrix(bus: *const Bus, index: u5) [4]i32 {
+    const base = @as(u32, index) * 32 + 6;
+    var matrix: [4]i32 = undefined;
+    for (&matrix, 0..) |*value, i| {
+        value.* = @as(i16, @bitCast(readHalf(&bus.oam, base + @as(u32, @intCast(i)) * 8)));
+    }
+    return matrix;
 }
 
 fn readHalf(bytes: []const u8, offset: u32) u16 {
@@ -394,6 +416,37 @@ test "Mode 0 8bpp OBJ selects the correct tile row for both mappings" {
     try bus.write(u16, 0x0400_0000, 0x1040);
     _ = video.advance(&bus, cycles_per_line);
     try std.testing.expectEqual(@as(u16, 0x03e0), video.frame[screen_width]);
+}
+
+test "Mode 0 affine OBJ samples identity, rotation and double-size scaling" {
+    var bus: Bus = .{ .rom = &.{} };
+    try bus.write(u16, 0x0400_0000, 0x1040);
+    for (1..128) |slot| try bus.write(u16, 0x0700_0000 + @as(u32, @intCast(slot * 8)), 0x0200);
+    try bus.write(u16, 0x0700_0000, 0x0100);
+    try bus.write(u16, 0x0500_0202, 0x001f);
+    try bus.write(u16, 0x0601_0000 + 4 * 4, 0x0100); // Source pixel (2,4).
+    try bus.write(u16, 0x0700_0006, 0x0100);
+    try bus.write(u16, 0x0700_001e, 0x0100);
+    var video: Video = .{};
+    _ = video.advance(&bus, 4 * cycles_per_line + hblank_start);
+    try std.testing.expectEqualSlices(u16, &.{ 0, 0x001f, 0 }, video.frame[4 * screen_width + 1 ..][0..3]);
+
+    try bus.write(u16, 0x0700_0006, 0);
+    try bus.write(u16, 0x0700_000e, 0x0100);
+    try bus.write(u16, 0x0700_0016, 0xff00);
+    try bus.write(u16, 0x0700_001e, 0);
+    video = .{};
+    _ = video.advance(&bus, 2 * cycles_per_line + hblank_start);
+    try std.testing.expectEqualSlices(u16, &.{ 0, 0x001f, 0 }, video.frame[2 * screen_width + 3 ..][0..3]);
+
+    try bus.write(u16, 0x0700_0000, 0x0300);
+    try bus.write(u16, 0x0700_0006, 0x0080);
+    try bus.write(u16, 0x0700_000e, 0);
+    try bus.write(u16, 0x0700_0016, 0);
+    try bus.write(u16, 0x0700_001e, 0x0080);
+    video = .{};
+    _ = video.advance(&bus, 9 * cycles_per_line + hblank_start);
+    try std.testing.expectEqualSlices(u16, &.{ 0, 0x001f, 0x001f, 0 }, video.frame[9 * screen_width + 3 ..][0..4]);
 }
 
 test "VBlank transition triggers VBlank DMA" {
