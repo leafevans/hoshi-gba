@@ -38,6 +38,7 @@ pub const Emulator = struct {
         self.bus.window_out = 0;
         self.bus.blend_control = 0;
         self.bus.blend_alpha = 0;
+        self.bus.blend_y = 0;
         self.bus.vcount = 0;
         self.bus.keys = 0;
         self.bus.ie = 0;

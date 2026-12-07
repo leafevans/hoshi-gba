@@ -23,6 +23,7 @@ pub const Bus = struct {
     window_out: u16 = 0,
     blend_control: u16 = 0,
     blend_alpha: u16 = 0,
+    blend_y: u16 = 0,
     vcount: u16 = 0,
     keys: u10 = 0,
     ie: u16 = 0,
@@ -172,6 +173,10 @@ pub const Bus = struct {
                 },
                 0x0400_004a, 0x0400_004b => {
                     self.window_out = mergeHalf(self.window_out, T, aligned & 1, value) & 0x3f3f;
+                    return;
+                },
+                0x0400_0054...0x0400_0057 => {
+                    if (aligned == 0x0400_0054) self.blend_y = @as(u16, @truncate(value)) & 31;
                     return;
                 },
                 0x0400_0050...0x0400_0053 => {
