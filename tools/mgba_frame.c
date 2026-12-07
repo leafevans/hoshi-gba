@@ -206,8 +206,8 @@ static int run_libretro(const char *library_path, const char *rom_path,
     retro_get_system_info(&info);
     printf("%s %s\n", info.name, info.version);
 
-    FILE *rom = fopen(rom_path, "rb");
-    if (rom == NULL) {
+    FILE *rom = NULL;
+    if (fopen_s(&rom, rom_path, "rb") != 0) {
         return EXIT_ROM;
     }
     fseek(rom, 0, SEEK_END);
@@ -253,8 +253,8 @@ static int run_libretro(const char *library_path, const char *rom_path,
         return EXIT_NO_FRAME;
     }
 
-    FILE *out = fopen(output_path, "wb");
-    if (out == NULL) {
+    FILE *out = NULL;
+    if (fopen_s(&out, output_path, "wb") != 0) {
         return EXIT_OUTPUT;
     }
     const size_t written = fwrite(frame, sizeof(*frame), PIXEL_COUNT, out);
