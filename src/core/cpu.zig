@@ -152,6 +152,10 @@ pub const Cpu = struct {
             return 3;
         }
         const pc = self.regs[15];
+        if (!self.isThumb() and (pc == 0x0000_0018 or pc == 0x0000_0020)) {
+            self.instruction = null;
+            return try self.stepBiosIrqStub(bus, pc);
+        }
         self.instruction = null;
         if (self.isThumb()) {
             const half = try bus.read(u16, pc);
@@ -166,6 +170,39 @@ pub const Cpu = struct {
         }
         const idx = (((word >> 20) & 0xff) << 4) | ((word >> 4) & 0xf);
         return try arm_table[idx](self, bus, word);
+    }
+
+    fn stepBiosIrqStub(self: *Cpu, bus: *Bus, pc: u32) Error!u32 {
+        if (pc == 0x0000_0018) {
+            const saved = [_]u32{ self.regs[0], self.regs[1], self.regs[2], self.regs[3], self.regs[12], self.regs[14] };
+            var sp = self.regs[13] -% @as(u32, saved.len * 4);
+            self.regs[13] = sp;
+            for (saved) |val| {
+                try bus.write(u32, sp, val);
+                sp +%= 4;
+            }
+            const handler = try bus.read(u32, 0x0300_7ffc);
+            self.regs[14] = 0x0000_0020;
+            if (handler == 0) {
+                self.regs[15] = 0x0000_0020;
+            } else {
+                const thumb = handler & 1 != 0;
+                self.setFlag(flag_t, thumb);
+                self.regs[15] = handler & (if (thumb) @as(u32, 0xffff_fffe) else 0xffff_fffc);
+            }
+            return 8;
+        }
+        var sp = self.regs[13];
+        const restore_regs = [_]u4{ 0, 1, 2, 3, 12, 14 };
+        for (restore_regs) |reg| {
+            self.regs[reg] = try bus.read(u32, sp);
+            sp +%= 4;
+        }
+        self.regs[13] = sp;
+        const ret_pc = self.regs[14] -% 4;
+        self.writeCpsr(self.spsr);
+        self.regs[15] = ret_pc;
+        return 8;
     }
 
     fn condition(self: *const Cpu, cond: u4) bool {
@@ -248,6 +285,8 @@ pub const Cpu = struct {
         if ((hi & 0xfb) == 0x10 and lo == 0x0) return armMrs;
         // MSR: 0001_0R10 ... 0000 or 0011_0R10
         if (((hi & 0xfb) == 0x12 and lo == 0x0) or (hi & 0xfb) == 0x32) return armMsr;
+        // SWI: 1111_xxxx
+        if ((hi >> 4) == 0x0f) return armSwi;
         // Data Processing: 00I_opcode_S
         if ((hi & 0xc0) == 0x00) {
             if ((hi & 0x20) == 0 and (lo & 0x9) == 0x9) return armUnimplemented;
@@ -757,7 +796,7 @@ pub const Cpu = struct {
         }
         if (top10 >> 6 == 0b1100) return thumbMultiLoadStore;
         if (top10 >> 6 == 0b1101) {
-            if (top10 >> 2 == 0b1101_1111) return thumbUnimplemented; // SWI
+            if (top10 >> 2 == 0b1101_1111) return thumbSwi; // SWI
             if (top10 >> 2 == 0b1101_1110) return thumbUnimplemented; // Undefined
             return thumbBranchCond;
         }
@@ -765,6 +804,42 @@ pub const Cpu = struct {
         if (top10 >> 5 == 0b11110) return thumbBlPrefix;
         if (top10 >> 5 == 0b11111) return thumbBlSuffix;
         return thumbUnimplemented;
+    }
+
+    fn armSwi(self: *Cpu, bus: *Bus, word: u32) Error!u32 {
+        const comment: u8 = @truncate(word >> 16);
+        return try self.callBiosSwi(bus, comment, 4);
+    }
+
+    fn thumbSwi(self: *Cpu, bus: *Bus, op: u16) Error!u32 {
+        const comment: u8 = @truncate(op);
+        return try self.callBiosSwi(bus, comment, 2);
+    }
+
+    fn callBiosSwi(self: *Cpu, bus: *Bus, comment: u8, insn_size: u32) Error!u32 {
+        switch (comment) {
+            0x05 => { // VBlankIntrWait
+                const bios_if = try bus.read(u16, 0x0300_7ff8);
+                if (bios_if & 1 != 0) {
+                    try bus.write(u16, 0x0300_7ff8, bios_if & ~@as(u16, 1));
+                    self.regs[15] +%= insn_size;
+                }
+                return 3;
+            },
+            0x06 => { // Div
+                const num: i32 = @bitCast(self.regs[0]);
+                const den: i32 = @bitCast(self.regs[1]);
+                if (den == 0) return error.UnsupportedInstruction;
+                const q = @divTrunc(num, den);
+                const r = @rem(num, den);
+                self.regs[0] = @bitCast(q);
+                self.regs[1] = @bitCast(r);
+                self.regs[3] = @intCast(@abs(q));
+                self.regs[15] +%= insn_size;
+                return 10;
+            },
+            else => return error.UnsupportedInstruction,
+        }
     }
 
     fn thumbUnimplemented(_: *Cpu, _: *Bus, _: u16) Error!u32 {
@@ -1453,4 +1528,59 @@ test "CPU ignores IRQ when IME is zero or I flag is set" {
     cpu.setFlag(Cpu.flag_i, true);
     _ = try cpu.step(&bus);
     try std.testing.expectEqual(Mode.system, cpu.currentMode());
+}
+
+test "BIOS IRQ stub dispatches to 0x03007FFC handler and restores state" {
+    // 0x08000000: nop (ARM)
+    // 0x08000020: movs r4, #0x42 (0x2442); bx lr (0x4770)
+    var rom: [0x24]u8 = @splat(0);
+    rom[0..4].* = .{ 0, 0, 0xa0, 0xe1 };
+    rom[0x20..0x24].* = .{ 0x42, 0x24, 0x70, 0x47 };
+
+    var bus: Bus = .{ .rom = &rom, .ime = 1, .ie = 1, .irq_flags = 1 };
+    try bus.write(u32, 0x0300_7ffc, bus_mod.rom_base + 0x21); // Thumb handler
+
+    var cpu = Cpu.init();
+    cpu.setFlag(Cpu.flag_i, false);
+    cpu.regs[0] = 0x1111_2222;
+    const orig_cpsr = cpu.cpsr;
+
+    _ = try cpu.step(&bus); // Enter IRQ -> 0x18
+    try std.testing.expectEqual(@as(u32, 0x0000_0018), cpu.regs[15]);
+    _ = try cpu.step(&bus); // BIOS stub -> Thumb handler
+    try std.testing.expect(cpu.isThumb());
+    try std.testing.expectEqual(bus_mod.rom_base + 0x20, cpu.regs[15]);
+    _ = try cpu.step(&bus); // movs r4, #0x42
+    _ = try cpu.step(&bus); // bx lr -> 0x20
+    try std.testing.expectEqual(@as(u32, 0x0000_0020), cpu.regs[15]);
+    _ = try cpu.step(&bus); // BIOS return -> 0x08000000
+    try std.testing.expectEqual(Mode.system, cpu.currentMode());
+    try std.testing.expectEqual(orig_cpsr, cpu.cpsr);
+    try std.testing.expectEqual(bus_mod.rom_base, cpu.regs[15]);
+    try std.testing.expectEqual(@as(u32, 0x1111_2222), cpu.regs[0]);
+    try std.testing.expectEqual(@as(u32, 0x42), cpu.regs[4]);
+}
+
+test "ARM and Thumb SWI handle Div (0x06) and VBlankIntrWait (0x05)" {
+    // Thumb: swi #6 (0xdf06)
+    // ARM (+4): swi #5 (0xef050000)
+    const rom = [_]u8{ 0x06, 0xdf, 0, 0, 0, 0, 0x05, 0xef };
+    var bus: Bus = .{ .rom = &rom };
+    var cpu = Cpu.init();
+    cpu.setFlag(Cpu.flag_t, true);
+    cpu.regs[0] = @bitCast(@as(i32, -23));
+    cpu.regs[1] = 5;
+    _ = try cpu.step(&bus);
+    try std.testing.expectEqual(@as(i32, -4), @as(i32, @bitCast(cpu.regs[0])));
+    try std.testing.expectEqual(@as(i32, -3), @as(i32, @bitCast(cpu.regs[1])));
+    try std.testing.expectEqual(@as(u32, 4), cpu.regs[3]);
+
+    cpu.setFlag(Cpu.flag_t, false);
+    cpu.regs[15] = bus_mod.rom_base + 4;
+    _ = try cpu.step(&bus); // Wait while 0x03007FF8 bit 0 is 0
+    try std.testing.expectEqual(bus_mod.rom_base + 4, cpu.regs[15]);
+    try bus.write(u16, 0x0300_7ff8, 1);
+    _ = try cpu.step(&bus); // Advances once VBlank flag is set
+    try std.testing.expectEqual(bus_mod.rom_base + 8, cpu.regs[15]);
+    try std.testing.expectEqual(@as(u16, 0), try bus.read(u16, 0x0300_7ff8));
 }
