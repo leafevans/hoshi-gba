@@ -43,3 +43,14 @@ zig objcopy -O binary -j .text mode0_obj.o tests/fixtures/mode0_obj.gba
 ```
 
 Expected SHA-256: `b1ab397c546bd6a89bff4812a8c0c8b2631d597defa27e4269fcb3c7985efade`.
+
+## Timer IRQ fixture
+
+[timer_irq.s](<timer_irq.s>) builds [timer_irq.gba](<timer_irq.gba>), a headless BIOS-HLE regression. The guest configures TM0 and its IRQ callback, observes and acknowledges IF in the callback, disables the timer, and writes a completion marker after returning to mainline. It has a padded cartridge entry point rather than a hardware boot header.
+
+```sh
+zig cc -target arm-freestanding-eabi -mcpu=arm7tdmi -c tests/fixtures/timer_irq.s -o timer_irq.o
+zig objcopy -O binary -j .text timer_irq.o tests/fixtures/timer_irq.gba
+```
+
+Expected SHA-256: `54a656780caf8e684fbf8b899cfcc5baa7bbcc0f5c5a788a67a1097bdd217c5a`.

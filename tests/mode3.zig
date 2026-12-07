@@ -82,6 +82,16 @@ test "Mode 0 ROM moves an OAM sprite behind the foreground at VBlank" {
     try std.testing.expectEqualSlices(u16, &.{ 0x03e0, 0x001f, 0x001f, 0x001f, 0x001f, 0x7c00 }, emu.framebuffer()[row + 15 ..][0..6]);
 }
 
+test "Timer ROM observes overflow IF, acknowledges IRQ, and resumes mainline" {
+    const emu = try std.testing.allocator.create(gba.Emulator);
+    defer std.testing.allocator.destroy(emu);
+    try emu.init(@embedFile("fixtures/timer_irq.gba"));
+    try tick(emu);
+    try std.testing.expectEqual(@as(u32, 8), try emu.bus.read(u32, 0x0300_0000));
+    try std.testing.expectEqual(@as(u32, 2), try emu.bus.read(u32, 0x0300_0004));
+    try std.testing.expectEqual(@as(u16, 0), try emu.bus.read(u16, 0x0400_0202));
+}
+
 test "unsupported ARM instruction records its address and encoding" {
     var invalid: [0xc0]u8 = @splat(0);
     invalid[0..4].* = .{ 0, 0, 0, 0xef }; // SWI #0
