@@ -22,6 +22,18 @@ On Windows, run the optional headless comparison from the repository root with Z
 
 Headless export samples at VBlank entry (line 160), matching when mGBA completes a visible frame. The desktop/core `runFrame` still returns at line 0. With the old export boundary, each new key mask arrived after the fixture's previous VBlank input update, so movement appeared one sample later. With no input, a one-frame Right press, or a two-frame Right press followed by release, samples 2 through 5 match byte for byte against mGBA `0.11-205-1cf9aba` (DLL SHA-256 `d90365d5d6b779efb1d45957b3de76deaac0472c0adb09a408b263f2687b2a75`). Sample 1 still first differs at (0,5), blue versus forced-blank white. The reference's BIOS-less video reset starts at VCOUNT 126, whereas HoshiGBA starts at line 0; the first sample therefore begins from different video state. This is separate from the input sampling boundary. The initial line difference is known, but the two startup paths have not been fully aligned or verified against hardware. The upstream mGBA Test Suite timer, timer-IRQ, and DMA ROM cases have not been run; the local timer-IRQ fixture tests one complete overflow-to-return path independently.
 
+### Timing baseline
+
+The self-authored [timing probe](../tests/fixtures/README.md#timer-and-dma-timing-probe) runs on both HoshiGBA and mGBA `0.11-205-1cf9aba`. The first two pixels of sample 2 encode the results:
+
+| Measurement | HoshiGBA | mGBA |
+| --- | ---: | ---: |
+| First TM0 read after enabling `/1` | 2 | 7 |
+| TM0 delta across immediate DMA3 (64 words, EWRAM to IWRAM) | 5 | 469 |
+| TM0 overflow to IRQ entry latency | Not measured | Not measured |
+
+The DMA delta includes surrounding instructions. These results reflect guest-observed cycles, not an isolated timer enable delay or DMA duration. HoshiGBA currently does not charge guest cycles for DMA, and CPU wait states are not modeled. The timer IRQ ROM still verifies callback delivery and return, not interrupt latency. No cycle constants were changed based on this comparison.
+
 ## Verified behavior
 
 Run `zig build test --summary all` with Zig 0.17.1. The tests do not require SDL or a BIOS image. Both self-authored Mode 3 ROMs are covered by headless integration tests. The CPU tests step instruction bytes through the guest bus and check registers, flags, and execution state:
