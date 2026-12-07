@@ -18,6 +18,7 @@ pub const Bus = struct {
     bgcnt: [4]u16 = @splat(0),
     bghofs: [4]u16 = @splat(0),
     bgvofs: [4]u16 = @splat(0),
+    window_out: u16 = 0,
     blend_control: u16 = 0,
     blend_alpha: u16 = 0,
     vcount: u16 = 0,
@@ -156,6 +157,10 @@ pub const Bus = struct {
                 // The Mode 3 renderer currently supports only the identity BG2 transform.
                 0x0400_0020, 0x0400_0026 => if (T != u16 or value != 0x0100) return error.UnmappedAddress else return,
                 0x0400_0022, 0x0400_0024 => if (T != u16 or value != 0) return error.UnmappedAddress else return,
+                0x0400_004a, 0x0400_004b => {
+                    self.window_out = mergeHalf(self.window_out, T, aligned & 1, value) & 0x3f3f;
+                    return;
+                },
                 0x0400_0050...0x0400_0053 => {
                     if (T == u32) {
                         self.blend_control = @as(u16, @truncate(value)) & 0x3fff;
@@ -238,6 +243,7 @@ pub const Bus = struct {
                 const idx: u2 = @truncate((address - 0x0400_0100) >> 2);
                 return self.timers.readHalf(idx, (address & 2) != 0);
             },
+            0x0400_004a => self.window_out,
             0x0400_0050 => self.blend_control,
             0x0400_0052 => self.blend_alpha,
             0x0400_0130 => @as(u16, ~self.keys),

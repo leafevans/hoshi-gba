@@ -33,6 +33,7 @@ pub const Emulator = struct {
         self.bus.bgcnt = @splat(0);
         self.bus.bghofs = @splat(0);
         self.bus.bgvofs = @splat(0);
+        self.bus.window_out = 0;
         self.bus.blend_control = 0;
         self.bus.blend_alpha = 0;
         self.bus.vcount = 0;

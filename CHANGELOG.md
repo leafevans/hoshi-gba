@@ -17,6 +17,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 - Scanline rendering for Mode 3, paletted Mode 4 page flipping, and Mode 0 tile backgrounds with priority layering.
 - Normal Mode 0 sprites with 4/8-bit palettes, 1D/2D tile mapping, and background priority composition.
 - Semi-transparent Mode 0 sprites can alpha-blend with an eligible background or backdrop.
+- Mode 0 OBJ windows select which backgrounds and sprites are visible inside and outside the sprite mask.
 
 ### Changed
 

@@ -78,19 +78,24 @@ pub const Video = struct {
     /// Mode 0: tile backgrounds BG0-BG3 with scroll but no affine transform.
     fn renderText(self: *Video, bus: *const Bus, line: usize, pixels: []u16) void {
         @memset(pixels, paletteColor(bus, 0));
+        var masks: [screen_width]u8 = @splat(0x3f);
         var priority: [screen_width]u8 = @splat(4);
         var targets: [screen_width]u3 = @splat(5); // Backdrop
+        if (bus.dispcnt & 0x8000 != 0) {
+            @memset(&masks, @truncate(bus.window_out));
+            if (bus.dispcnt & 0x1000 != 0) renderObjects(true, bus, line, pixels, &priority, &targets, &masks);
+        }
         var bg: usize = 4;
         // Lower BG numbers win ties, so draw from BG3 down to BG0.
         while (bg > 0) {
             bg -= 1;
             if (bus.dispcnt & (@as(u16, 0x0100) << @intCast(bg)) == 0) continue;
-            self.renderBackground(bus, @intCast(bg), line, pixels, &priority, &targets);
+            self.renderBackground(bus, @intCast(bg), line, pixels, &priority, &targets, &masks);
         }
-        if (bus.dispcnt & 0x1000 != 0) renderObjects(bus, line, pixels, &priority, &targets);
+        if (bus.dispcnt & 0x1000 != 0) renderObjects(false, bus, line, pixels, &priority, &targets, &masks);
     }
 
-    fn renderBackground(self: *Video, bus: *const Bus, bg: u2, line: usize, pixels: []u16, priority: *[screen_width]u8, targets: *[screen_width]u3) void {
+    fn renderBackground(self: *Video, bus: *const Bus, bg: u2, line: usize, pixels: []u16, priority: *[screen_width]u8, targets: *[screen_width]u3, masks: *const [screen_width]u8) void {
         _ = self;
         const control = bus.bgcnt[bg];
         const bg_priority: u8 = @truncate(control & 3);
@@ -106,7 +111,7 @@ pub const Video = struct {
         const sy = (@as(u32, @intCast(line)) + vertical) % map_height;
 
         for (pixels, 0..) |*pixel, x| {
-            if (bg_priority > priority[x]) continue;
+            if (masks[x] & (@as(u8, 1) << bg) == 0 or bg_priority > priority[x]) continue;
             const sx = (@as(u32, @intCast(x)) + horizontal) % map_width;
             const tile_x = sx & 0xff;
             const tile_y = sy & 0xff;
@@ -134,7 +139,7 @@ pub const Video = struct {
     }
 };
 
-fn renderObjects(bus: *const Bus, line: usize, pixels: []u16, bg_priority: *const [screen_width]u8, targets: *const [screen_width]u3) void {
+fn renderObjects(comptime window_pass: bool, bus: *const Bus, line: usize, pixels: []u16, bg_priority: *const [screen_width]u8, targets: *const [screen_width]u3, masks: *[screen_width]u8) void {
     const dimensions = [3][4][2]u32{
         .{ .{ 8, 8 }, .{ 16, 16 }, .{ 32, 32 }, .{ 64, 64 } },
         .{ .{ 16, 8 }, .{ 32, 8 }, .{ 32, 16 }, .{ 64, 32 } },
@@ -149,7 +154,8 @@ fn renderObjects(bus: *const Bus, line: usize, pixels: []u16, bg_priority: *cons
         const attr0 = readHalf(&bus.oam, offset);
         const affine = attr0 & 0x0100 != 0;
         const object_mode = (attr0 >> 10) & 3;
-        if (object_mode >= 2 or (!affine and attr0 & 0x0200 != 0)) continue;
+        if ((if (window_pass) object_mode != 2 else object_mode >= 2) or
+            (!affine and attr0 & 0x0200 != 0)) continue;
         const shape = attr0 >> 14;
         if (shape == 3) continue;
         const attr1 = readHalf(&bus.oam, offset + 2);
@@ -169,7 +175,8 @@ fn renderObjects(bus: *const Bus, line: usize, pixels: []u16, bg_priority: *cons
         for (0..area_width) |local_x| {
             const x = origin +% @as(u9, @intCast(local_x));
             // OBJ is above BG on ties; earlier OAM entries win OBJ ties.
-            if (x >= screen_width or priority > bg_priority[x] or priority >= obj_priority[x]) continue;
+            if (x >= screen_width) continue;
+            if (!window_pass and (masks[x] & 0x10 == 0 or priority > bg_priority[x] or priority >= obj_priority[x])) continue;
             const px, const py = if (matrix) |m| coords: {
                 const dx = @as(i32, @intCast(local_x)) - @as(i32, @intCast(area_width / 2));
                 const dy = @as(i32, y) - @as(i32, @intCast(area_height / 2));
@@ -190,6 +197,10 @@ fn renderObjects(bus: *const Bus, line: usize, pixels: []u16, bg_priority: *cons
             const byte = bus.vram[0x10000 + row_offset + (px & 7) * units / 2];
             const index = if (eight_bpp) byte else if (px & 1 == 0) byte & 15 else byte >> 4;
             if (index == 0) continue;
+            if (window_pass) {
+                masks[x] = @truncate(bus.window_out >> 8);
+                continue;
+            }
             const bank: u16 = if (eight_bpp) 0 else (attr2 >> 12) * 16;
             colors[x] = paletteColor(bus, 256 + bank + index);
             semi_transparent[x] = object_mode == 1;
@@ -198,11 +209,13 @@ fn renderObjects(bus: *const Bus, line: usize, pixels: []u16, bg_priority: *cons
     }
 
     // Resolve the winning OBJ first; overlapping sprites never blend together.
+    if (window_pass) return;
     const eva = @min(bus.blend_alpha & 31, 16);
     const evb = @min((bus.blend_alpha >> 8) & 31, 16);
     for (pixels, 0..) |*pixel, x| {
         if (obj_priority[x] == 4) continue;
         const target = @as(u16, 0x0100) << targets[x];
+        // Semi-transparent OBJ forces alpha even when the window disables effects.
         pixel.* = if (semi_transparent[x] and bus.blend_control & target != 0)
             alphaBlend(colors[x], pixel.*, eva, evb)
         else
@@ -512,6 +525,40 @@ test "Mode 0 semi-transparent OBJ blends only with the visible selected backgrou
     try std.testing.expectEqual(@as(u16, 0x001f), video.frame[2 * screen_width]); // BG0 blocks blending.
     try std.testing.expectEqual(@as(u16, 0x03ff), video.frame[2 * screen_width + 1]); // Blend with backdrop, never the other OBJ.
     try std.testing.expectEqual(@as(u16, 0x001f), alphaBlend(0x001f, 0x001f, 16, 16));
+}
+
+test "Mode 0 OBJ window uses nonzero texels to select visibility without drawing the mask" {
+    var bus: Bus = .{ .rom = &.{} };
+    var video: Video = .{};
+    try bus.write(u16, 0x0400_0000, 0x9100);
+    try bus.write(u16, 0x0400_0008, 0x0101);
+    try bus.write(u16, 0x0500_0000, 0x03e0); // Green backdrop.
+    try bus.write(u16, 0x0500_0002, 0x7c00); // Blue BG0.
+    try bus.write(u16, 0x0500_0202, 0x001f); // Red OBJ.
+    try bus.write(u16, 0x0700_0000, 0x0800); // Window OBJ.
+    try bus.write(u16, 0x0700_0008, 0x0400); // Semi-transparent OBJ.
+    try bus.write(u16, 0x0700_000c, 1);
+    for (2..128) |slot| try bus.write(u16, 0x0700_0000 + @as(u32, @intCast(slot * 8)), 0x0200);
+    for (0..3) |row| {
+        const offset: u32 = @intCast(row * 4);
+        try bus.write(u16, 0x0600_0000 + offset, 0x1111);
+        try bus.write(u16, 0x0601_0000 + offset, 0x0010); // Mask only at x=1.
+        try bus.write(u16, 0x0601_0020 + offset, 0x0111);
+    }
+    try bus.write(u8, 0x0400_004a, 0xc1); // Outside: BG0 only.
+    try bus.write(u8, 0x0400_004b, 0xd0); // Inside: OBJ only, effects disabled.
+    try std.testing.expectEqual(@as(u16, 0x1001), try bus.read(u16, 0x0400_004a));
+    try bus.write(u32, 0x0400_0050, 0x0808_2000); // Blend with backdrop.
+    _ = video.advance(&bus, hblank_start);
+    try std.testing.expectEqualSlices(u16, &.{ 0x7c00, 0x01ef, 0x7c00 }, video.frame[0..3]);
+
+    try bus.write(u8, 0x0400_004b, 0); // Hide both layers inside the window.
+    _ = video.advance(&bus, cycles_per_line);
+    try std.testing.expectEqualSlices(u16, &.{ 0x7c00, 0x03e0, 0x7c00 }, video.frame[screen_width..][0..3]);
+
+    try bus.write(u16, 0x0400_0000, 0x1100); // Window disabled: ignore WINOUT.
+    _ = video.advance(&bus, cycles_per_line);
+    try std.testing.expectEqualSlices(u16, &.{ 0x001f, 0x001f, 0x001f }, video.frame[2 * screen_width ..][0..3]);
 }
 
 test "VBlank transition triggers VBlank DMA" {
