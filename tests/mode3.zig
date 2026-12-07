@@ -127,6 +127,15 @@ test "A ROM clearing forced blank on line 8 leaves earlier scanlines white" {
     for (emu.framebuffer()[split..]) |pixel| try std.testing.expectEqual(@as(u16, 0), pixel);
 }
 
+test "Immediately following CPU read includes the DMA3 RAM stall in TM0" {
+    const emu = try std.testing.allocator.create(gba.Emulator);
+    defer std.testing.allocator.destroy(emu);
+    try emu.init(@embedFile("fixtures/timing_probe.gba"));
+    try emu.runToVBlank();
+    // 5 surrounding instruction cycles, 2 setup cycles, 7 cycles per word.
+    try std.testing.expectEqual(@as(u16, 5 + 2 + 64 * 7), emu.framebuffer()[1]);
+}
+
 test "Timer ROM observes overflow IF, acknowledges IRQ, and resumes mainline" {
     const emu = try std.testing.allocator.create(gba.Emulator);
     defer std.testing.allocator.destroy(emu);

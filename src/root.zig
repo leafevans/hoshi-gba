@@ -15,6 +15,8 @@ pub const Emulator = struct {
     cpu: cpu_mod.Cpu,
     video: video_mod.Video,
     fault: ?Fault,
+    dma_stall: u32,
+    dma_irq: u16,
 
     pub const Fault = struct { pc: u32, instruction: ?u32 };
 
@@ -51,6 +53,8 @@ pub const Emulator = struct {
         self.bus.timers = .{};
         self.cpu = .init();
         self.video.cycle = 0;
+        self.dma_stall = 0;
+        self.dma_irq = 0;
         @memset(&self.video.frame, 0x7fff);
         self.fault = null;
     }
@@ -76,16 +80,35 @@ pub const Emulator = struct {
         while (true) {
             const old_line = self.bus.vcount;
             const pc = self.cpu.regs[15];
-            const cycles = self.cpu.step(&self.bus) catch |err| {
-                self.fault = .{ .pc = pc, .instruction = self.cpu.instruction };
-                return err;
-            };
+            const stalled = self.dma_stall != 0;
+            const cycles = if (stalled)
+                @min(self.dma_stall, video_mod.cycles_per_line - self.video.cycle % video_mod.cycles_per_line)
+            else
+                self.cpu.step(&self.bus) catch |err| {
+                    self.fault = .{ .pc = pc, .instruction = self.cpu.instruction };
+                    return err;
+                };
             self.bus.irq_flags |= self.bus.timers.advance(cycles);
             const wrapped = self.video.advance(&self.bus, cycles);
-            self.bus.irq_flags |= self.bus.dma.runPending(&self.bus) catch |err| {
-                self.fault = .{ .pc = pc, .instruction = self.cpu.instruction };
-                return err;
-            };
+            if (stalled) {
+                self.dma_stall -= cycles;
+                if (self.dma_stall == 0) {
+                    self.bus.irq_flags |= self.dma_irq;
+                    self.dma_irq = 0;
+                }
+            }
+            if (self.dma_stall == 0) {
+                const completion = self.bus.dma.runPendingTimed(&self.bus) catch |err| {
+                    self.fault = .{ .pc = pc, .instruction = self.cpu.instruction };
+                    return err;
+                };
+                self.dma_stall = completion.cycles;
+                if (completion.cycles == 0) {
+                    self.bus.irq_flags |= completion.irq_mask;
+                } else {
+                    self.dma_irq = completion.irq_mask;
+                }
+            }
             if (if (vblank) old_line < screen_height and self.bus.vcount == screen_height else wrapped) break;
         }
     }

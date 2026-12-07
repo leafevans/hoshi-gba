@@ -10,7 +10,7 @@
 
 The host loads SDL at runtime. The core does not use host time, files, or platform APIs. It counts guest cycles and advances the 228-line frame using 1,232 cycles per line. The host submits input as a pressed-bit mask; only the guest bus exposes the inverted KEYINPUT register. On an execution error the core records the guest PC and fetched instruction, if available.
 
-The core skips BIOS execution and interprets ARM and Thumb instructions, including banked CPU modes. Timers, CPU IRQ entry, and immediate and display-triggered DMA are implemented with approximate timing. The built-in IRQ stub dispatches to the cartridge's callback without a BIOS image; it is not a full BIOS implementation. Instruction timing does not model bus wait states, and DMA transfers do not consume guest cycles yet. Modes 3 and 4 draw visible lines at HBlank before that line's DMA, using an identity BG2 transform. Mode 4 reads 8-bit indices from the selected VRAM page and resolves them through the background palette. Mode 0 composes tile backgrounds BG0-BG3 with per-background control, scroll, 4/8-bit tile data, palette banks, and priority ordering. Mode 0 also renders normal and affine OBJ with 4/8-bit tile data, 1D/2D mapping, and BG/OBJ priority composition. Semi-transparent OBJ can alpha-blend with the visible background or backdrop selected in BLDCNT. Mode 0 supports WIN0, WIN1, and OBJ windows for BG and OBJ visibility, with WIN0 taking priority over WIN1, then OBJ, then the outside region. Window bounds are sampled per scanline. Mode 0 resolves the two frontmost visible layers per pixel before applying alpha blending or BLDY brightening and darkening. Normal effects require first-target selection and window permission; semi-transparent OBJ forces alpha blending with an eligible second target even if the window disables effects. Mode 1 reuses the text BG0/BG1 and OBJ samplers and the same pixel compositor, adding tiled affine BG2 with signed reference coordinates, 8.8 matrix coefficients, and optional coordinate wrapping. Per-line OBJ cycle limits and the remaining display modes are not implemented. Windows is the current desktop target; mobile packaging is out of scope.
+The core skips BIOS execution and interprets ARM and Thumb instructions, including banked CPU modes. Timers, CPU IRQ entry, and immediate and display-triggered DMA are implemented with approximate timing. The built-in IRQ stub dispatches to the cartridge's callback without a BIOS image; it is not a full BIOS implementation. Instruction timing does not model CPU bus wait states. Only incrementing 32-bit immediate DMA3 from EWRAM to IWRAM charges guest cycles; the copy is still atomic, not modeled beat by beat. Modes 3 and 4 draw visible lines at HBlank before that line's DMA, using an identity BG2 transform. Mode 4 reads 8-bit indices from the selected VRAM page and resolves them through the background palette. Mode 0 composes tile backgrounds BG0-BG3 with per-background control, scroll, 4/8-bit tile data, palette banks, and priority ordering. Mode 0 also renders normal and affine OBJ with 4/8-bit tile data, 1D/2D mapping, and BG/OBJ priority composition. Semi-transparent OBJ can alpha-blend with the visible background or backdrop selected in BLDCNT. Mode 0 supports WIN0, WIN1, and OBJ windows for BG and OBJ visibility, with WIN0 taking priority over WIN1, then OBJ, then the outside region. Window bounds are sampled per scanline. Mode 0 resolves the two frontmost visible layers per pixel before applying alpha blending or BLDY brightening and darkening. Normal effects require first-target selection and window permission; semi-transparent OBJ forces alpha blending with an eligible second target even if the window disables effects. Mode 1 reuses the text BG0/BG1 and OBJ samplers and the same pixel compositor, adding tiled affine BG2 with signed reference coordinates, 8.8 matrix coefficients, and optional coordinate wrapping. Per-line OBJ cycle limits and the remaining display modes are not implemented. Windows is the current desktop target; mobile packaging is out of scope.
 
 ## Reference validation
 
@@ -26,13 +26,14 @@ Headless export samples at VBlank entry (line 160), matching when mGBA completes
 
 The self-authored [timing probe](../tests/fixtures/README.md#timer-and-dma-timing-probe) runs on both HoshiGBA and mGBA `0.11-205-1cf9aba`. The first two pixels of sample 2 encode the results:
 
-| Measurement | HoshiGBA | mGBA |
-| --- | ---: | ---: |
-| First TM0 read after enabling `/1` | 2 | 7 |
-| TM0 delta across immediate DMA3 (64 words, EWRAM to IWRAM) | 5 | 469 |
-| TM0 overflow to IRQ entry latency | Not measured | Not measured |
+| Measurement | HoshiGBA before | HoshiGBA now | mGBA |
+| --- | ---: | ---: | ---: |
+| First TM0 read after enabling `/1` | 2 | 2 | 7 |
+| TM0 delta, DMA disabled (16 or 64 words) | 5 | 5 | 19 |
+| TM0 delta, DMA enabled (16 words) | 5 | 119 | 133 |
+| TM0 delta, DMA enabled (64 words) | 5 | 455 | 469 |
 
-The DMA delta includes surrounding instructions. These results reflect guest-observed cycles, not an isolated timer enable delay or DMA duration. HoshiGBA currently does not charge guest cycles for DMA, and CPU wait states are not modeled. The timer IRQ ROM still verifies callback delivery and return, not interrupt latency. No cycle constants were changed based on this comparison.
+Subtracting the disabled control gives an added DMA stall of 114 or 450 cycles in both emulators. This matches two setup cycles plus six cycles per 32-bit EWRAM read and one per IWRAM write. During the modeled stall, the CPU stops while timers and video advance; the transfer itself is still atomic. Other DMA paths and CPU bus wait states remain unmodeled. The IRQ fixture verifies callback delivery and return, not interrupt latency.
 
 ## Verified behavior
 

@@ -60,9 +60,9 @@ Expected SHA-256: `54a656780caf8e684fbf8b899cfcc5baa7bbcc0f5c5a788a67a1097bdd217
 [timing_probe.s](<timing_probe.s>) builds [timing_probe.gba](<timing_probe.gba>). It writes two TM0 measurements to the first two Mode 3 pixels: the first counter read after enabling it at `/1`, and the counter delta across an immediate 64-word DMA3 transfer from EWRAM to IWRAM. The delta includes guest instructions around the transfer; it is not the isolated DMA duration.
 
 ```powershell
-zig cc -target arm-freestanding-eabi -mcpu=arm7tdmi -c tests/fixtures/timing_probe.s -o .zig-cache/timing_probe.o
+zig cc -target arm-freestanding-eabi -mcpu=arm7tdmi -x assembler-with-cpp -c tests/fixtures/timing_probe.s -o .zig-cache/timing_probe.o
 zig objcopy -O binary -j .text .zig-cache/timing_probe.o tests/fixtures/timing_probe.gba
 .\tools\compare_frames.ps1 -MgbaDll .zig-cache/mgba/mgba_libretro.dll -Rom tests/fixtures/timing_probe.gba -Keys 0,0 -SampleFrames 2
 ```
 
-Expected ROM SHA-256: `07ff1bd878ac7a1b863c5e24afa46123cb347ff8185860c9caf76c4b7c61462b`. The comparison is expected to fail with the current timing model. See the [timing baseline](<../../docs/architecture.md#timing-baseline>) for both measured values.
+Expected ROM SHA-256: `07ff1bd878ac7a1b863c5e24afa46123cb347ff8185860c9caf76c4b7c61462b`. To reproduce the controls, build with `-DDMA_WORDS=16` or `-DDMA_WORDS=64` and `-DDMA_ENABLED=0` or `-DDMA_ENABLED=1`, using distinct output paths. For each emulator, subtract the second pixel of the disabled run from the second pixel of the enabled run at the same length. The full-frame comparison still reports differences from surrounding instruction timing; see the [timing baseline](<../../docs/architecture.md#timing-baseline>) for the measured values.

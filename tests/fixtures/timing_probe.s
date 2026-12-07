@@ -2,6 +2,12 @@
 .cpu arm7tdmi
 .arm
 .text
+#ifndef DMA_WORDS
+#define DMA_WORDS 64
+#endif
+#ifndef DMA_ENABLED
+#define DMA_ENABLED 1
+#endif
     b boot
     .space 156
     .ascii "HOSHI TIMINGFXTM01"
@@ -22,7 +28,7 @@ boot:
     str r0, [r11]
     mov r0, #0x03000000
     str r0, [r11, #4]
-    ldr r2, =0x84000040     @ Immediate DMA3: 64 words.
+    ldr r2, =(0x04000000 | (DMA_ENABLED << 31) | DMA_WORDS)
     ldrh r3, [r10]
     str r2, [r11, #8]
     ldrh r4, [r10]

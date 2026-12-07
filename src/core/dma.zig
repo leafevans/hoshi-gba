@@ -82,15 +82,24 @@ pub const Dma = struct {
         }
     }
 
-    /// Execute any pending DMA transfers (highest priority channel 0..3 first).
-    /// Returns the newly raised IRQ mask (bits 8-11).
+    pub const Completion = struct { irq_mask: u16 = 0, cycles: u32 = 0 };
+
     pub fn runPending(self: *Dma, bus: anytype) !u16 {
-        var irq_mask: u16 = 0;
+        return (try self.runPendingTimed(bus)).irq_mask;
+    }
+
+    /// Execute pending channels in priority order and account for modeled stalls.
+    pub fn runPendingTimed(self: *Dma, bus: anytype) !Completion {
+        var result: Completion = .{};
         for (&self.channels, 0..) |*ch, idx| {
             if (!ch.pending) continue;
             ch.pending = false;
 
             const step_bytes: u32 = if (ch.is32Bit()) 4 else 2;
+            // Only the measured contiguous DMA3 RAM path has timing for now.
+            const timed = idx == 3 and ch.control & 0x33e0 == 0 and step_bytes == 4 and
+                ch.internal_src >> 24 == 2 and ch.internal_dst >> 24 == 3;
+            if (timed) result.cycles += 2 + ch.internal_count * 7;
             const src_ctrl: u2 = @truncate(ch.control >> 7);
             const dst_ctrl: u2 = @truncate(ch.control >> 5);
 
@@ -117,7 +126,7 @@ pub const Dma = struct {
             }
 
             if (ch.irqEnabled()) {
-                irq_mask |= @as(u16, 1) << @as(u4, @intCast(8 + idx));
+                result.irq_mask |= @as(u16, 1) << @as(u4, @intCast(8 + idx));
             }
             if (!ch.repeat() or ch.startTiming() == 0) {
                 ch.control &= ~@as(u16, 0x8000);
@@ -125,6 +134,6 @@ pub const Dma = struct {
                 ch.internal_dst = ch.dad;
             }
         }
-        return irq_mask;
+        return result;
     }
 };
