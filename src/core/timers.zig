@@ -1,0 +1,135 @@
+//! GBA hardware timers (TM0-TM3) with prescalers, cascade mode, and IRQ generation.
+const std = @import("std");
+
+pub const Timers = struct {
+    channels: [4]Channel = @splat(.{}),
+
+    pub const Channel = struct {
+        counter: u16 = 0,
+        reload: u16 = 0,
+        control: u16 = 0,
+        prescaler_cycles: u32 = 0,
+
+        pub inline fn enabled(self: Channel) bool {
+            return self.control & 0x0080 != 0;
+        }
+
+        pub inline fn cascade(self: Channel) bool {
+            return self.control & 0x0004 != 0;
+        }
+
+        pub inline fn irqEnabled(self: Channel) bool {
+            return self.control & 0x0040 != 0;
+        }
+
+        pub fn prescalerShift(self: Channel) u5 {
+            return switch (@as(u2, @truncate(self.control))) {
+                0 => 0, // 1 cycle
+                1 => 6, // 64 cycles
+                2 => 8, // 256 cycles
+                3 => 10, // 1024 cycles
+            };
+        }
+    };
+
+    pub fn readHalf(self: *const Timers, index: u2, is_control: bool) u16 {
+        const ch = self.channels[index];
+        return if (is_control) ch.control else ch.counter;
+    }
+
+    pub fn writeReload(self: *Timers, index: u2, value: u16) void {
+        self.channels[index].reload = value;
+    }
+
+    pub fn writeControl(self: *Timers, index: u2, value: u16) void {
+        const ch = &self.channels[index];
+        const was_enabled = ch.enabled();
+        // Bits 0-1 (prescaler), 2 (cascade), 6 (IRQ), 7 (enable) are writable.
+        ch.control = value & 0x00c7;
+        if (!was_enabled and ch.enabled()) {
+            ch.counter = ch.reload;
+            ch.prescaler_cycles = 0;
+        }
+    }
+
+    /// Advance all enabled timers by `cycles` and return the newly raised IRQ mask (bits 3-6).
+    pub fn advance(self: *Timers, cycles: u32) u16 {
+        var irq_mask: u16 = 0;
+        var prev_overflows: u32 = 0;
+
+        for (&self.channels, 0..) |*ch, idx| {
+            var overflows: u32 = 0;
+            if (!ch.enabled()) {
+                prev_overflows = 0;
+                continue;
+            }
+
+            if (idx > 0 and ch.cascade()) {
+                if (prev_overflows > 0) {
+                    overflows = tickChannel(ch, prev_overflows);
+                }
+            } else {
+                const shift = ch.prescalerShift();
+                const total = ch.prescaler_cycles + cycles;
+                const ticks = total >> shift;
+                ch.prescaler_cycles = total & ((@as(u32, 1) << shift) - 1);
+                if (ticks > 0) {
+                    overflows = tickChannel(ch, ticks);
+                }
+            }
+
+            if (overflows > 0 and ch.irqEnabled()) {
+                irq_mask |= @as(u16, 1) << @as(u4, @intCast(3 + idx));
+            }
+            prev_overflows = overflows;
+        }
+
+        return irq_mask;
+    }
+
+    fn tickChannel(ch: *Channel, ticks: u32) u32 {
+        var remaining = ticks;
+        var overflows: u32 = 0;
+        while (remaining > 0) {
+            const to_overflow: u32 = 0x1_0000 - @as(u32, ch.counter);
+            if (remaining >= to_overflow) {
+                remaining -= to_overflow;
+                ch.counter = ch.reload;
+                overflows += 1;
+            } else {
+                ch.counter += @as(u16, @intCast(remaining));
+                remaining = 0;
+            }
+        }
+        return overflows;
+    }
+};
+
+test "Timer prescaler counts, reloads on overflow, and raises IRQ" {
+    var timers: Timers = .{};
+    timers.writeReload(0, 0xfffe);
+    timers.writeControl(0, 0x00c1); // Enable, IRQ, prescaler /64
+
+    try std.testing.expectEqual(@as(u16, 0xfffe), timers.readHalf(0, false));
+    try std.testing.expectEqual(@as(u16, 0), timers.advance(63));
+    try std.testing.expectEqual(@as(u16, 0xfffe), timers.readHalf(0, false));
+
+    // 63 + 1 = 64 cycles -> 1 tick -> 0xffff
+    try std.testing.expectEqual(@as(u16, 0), timers.advance(1));
+    try std.testing.expectEqual(@as(u16, 0xffff), timers.readHalf(0, false));
+
+    // +64 cycles -> overflow -> reload 0xfffe + IRQ bit 3
+    try std.testing.expectEqual(@as(u16, 1 << 3), timers.advance(64));
+    try std.testing.expectEqual(@as(u16, 0xfffe), timers.readHalf(0, false));
+}
+
+test "Timer cascade increments only on previous channel overflow" {
+    var timers: Timers = .{};
+    timers.writeReload(0, 0xffff);
+    timers.writeControl(0, 0x0080); // Enable, /1
+    timers.writeReload(1, 0xfff0);
+    timers.writeControl(1, 0x0084); // Enable, cascade
+
+    _ = timers.advance(3); // TM0 overflows 3 times
+    try std.testing.expectEqual(@as(u16, 0xfff3), timers.readHalf(1, false));
+}

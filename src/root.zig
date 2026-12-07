@@ -2,6 +2,7 @@
 const std = @import("std");
 const bus_mod = @import("core/bus.zig");
 const cpu_mod = @import("core/cpu.zig");
+const timers_mod = @import("core/timers.zig");
 const video_mod = @import("core/video.zig");
 
 pub const screen_width = video_mod.screen_width;
@@ -28,6 +29,10 @@ pub const Emulator = struct {
         self.bus.dispcnt = 0x0080;
         self.bus.vcount = 0;
         self.bus.keys = 0;
+        self.bus.ie = 0;
+        self.bus.irq_flags = 0;
+        self.bus.ime = 0;
+        self.bus.timers = .{};
         self.cpu = .init();
         self.video.cycle = 0;
         @memset(&self.video.frame, 0x7fff);
@@ -49,6 +54,7 @@ pub const Emulator = struct {
                 self.fault = .{ .pc = pc, .instruction = self.cpu.instruction };
                 return err;
             };
+            self.bus.irq_flags |= self.bus.timers.advance(cycles);
             if (self.video.advance(&self.bus, cycles)) break;
         }
         self.video.capture(&self.bus);
@@ -65,5 +71,6 @@ test {
     std.testing.refAllDecls(@This());
     _ = bus_mod;
     _ = cpu_mod;
+    _ = timers_mod;
     _ = video_mod;
 }

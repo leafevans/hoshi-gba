@@ -1,5 +1,6 @@
 //! Memory regions, alignment rules, and I/O needed by the GBA core.
 const std = @import("std");
+const timers_mod = @import("timers.zig");
 
 pub const rom_base: u32 = 0x0800_0000;
 pub const Error = error{ UnmappedAddress, ReadOnly };
@@ -17,6 +18,7 @@ pub const Bus = struct {
     ie: u16 = 0,
     irq_flags: u16 = 0,
     ime: u16 = 0,
+    timers: timers_mod.Timers = .{},
 
     /// Read a value of type T (u8, u16, or u32) from the guest bus.
     /// Halfword and word reads align the address down; ARM7TDMI rotates
@@ -73,6 +75,19 @@ pub const Bus = struct {
                     self.ime = @as(u16, @truncate(value)) & 1;
                     return;
                 },
+                0x0400_0100...0x0400_010e => {
+                    const idx: u2 = @truncate((aligned - 0x0400_0100) >> 2);
+                    const is_control = (aligned & 2) != 0;
+                    if (T == u32 and !is_control) {
+                        self.timers.writeReload(idx, @truncate(value));
+                        self.timers.writeControl(idx, @truncate(value >> 16));
+                    } else if (is_control) {
+                        self.timers.writeControl(idx, @truncate(value));
+                    } else {
+                        self.timers.writeReload(idx, @truncate(value));
+                    }
+                    return;
+                },
                 // The Mode 3 renderer currently supports only the identity BG2 transform.
                 0x0400_0020, 0x0400_0026 => if (T != u16 or value != 0x0100) return error.UnmappedAddress else return,
                 0x0400_0022, 0x0400_0024 => if (T != u16 or value != 0) return error.UnmappedAddress else return,
@@ -116,6 +131,10 @@ pub const Bus = struct {
             0x0400_0002 => 0,
             0x0400_0004 => if (self.vcount >= 160) 1 else 0,
             0x0400_0006 => self.vcount,
+            0x0400_0100...0x0400_010e => {
+                const idx: u2 = @truncate((address - 0x0400_0100) >> 2);
+                return self.timers.readHalf(idx, (address & 2) != 0);
+            },
             0x0400_0130 => @as(u16, ~self.keys),
             0x0400_0132 => 0,
             0x0400_0200 => self.ie,

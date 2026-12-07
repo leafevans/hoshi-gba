@@ -134,7 +134,23 @@ pub const Cpu = struct {
         self.cpsr = (value & ~@as(u32, 0x1f)) | (self.cpsr & 0x1f);
     }
 
+    pub fn raiseIrq(self: *Cpu) void {
+        const old_cpsr = self.cpsr;
+        const return_addr = self.regs[15] +% 4;
+        self.setMode(.irq);
+        self.spsr = old_cpsr;
+        self.regs[14] = return_addr;
+        self.setFlag(flag_i, true);
+        self.setFlag(flag_t, false);
+        self.regs[15] = 0x0000_0018;
+    }
+
     pub fn step(self: *Cpu, bus: *Bus) Error!u32 {
+        if ((self.cpsr & flag_i) == 0 and (bus.ime & 1) != 0 and (bus.ie & bus.irq_flags) != 0) {
+            self.instruction = null;
+            self.raiseIrq();
+            return 3;
+        }
         const pc = self.regs[15];
         self.instruction = null;
         if (self.isThumb()) {
@@ -1403,4 +1419,23 @@ test "ARM SMULL produces signed 64-bit product with flags" {
     try std.testing.expectEqual(@as(u32, 0), cpu.regs[0]);
     try std.testing.expectEqual(@as(u32, 0xffff_fffe), cpu.regs[1]);
     try std.testing.expect(cpu.flagN() and !cpu.flagZ());
+}
+
+test "CPU enters IRQ mode when IME, IE, IF are active and I flag is clear" {
+    const rom = [_]u8{ 0, 0, 0xa0, 0xe1 }; // nop
+    var bus: Bus = .{ .rom = &rom, .ime = 1, .ie = 1 << 3, .irq_flags = 1 << 3 };
+    var cpu = Cpu.init();
+    cpu.setFlag(Cpu.flag_t, true);
+    cpu.setFlag(Cpu.flag_i, false);
+    const start_pc = cpu.regs[15];
+    const orig_cpsr = cpu.cpsr;
+
+    const cycles = try cpu.step(&bus);
+    try std.testing.expectEqual(@as(u32, 3), cycles);
+    try std.testing.expectEqual(Mode.irq, cpu.currentMode());
+    try std.testing.expect(!cpu.isThumb());
+    try std.testing.expect(cpu.cpsr & Cpu.flag_i != 0);
+    try std.testing.expectEqual(orig_cpsr, cpu.spsr);
+    try std.testing.expectEqual(start_pc +% 4, cpu.regs[14]);
+    try std.testing.expectEqual(@as(u32, 0x0000_0018), cpu.regs[15]);
 }
