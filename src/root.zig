@@ -27,6 +27,7 @@ pub const Emulator = struct {
         @memset(&self.bus.iwram, 0);
         @memset(&self.bus.vram, 0);
         self.bus.dispcnt = 0x0080;
+        self.bus.dispstat = 0x0004;
         self.bus.vcount = 0;
         self.bus.keys = 0;
         self.bus.ie = 0;
@@ -63,15 +64,31 @@ pub const Emulator = struct {
             };
             if (wrapped) break;
         }
-        self.video.capture(&self.bus);
     }
 
     /// Borrow the current 240x160 frame in row-major GBA RGB555 (red in bits 0-4).
-    /// Its contents are overwritten on the next successful runFrame call.
+    /// Visible rows are overwritten as the next runFrame call advances.
     pub fn framebuffer(self: *const Emulator) *const Frame {
         return &self.video.frame;
     }
 };
+
+test "HBlank DMA completes before the next guest instruction" {
+    var rom: [0xc0]u8 = @splat(0);
+    // nop; ldr r0, [r1]; b .
+    rom[0..12].* = .{ 0, 0, 0xa0, 0xe1, 0, 0, 0x91, 0xe5, 0xfe, 0xff, 0xff, 0xea };
+    const emu = try std.testing.allocator.create(Emulator);
+    defer std.testing.allocator.destroy(emu);
+    try emu.init(&rom);
+    emu.video.cycle = 959;
+    emu.cpu.regs[1] = 0x0300_0000;
+    try emu.bus.write(u32, 0x0200_0000, 0x1234_5678);
+    try emu.bus.write(u32, 0x0400_00d4, 0x0200_0000);
+    try emu.bus.write(u32, 0x0400_00d8, 0x0300_0000);
+    try emu.bus.write(u32, 0x0400_00dc, 0xa400_0001);
+    try emu.runFrame();
+    try std.testing.expectEqual(@as(u32, 0x1234_5678), emu.cpu.regs[0]);
+}
 
 test {
     std.testing.refAllDecls(@This());

@@ -38,23 +38,27 @@ test "Mode 3 ROM draws a block and responds deterministically to directional inp
 
     for (0..2) |replay| {
         try emu.init(rom);
+        // The boot frame starts force-blanked; VBlank writes appear next frame.
+        try tick(emu);
         try tick(emu);
         try expectBlock(emu.framebuffer(), 112, 72);
         emu.setKeys(1 << 4); // Right
         try tick(emu);
-        try expectBlock(emu.framebuffer(), 113, 72);
+        try expectBlock(emu.framebuffer(), 112, 72);
         try tick(emu);
-        try expectBlock(emu.framebuffer(), 114, 72);
+        try expectBlock(emu.framebuffer(), 113, 72);
         emu.setKeys(1 << 7); // Down
         try tick(emu);
-        try expectBlock(emu.framebuffer(), 114, 73);
+        try expectBlock(emu.framebuffer(), 114, 72);
         emu.setKeys(1 << 5); // Left
         try tick(emu);
-        try expectBlock(emu.framebuffer(), 113, 73);
+        try expectBlock(emu.framebuffer(), 114, 73);
         emu.setKeys(1 << 6); // Up
         try tick(emu);
-        try expectBlock(emu.framebuffer(), 113, 72);
+        try expectBlock(emu.framebuffer(), 113, 73);
         emu.setKeys(0);
+        try tick(emu);
+        try expectBlock(emu.framebuffer(), 113, 72);
         try tick(emu);
         try expectBlock(emu.framebuffer(), 113, 72);
         if (replay == 0) expected.* = emu.framebuffer().* else try std.testing.expectEqualSlices(u16, expected, emu.framebuffer());
@@ -78,13 +82,16 @@ test "C/Thumb Mode 3 ROM runs stack calls, moves block, and changes color" {
 
     try emu.init(thumb_rom);
     try tick(emu);
+    try tick(emu);
     try expectColoredBlock(emu.framebuffer(), 40, 60, 0x03e0);
 
     emu.setKeys((1 << 4) | (1 << 0)); // Right + A
     try tick(emu);
-    try expectColoredBlock(emu.framebuffer(), 42, 60, 0x7c00);
+    try expectColoredBlock(emu.framebuffer(), 40, 60, 0x03e0);
 
     emu.setKeys(0);
+    try tick(emu);
+    try expectColoredBlock(emu.framebuffer(), 42, 60, 0x7c00);
     try tick(emu);
     try expectColoredBlock(emu.framebuffer(), 42, 60, 0x03e0);
 }

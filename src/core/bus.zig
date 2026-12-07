@@ -14,6 +14,7 @@ pub const Bus = struct {
     vram: [0x18000]u8 = @splat(0),
     oam: [0x400]u8 = @splat(0),
     dispcnt: u16 = 0x0080,
+    dispstat: u16 = 0x0004,
     vcount: u16 = 0,
     keys: u10 = 0,
     ie: u16 = 0,
@@ -57,6 +58,16 @@ pub const Bus = struct {
                     if (T == u8) self.dispcnt = (self.dispcnt & 0xff00) | value else self.dispcnt = @truncate(value);
                     return;
                 },
+                0x0400_0004, 0x0400_0005 => {
+                    const next: u16 = if (T == u8)
+                        (if (aligned & 1 == 0) (self.dispstat & 0xff00) | value else (self.dispstat & 0x00ff) | (@as(u16, value) << 8))
+                    else
+                        @truncate(value);
+                    self.dispstat = (self.dispstat & 7) | (next & 0xff38);
+                    self.updateVcountMatch();
+                    return;
+                },
+                0x0400_0006, 0x0400_0007 => return, // VCOUNT is read-only.
                 0x0400_0200 => {
                     if (T == u32) {
                         self.ie = @truncate(value);
@@ -149,11 +160,26 @@ pub const Bus = struct {
         std.mem.writeInt(T, slice[0..@sizeOf(T)], value, .little);
     }
 
+    // Display status bits 0-2 map to IF bits 0-2 and enables 3-5.
+    pub fn setDisplayStatus(self: *Bus, bit: u3, active: bool) void {
+        const mask = @as(u16, 1) << bit;
+        if (active) {
+            if (self.dispstat & mask == 0 and self.dispstat & (mask << 3) != 0) self.irq_flags |= mask;
+            self.dispstat |= mask;
+        } else {
+            self.dispstat &= ~mask;
+        }
+    }
+
+    pub fn updateVcountMatch(self: *Bus) void {
+        self.setDisplayStatus(2, self.vcount == self.dispstat >> 8);
+    }
+
     fn ioRead(self: *const Bus, address: u32) Error!u16 {
         return switch (address) {
             0x0400_0000 => self.dispcnt,
             0x0400_0002 => 0,
-            0x0400_0004 => if (self.vcount >= 160) 1 else 0,
+            0x0400_0004 => self.dispstat,
             0x0400_0006 => self.vcount,
             0x0400_00b0...0x0400_00de => blk: {
                 const rel = address - 0x0400_00b0;
