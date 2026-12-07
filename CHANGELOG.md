@@ -6,9 +6,18 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ### Added
 
-- Zig emulator core with a minimal ARM interpreter, keypad input, and Mode 3 output.
+- Zig emulator core with ARM and Thumb interpretation, banked CPU modes, keypad input, and Mode 3 output.
 - SDL3 Windows desktop demo and a reproducible Mode 3 ROM with deterministic replay tests.
 - Documented development and contribution conventions.
 - Continuous integration for formatting, building, and testing on Windows and Linux.
+- Hardware timers TM0-TM3 with prescalers, cascade mode, reload, and IRQ requests.
+- CPU IRQ entry, the BIOS IRQ vector stub, and the `Div` and `VBlankIntrWait` SWIs.
+- DMA0-DMA3 immediate transfers plus HBlank and VBlank triggering, with IRQ requests.
+- `DISPSTAT` VBlank, HBlank, and VCOUNT-match status and interrupts.
+- Scanline rendering for Mode 3, paletted Mode 4 page flipping, and Mode 0 tile backgrounds with priority layering.
+
+### Changed
+
+- Frames now draw each visible line at its HBlank instead of capturing VRAM once at the frame boundary.
 
 There have been no releases yet.
