@@ -5,6 +5,11 @@
 *.c text eol=lf
 *.h text eol=lf
 *.ps1 text eol=lf
+*.s text eol=lf
+*.ld text eol=lf
+*.gba binary
+LICENSE text eol=lf
+.gitignore text eol=lf
 *.yml text eol=lf
 *.yaml text eol=lf
 .clang-format text eol=lf
