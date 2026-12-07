@@ -63,8 +63,18 @@ pub const Emulator = struct {
     /// Execute guest instructions until the next frame boundary. On error,
     /// fault contains the guest PC and, if fetched, the instruction encoding.
     pub fn runFrame(self: *Emulator) cpu_mod.Error!void {
+        return self.runToBoundary(false);
+    }
+
+    /// Run until the next VBlank entry, when the visible frame is complete.
+    pub fn runToVBlank(self: *Emulator) cpu_mod.Error!void {
+        return self.runToBoundary(true);
+    }
+
+    fn runToBoundary(self: *Emulator, comptime vblank: bool) cpu_mod.Error!void {
         self.fault = null;
         while (true) {
+            const old_line = self.bus.vcount;
             const pc = self.cpu.regs[15];
             const cycles = self.cpu.step(&self.bus) catch |err| {
                 self.fault = .{ .pc = pc, .instruction = self.cpu.instruction };
@@ -76,7 +86,7 @@ pub const Emulator = struct {
                 self.fault = .{ .pc = pc, .instruction = self.cpu.instruction };
                 return err;
             };
-            if (wrapped) break;
+            if (if (vblank) old_line < screen_height and self.bus.vcount == screen_height else wrapped) break;
         }
     }
 

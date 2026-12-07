@@ -42,7 +42,7 @@ fn dumpFrame(init: std.process.Init, rom_path: []const u8, output: []const u8, i
     try emu.init(rom);
     for (inputs) |input| {
         emu.setKeys(try std.fmt.parseInt(u10, input, 0));
-        try emu.runFrame();
+        try emu.runToVBlank();
     }
     var bytes: [gba.screen_width * gba.screen_height * 2]u8 = undefined;
     for (emu.framebuffer(), 0..) |pixel, i| std.mem.writeInt(u16, bytes[i * 2 ..][0..2], pixel, .little);

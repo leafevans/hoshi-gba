@@ -82,6 +82,51 @@ test "Mode 0 ROM moves an OAM sprite behind the foreground at VBlank" {
     try std.testing.expectEqualSlices(u16, &.{ 0x03e0, 0x001f, 0x001f, 0x001f, 0x001f, 0x7c00 }, emu.framebuffer()[row + 15 ..][0..6]);
 }
 
+test "VBlank frame sampling shows each guest input update in the next visible frame" {
+    const emu = try std.testing.allocator.create(gba.Emulator);
+    defer std.testing.allocator.destroy(emu);
+    const cases = [_]struct { keys: [5]u10, red_edges: [4]usize }{
+        .{ .keys = .{ 0, 0, 0, 0, 0 }, .red_edges = .{ 18, 18, 18, 18 } },
+        .{ .keys = .{ 0, 0, 16, 0, 0 }, .red_edges = .{ 18, 19, 19, 19 } },
+        .{ .keys = .{ 0, 0, 16, 16, 0 }, .red_edges = .{ 18, 19, 20, 20 } },
+    };
+    for (cases) |case| {
+        try emu.init(@embedFile("fixtures/mode0_obj.gba"));
+        for (case.keys, 0..) |keys, sample| {
+            emu.setKeys(keys);
+            try emu.runToVBlank();
+            try std.testing.expectEqual(@as(u16, 160), try emu.bus.read(u16, 0x0400_0006));
+            if (sample == 0) continue; // The boot frame is not a reference sample.
+            const edge = case.red_edges[sample - 1];
+            const row = emu.framebuffer()[8 * gba.screen_width ..][0..gba.screen_width];
+            try std.testing.expectEqual(@as(u16, 0x03e0), row[15]);
+            for (16..edge + 1) |x| try std.testing.expectEqual(@as(u16, 0x001f), row[x]);
+            try std.testing.expectEqual(@as(u16, 0x7c00), row[edge + 1]);
+        }
+    }
+}
+
+test "A ROM clearing forced blank on line 8 leaves earlier scanlines white" {
+    var blank_rom: [0xc0]u8 = @splat(0);
+    const code = [_]u32{
+        0xe3a0_0301, // mov r0, #0x04000000
+        0xe1d0_10b6, // wait: ldrh r1, [r0, #6]
+        0xe351_0008, // cmp r1, #8
+        0x3aff_fffc, // blo wait
+        0xe3a0_1000, // mov r1, #0
+        0xe1c0_10b0, // strh r1, [r0]
+        0xeaff_fffe, // b .
+    };
+    for (code, 0..) |word, i| std.mem.writeInt(u32, blank_rom[i * 4 ..][0..4], word, .little);
+    const emu = try std.testing.allocator.create(gba.Emulator);
+    defer std.testing.allocator.destroy(emu);
+    try emu.init(&blank_rom);
+    try emu.runToVBlank();
+    const split = 8 * gba.screen_width;
+    for (emu.framebuffer()[0..split]) |pixel| try std.testing.expectEqual(@as(u16, 0x7fff), pixel);
+    for (emu.framebuffer()[split..]) |pixel| try std.testing.expectEqual(@as(u16, 0), pixel);
+}
+
 test "Timer ROM observes overflow IF, acknowledges IRQ, and resumes mainline" {
     const emu = try std.testing.allocator.create(gba.Emulator);
     defer std.testing.allocator.destroy(emu);
