@@ -10,6 +10,14 @@ trim_trailing_whitespace = true
 indent_style = space
 indent_size = 4
 
+[*.{c,h}]
+indent_style = space
+indent_size = 4
+
+[*.ps1]
+indent_style = space
+indent_size = 4
+
 [*.{yml,yaml}]
 indent_style = space
 indent_size = 2

@@ -20,7 +20,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 - Mode 0 rectangular and OBJ windows select which backgrounds and sprites are visible, with WIN0 taking priority over WIN1 and the OBJ window.
 - Normal Mode 0 sprites support alpha blending when selected as a first target and allowed by the current window.
 - Shared tiled-layer compositor for background alpha blending and brightness effects, plus Mode 1 affine BG2.
-- Headless frame export and a Windows mGBA pixel comparison tool.
+- Headless frame export and a Windows mGBA pixel comparison tool, with `.clang-format`, `.clang-tidy`, and PSScriptAnalyzer checks for that tooling.
 
 ### Changed
 

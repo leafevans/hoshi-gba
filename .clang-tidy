@@ -1,0 +1,3 @@
+# Linting for the C helpers under tools/. CI does not run this; it is a local check.
+# Run: clang-tidy tools/*.c
+Checks: '-*,readability-braces-around-statements,readability-identifier-length,readability-implicit-bool-conversion,readability-magic-numbers'

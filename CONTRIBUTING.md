@@ -25,6 +25,16 @@ The CI workflow checks the same format, build, and test commands. In a PR, expla
 - Add a deterministic regression test for each fixed hardware bug when practical. Include integration tests under `tests/` when needed and wire them into `zig build test`. Do not rely on the host clock, GUI, network, or local ROM collection.
 - Add only redistributable fixtures. Keep self-authored test ROM source and build instructions with the fixture; do not commit commercial ROMs, proprietary BIOS dumps, saves, or the external reference checkouts.
 
+## Tools and reference checks
+
+`tools/` holds development harnesses. They are not part of the emulator or its test suite, and CI runs only the Zig format, build, and test steps.
+
+- `tools/compare_frames.ps1` compares the headless frame dump against the mGBA libretro core. Pass the core as a local file, for example `mgba_libretro.dll` from the [libretro buildbot](https://buildbot.libretro.com/nightly/windows/x86_64/latest/mgba_libretro.dll.zip). The pinned reference version and current results are recorded in [docs/architecture.md](docs/architecture.md).
+- C helpers follow [`.clang-format`](.clang-format) and the minimal check set in [`.clang-tidy`](.clang-tidy): run `clang-format -i tools/*.c` and `clang-tidy tools/*.c`. Both must report nothing, and the file must compile cleanly under `zig cc -std=c11 -Wall -Wextra -Wpedantic`.
+- PowerShell helpers follow the PSScriptAnalyzer formatter: `Invoke-Formatter` must leave them unchanged, and `Invoke-ScriptAnalyzer -Path tools/compare_frames.ps1` must report nothing.
+
+`.clang-tidy` stays deliberately small. Its checks catch real readability problems here, while the default set mostly demands renames in a thin binding whose names mirror the libretro API.
+
 ## Git commits
 
 Use [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/): `type(scope): summary`, with an optional scope and a short imperative English summary. Common types: `feat`, `fix`, `docs`, `test`, `refactor`, `build`, `ci`, and `chore`. Examples:

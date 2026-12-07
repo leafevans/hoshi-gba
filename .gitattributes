@@ -2,7 +2,11 @@
 *.zig text eol=lf
 *.zon text eol=lf
 *.md text eol=lf
+*.c text eol=lf
+*.h text eol=lf
+*.ps1 text eol=lf
 *.yml text eol=lf
 *.yaml text eol=lf
+.clang-format text eol=lf
 .editorconfig text eol=lf
 .gitattributes text eol=lf
