@@ -1,4 +1,4 @@
-//! Scanline timing and Mode 3 frame capture.
+//! Scanline timing and bitmap rendering.
 const std = @import("std");
 const Bus = @import("bus.zig").Bus;
 
@@ -53,12 +53,20 @@ pub const Video = struct {
         const pixels = self.frame[start..][0..screen_width];
         if (bus.dispcnt & 0x80 != 0) {
             @memset(pixels, 0x7fff);
-        } else if (bus.dispcnt & 7 == 3 and bus.dispcnt & 0x0400 != 0) {
-            for (pixels, start..) |*pixel, i| {
-                pixel.* = std.mem.readInt(u16, bus.vram[i * 2 ..][0..2], .little) & 0x7fff;
-            }
-        } else {
+        } else if (bus.dispcnt & 0x0400 == 0) {
             @memset(pixels, 0);
+        } else switch (bus.dispcnt & 7) {
+            3 => for (pixels, start..) |*pixel, i| {
+                pixel.* = std.mem.readInt(u16, bus.vram[i * 2 ..][0..2], .little) & 0x7fff;
+            },
+            4 => {
+                const page: usize = if (bus.dispcnt & 0x0010 != 0) 0xa000 else 0;
+                for (pixels, bus.vram[page + start ..][0..screen_width]) |*pixel, index| {
+                    const color_offset = @as(usize, index) * 2;
+                    pixel.* = std.mem.readInt(u16, bus.palette[color_offset..][0..2], .little) & 0x7fff;
+                }
+            },
+            else => @memset(pixels, 0),
         }
     }
 };
@@ -136,6 +144,38 @@ test "Mode 3 VRAM writes after HBlank do not change the line already drawn" {
     _ = video.advance(&bus, cycles_per_line);
     try std.testing.expectEqual(@as(u16, 0x001f), video.frame[0]);
     try std.testing.expectEqual(@as(u16, 0x7c00), video.frame[screen_width]);
+}
+
+test "Mode 4 uses BG palette indices and shows a VBlank page flip on the next frame" {
+    var bus: Bus = .{ .rom = &.{} };
+    var video: Video = .{};
+    const dispcnt = 0x0400_0000;
+    const palette = 0x0500_0000;
+    const page0 = 0x0600_0000;
+    const page1 = 0x0600_a000;
+    try bus.write(u16, dispcnt, 0x0404);
+    try bus.write(u16, palette, 0x7c00); // Backdrop
+    try bus.write(u16, palette + 2, 0x801f); // Bit 15 is ignored.
+    try bus.write(u16, palette + 255 * 2, 0x03e0);
+    try bus.write(u16, page0, 0xff01);
+    _ = video.advance(&bus, hblank_start);
+    try std.testing.expectEqualSlices(u16, &.{ 0x001f, 0x03e0, 0x7c00 }, video.frame[0..3]);
+
+    // A byte write to bitmap BG VRAM fills both pixel bytes in the halfword.
+    try bus.write(u8, page1 + 1, 255);
+    try std.testing.expectEqual(@as(u16, 0xffff), try bus.read(u16, page1));
+    const last_row = (screen_height - 1) * screen_width;
+    try bus.write(u16, page0 + last_row, 0x0101);
+    try bus.write(u16, page1 + last_row, 0xffff);
+    _ = video.advance(&bus, screen_height * cycles_per_line - hblank_start);
+    try std.testing.expectEqual(@as(u16, 0x001f), video.frame[last_row]);
+    try bus.write(u8, dispcnt, 0x14); // Select page 1 without changing BG2 enable.
+    try std.testing.expect(video.advance(&bus, (lines_per_frame - screen_height) * cycles_per_line));
+    try std.testing.expectEqual(@as(u16, 0x001f), video.frame[0]);
+    _ = video.advance(&bus, hblank_start);
+    try std.testing.expectEqualSlices(u16, &.{ 0x03e0, 0x03e0, 0x7c00 }, video.frame[0..3]);
+    _ = video.advance(&bus, (screen_height - 1) * cycles_per_line);
+    try std.testing.expectEqual(@as(u16, 0x03e0), video.frame[last_row]);
 }
 
 test "VBlank transition triggers VBlank DMA" {

@@ -10,7 +10,7 @@
 
 The host loads SDL at runtime. The core does not use host time, files, or platform APIs. It counts guest cycles and advances the 228-line frame using 1,232 cycles per line. The host submits input as a pressed-bit mask; only the guest bus exposes the inverted KEYINPUT register. On an execution error the core records the guest PC and fetched instruction, if available.
 
-The core skips BIOS execution and interprets ARM and Thumb instructions, including banked CPU modes. Timers, CPU IRQ entry, and immediate and display-triggered DMA are implemented with approximate timing. CPU IRQ entry does not provide a BIOS handler at the interrupt vector. Instruction timing does not model bus wait states, and DMA transfers do not consume guest cycles yet. Mode 3 draws visible lines at HBlank before that line's DMA, using an identity BG2 transform. Audio, saves, affine transformations and other display modes are not implemented. Windows is the current desktop target; mobile packaging is out of scope.
+The core skips BIOS execution and interprets ARM and Thumb instructions, including banked CPU modes. Timers, CPU IRQ entry, and immediate and display-triggered DMA are implemented with approximate timing. CPU IRQ entry does not provide a BIOS handler at the interrupt vector. Instruction timing does not model bus wait states, and DMA transfers do not consume guest cycles yet. Modes 3 and 4 draw visible lines at HBlank before that line's DMA, using an identity BG2 transform. Mode 4 reads 8-bit indices from the selected VRAM page and resolves them through the background palette. Audio, saves, affine transformations and other display modes are not implemented. Windows is the current desktop target; mobile packaging is out of scope.
 
 ## Verified behavior
 

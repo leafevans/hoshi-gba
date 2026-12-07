@@ -144,7 +144,7 @@ pub const Bus = struct {
                 },
                 6 => {
                     const offset = vramOffset(aligned) & ~@as(usize, 1);
-                    if (self.dispcnt & 7 == 3 and offset < 0x14000) {
+                    if ((self.dispcnt & 7 == 3 or self.dispcnt & 7 == 4) and offset < 0x14000) {
                         self.vram[offset] = value;
                         self.vram[offset + 1] = value;
                         return;
