@@ -1,5 +1,6 @@
 //! Memory regions, alignment rules, and I/O needed by the GBA core.
 const std = @import("std");
+const dma_mod = @import("dma.zig");
 const timers_mod = @import("timers.zig");
 
 pub const rom_base: u32 = 0x0800_0000;
@@ -18,6 +19,7 @@ pub const Bus = struct {
     ie: u16 = 0,
     irq_flags: u16 = 0,
     ime: u16 = 0,
+    dma: dma_mod.Dma = .{},
     timers: timers_mod.Timers = .{},
 
     /// Read a value of type T (u8, u16, or u32) from the guest bus.
@@ -73,6 +75,28 @@ pub const Bus = struct {
                 },
                 0x0400_0208 => {
                     self.ime = @as(u16, @truncate(value)) & 1;
+                    return;
+                },
+                0x0400_00b0...0x0400_00de => {
+                    const rel = aligned - 0x0400_00b0;
+                    const idx: u2 = @truncate(rel / 12);
+                    const reg = rel % 12;
+                    switch (reg) {
+                        0 => self.dma.writeSad(idx, if (T == u32) value else (self.dma.channels[idx].sad & 0xffff_0000) | value),
+                        2 => self.dma.writeSad(idx, (self.dma.channels[idx].sad & 0x0000_ffff) | (@as(u32, @truncate(value)) << 16)),
+                        4 => self.dma.writeDad(idx, if (T == u32) value else (self.dma.channels[idx].dad & 0xffff_0000) | value),
+                        6 => self.dma.writeDad(idx, (self.dma.channels[idx].dad & 0x0000_ffff) | (@as(u32, @truncate(value)) << 16)),
+                        8 => {
+                            if (T == u32) {
+                                self.dma.writeCount(idx, @truncate(value));
+                                self.dma.writeControl(idx, @truncate(value >> 16));
+                            } else {
+                                self.dma.writeCount(idx, @truncate(value));
+                            }
+                        },
+                        10 => self.dma.writeControl(idx, @truncate(value)),
+                        else => return error.UnmappedAddress,
+                    }
                     return;
                 },
                 0x0400_0100...0x0400_010e => {
@@ -131,6 +155,12 @@ pub const Bus = struct {
             0x0400_0002 => 0,
             0x0400_0004 => if (self.vcount >= 160) 1 else 0,
             0x0400_0006 => self.vcount,
+            0x0400_00b0...0x0400_00de => blk: {
+                const rel = address - 0x0400_00b0;
+                const idx: u2 = @truncate(rel / 12);
+                const reg = rel % 12;
+                break :blk if (reg == 10) self.dma.channels[idx].control else 0;
+            },
             0x0400_0100...0x0400_010e => {
                 const idx: u2 = @truncate((address - 0x0400_0100) >> 2);
                 return self.timers.readHalf(idx, (address & 2) != 0);
@@ -192,4 +222,21 @@ test "Palette and OAM support aligned writes and hardware 8-bit quirks" {
     try bus.write(u16, 0x0700_0000, 0x1234);
     try bus.write(u8, 0x0700_0000, 0xff); // Ignored on OAM
     try std.testing.expectEqual(@as(u16, 0x1234), try bus.read(u16, 0x0700_0000));
+}
+
+test "DMA3 immediate 32-bit transfer copies words, clears enable, and raises IRQ" {
+    var bus: Bus = .{ .rom = &.{} };
+    try bus.write(u32, 0x0200_0000, 0x1122_3344);
+    try bus.write(u32, 0x0200_0004, 0x5566_7788);
+
+    // DMA3SAD = 0x02000000, DMA3DAD = 0x03000000, count = 2, 32-bit + IRQ + Enable
+    try bus.write(u32, 0x0400_00d4, 0x0200_0000);
+    try bus.write(u32, 0x0400_00d8, 0x0300_0000);
+    try bus.write(u32, 0x0400_00dc, (@as(u32, 0xc400) << 16) | 2);
+
+    const irq = try bus.dma.runPending(&bus);
+    try std.testing.expectEqual(@as(u16, 1 << 11), irq);
+    try std.testing.expectEqual(@as(u32, 0x1122_3344), try bus.read(u32, 0x0300_0000));
+    try std.testing.expectEqual(@as(u32, 0x5566_7788), try bus.read(u32, 0x0300_0004));
+    try std.testing.expectEqual(@as(u16, 0x4400), try bus.read(u16, 0x0400_00de));
 }

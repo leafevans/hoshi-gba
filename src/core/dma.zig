@@ -1,0 +1,118 @@
+//! GBA DMA0-DMA3 controller (immediate transfers, address control, and IRQ).
+const std = @import("std");
+
+pub const Dma = struct {
+    channels: [4]Channel = @splat(.{}),
+
+    pub const Channel = struct {
+        sad: u32 = 0,
+        dad: u32 = 0,
+        count: u16 = 0,
+        control: u16 = 0,
+
+        internal_src: u32 = 0,
+        internal_dst: u32 = 0,
+        internal_count: u32 = 0,
+        pending: bool = false,
+
+        pub inline fn enabled(self: Channel) bool {
+            return self.control & 0x8000 != 0;
+        }
+
+        pub inline fn startTiming(self: Channel) u2 {
+            return @truncate(self.control >> 12);
+        }
+
+        pub inline fn is32Bit(self: Channel) bool {
+            return self.control & 0x0400 != 0;
+        }
+
+        pub inline fn irqEnabled(self: Channel) bool {
+            return self.control & 0x4000 != 0;
+        }
+
+        pub inline fn repeat(self: Channel) bool {
+            return self.control & 0x0200 != 0;
+        }
+    };
+
+    pub fn writeSad(self: *Dma, index: u2, value: u32) void {
+        const mask: u32 = if (index == 0) 0x07ff_ffff else 0x0fff_ffff;
+        self.channels[index].sad = value & mask;
+    }
+
+    pub fn writeDad(self: *Dma, index: u2, value: u32) void {
+        const mask: u32 = if (index == 3) 0x0fff_ffff else 0x07ff_ffff;
+        self.channels[index].dad = value & mask;
+    }
+
+    pub fn writeCount(self: *Dma, index: u2, value: u16) void {
+        const mask: u16 = if (index == 3) 0xffff else 0x3fff;
+        self.channels[index].count = value & mask;
+    }
+
+    pub fn writeControl(self: *Dma, index: u2, value: u16) void {
+        const ch = &self.channels[index];
+        const was_enabled = ch.enabled();
+        ch.control = value & 0xf7e0;
+        if (!was_enabled and ch.enabled()) {
+            ch.internal_src = ch.sad;
+            ch.internal_dst = ch.dad;
+            ch.internal_count = if (ch.count == 0)
+                (if (index == 3) @as(u32, 0x1_0000) else 0x4000)
+            else
+                ch.count;
+            if (ch.startTiming() == 0) {
+                ch.pending = true;
+            }
+        } else if (!ch.enabled()) {
+            ch.pending = false;
+        }
+    }
+
+    /// Execute any pending DMA transfers (highest priority channel 0..3 first).
+    /// Returns the newly raised IRQ mask (bits 8-11).
+    pub fn runPending(self: *Dma, bus: anytype) !u16 {
+        var irq_mask: u16 = 0;
+        for (&self.channels, 0..) |*ch, idx| {
+            if (!ch.pending) continue;
+            ch.pending = false;
+
+            const step_bytes: u32 = if (ch.is32Bit()) 4 else 2;
+            const src_ctrl: u2 = @truncate(ch.control >> 7);
+            const dst_ctrl: u2 = @truncate(ch.control >> 5);
+
+            var i: u32 = 0;
+            while (i < ch.internal_count) : (i += 1) {
+                if (ch.is32Bit()) {
+                    const val = try bus.read(u32, ch.internal_src);
+                    try bus.write(u32, ch.internal_dst, val);
+                } else {
+                    const val = try bus.read(u16, ch.internal_src);
+                    try bus.write(u16, ch.internal_dst, val);
+                }
+
+                ch.internal_src = switch (src_ctrl) {
+                    0 => ch.internal_src +% step_bytes,
+                    1 => ch.internal_src -% step_bytes,
+                    2, 3 => ch.internal_src,
+                };
+                ch.internal_dst = switch (dst_ctrl) {
+                    0, 3 => ch.internal_dst +% step_bytes,
+                    1 => ch.internal_dst -% step_bytes,
+                    2 => ch.internal_dst,
+                };
+            }
+
+            if (ch.irqEnabled()) {
+                irq_mask |= @as(u16, 1) << @as(u4, @intCast(8 + idx));
+            }
+            if (!ch.repeat() or ch.startTiming() == 0) {
+                ch.control &= ~@as(u16, 0x8000);
+            } else if (dst_ctrl == 3) {
+                ch.internal_dst = ch.dad;
+            }
+        }
+        return irq_mask;
+    }
+};

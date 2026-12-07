@@ -32,6 +32,7 @@ pub const Emulator = struct {
         self.bus.ie = 0;
         self.bus.irq_flags = 0;
         self.bus.ime = 0;
+        self.bus.dma = .{};
         self.bus.timers = .{};
         self.cpu = .init();
         self.video.cycle = 0;
@@ -51,6 +52,10 @@ pub const Emulator = struct {
         while (true) {
             const pc = self.cpu.regs[15];
             const cycles = self.cpu.step(&self.bus) catch |err| {
+                self.fault = .{ .pc = pc, .instruction = self.cpu.instruction };
+                return err;
+            };
+            self.bus.irq_flags |= self.bus.dma.runPending(&self.bus) catch |err| {
                 self.fault = .{ .pc = pc, .instruction = self.cpu.instruction };
                 return err;
             };
