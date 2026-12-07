@@ -81,9 +81,18 @@ pub const Video = struct {
         var masks: [screen_width]u8 = @splat(0x3f);
         var priority: [screen_width]u8 = @splat(4);
         var targets: [screen_width]u3 = @splat(5); // Backdrop
-        if (bus.dispcnt & 0x8000 != 0) {
+        if (bus.dispcnt & 0xe000 != 0) {
             @memset(&masks, @truncate(bus.window_out));
-            if (bus.dispcnt & 0x1000 != 0) renderObjects(true, bus, line, pixels, &priority, &targets, &masks);
+            if (bus.dispcnt & 0x9000 == 0x9000) renderObjects(true, bus, line, pixels, &priority, &targets, &masks);
+            // Apply the higher-priority rectangular windows last.
+            for ([_]u1{ 1, 0 }) |window| {
+                const shift: u4 = @as(u4, window) * 8;
+                if (bus.dispcnt & (@as(u16, 0x2000) << window) == 0 or
+                    !inWindowRange(line, bus.window_bounds[2 + @as(usize, window)])) continue;
+                for (&masks, 0..) |*mask, x| {
+                    if (inWindowRange(x, bus.window_bounds[window])) mask.* = @truncate(bus.window_in >> shift);
+                }
+            }
         }
         var bg: usize = 4;
         // Lower BG numbers win ties, so draw from BG3 down to BG0.
@@ -212,11 +221,14 @@ fn renderObjects(comptime window_pass: bool, bus: *const Bus, line: usize, pixel
     if (window_pass) return;
     const eva = @min(bus.blend_alpha & 31, 16);
     const evb = @min((bus.blend_alpha >> 8) & 31, 16);
+    // Normal OBJ needs alpha mode, first-target selection, and window permission.
+    const obj_alpha = bus.blend_control & 0x00d0 == 0x0050;
     for (pixels, 0..) |*pixel, x| {
         if (obj_priority[x] == 4) continue;
         const target = @as(u16, 0x0100) << targets[x];
         // Semi-transparent OBJ forces alpha even when the window disables effects.
-        pixel.* = if (semi_transparent[x] and bus.blend_control & target != 0)
+        const use_alpha = semi_transparent[x] or (obj_alpha and masks[x] & 0x20 != 0);
+        pixel.* = if (use_alpha and bus.blend_control & target != 0)
             alphaBlend(colors[x], pixel.*, eva, evb)
         else
             colors[x];
@@ -241,6 +253,13 @@ fn readObjMatrix(bus: *const Bus, index: u5) [4]i32 {
         value.* = @as(i16, @bitCast(readHalf(&bus.oam, base + @as(u32, @intCast(i)) * 8)));
     }
     return matrix;
+}
+
+fn inWindowRange(position: usize, bounds: u16) bool {
+    const start = bounds >> 8;
+    const end = bounds & 0xff;
+    // The ending coordinate is excluded; an inverted range crosses zero.
+    return if (start <= end) position >= start and position < end else position >= start or position < end;
 }
 
 fn readHalf(bytes: []const u8, offset: u32) u16 {
@@ -559,6 +578,64 @@ test "Mode 0 OBJ window uses nonzero texels to select visibility without drawing
     try bus.write(u16, 0x0400_0000, 0x1100); // Window disabled: ignore WINOUT.
     _ = video.advance(&bus, cycles_per_line);
     try std.testing.expectEqualSlices(u16, &.{ 0x001f, 0x001f, 0x001f }, video.frame[2 * screen_width ..][0..3]);
+}
+
+test "Mode 0 rectangular windows override OBJ coverage and wrap across zero" {
+    var bus: Bus = .{ .rom = &.{} };
+    var video: Video = .{};
+    try bus.write(u16, 0x0400_0000, 0xf100); // WIN0, WIN1, OBJ window, OBJ, BG0.
+    try bus.write(u16, 0x0400_0008, 0x0101);
+    try bus.write(u16, 0x0500_0000, 0x03e0);
+    try bus.write(u16, 0x0500_0002, 0x7c00);
+    try bus.write(u16, 0x0500_0202, 0x001f);
+    try bus.write(u16, 0x0700_0000, 0x0800); // OBJ window over x=0..7.
+    try bus.write(u16, 0x0700_000c, 1); // Red OBJ over the same area.
+    for (2..128) |slot| try bus.write(u16, 0x0700_0000 + @as(u32, @intCast(slot * 8)), 0x0200);
+    for (0..3) |row| {
+        const offset: u32 = @intCast(row * 4);
+        try bus.write(u32, 0x0600_0000 + offset, 0x11111111);
+        try bus.write(u32, 0x0601_0000 + offset, 0x11111111);
+        try bus.write(u32, 0x0601_0020 + offset, 0x11111111);
+    }
+    try bus.write(u32, 0x0400_0040, 0x0206_0405); // WIN1 x=[2,6), WIN0 x=[4,5).
+    try bus.write(u32, 0x0400_0044, 0x0002_0001); // WIN1 y=[0,2), WIN0 y=[0,1).
+    try bus.write(u32, 0x0400_0048, 0x1000_0001); // OBJ window shows OBJ; WIN0 shows BG0.
+    try std.testing.expectEqual(@as(u32, 0x1000_0001), try bus.read(u32, 0x0400_0048));
+    _ = video.advance(&bus, hblank_start);
+    try std.testing.expectEqualSlices(u16, &.{ 0x001f, 0x001f, 0x03e0, 0x03e0, 0x7c00, 0x03e0, 0x001f, 0x001f, 0x03e0 }, video.frame[0..9]);
+    _ = video.advance(&bus, cycles_per_line);
+    try std.testing.expectEqual(@as(u16, 0x03e0), video.frame[screen_width + 4]);
+
+    try bus.write(u16, 0x0400_0040, 0xee02); // x=[238,240) or [0,2).
+    try bus.write(u16, 0x0400_0044, 0xe003); // y wraps from VBlank into [0,3).
+    _ = video.advance(&bus, cycles_per_line);
+    try std.testing.expectEqualSlices(u16, &.{ 0x7c00, 0x7c00, 0x001f }, video.frame[2 * screen_width ..][0..3]);
+    try std.testing.expectEqualSlices(u16, &.{ 0x03e0, 0x7c00, 0x7c00 }, video.frame[3 * screen_width - 3 ..][0..3]);
+}
+
+test "Mode 0 normal OBJ alpha requires window permission and first-target selection" {
+    var bus: Bus = .{ .rom = &.{} };
+    var video: Video = .{};
+    try bus.write(u16, 0x0400_0000, 0x3000); // OBJ and WIN0.
+    try bus.write(u16, 0x0400_0040, 0x0001); // WIN0 covers x=0 only.
+    try bus.write(u16, 0x0400_0044, 0x0003);
+    try bus.write(u32, 0x0400_0048, 0x0030_0010); // OBJ both sides; effects only outside.
+    try bus.write(u16, 0x0500_0000, 0x7c00);
+    try bus.write(u16, 0x0500_0202, 0x001f);
+    for (1..128) |slot| try bus.write(u16, 0x0700_0000 + @as(u32, @intCast(slot * 8)), 0x0200);
+    for (0..3) |row| try bus.write(u16, 0x0601_0000 + @as(u32, @intCast(row * 4)), 0x0011);
+
+    try bus.write(u32, 0x0400_0050, 0x0808_2050); // OBJ first, backdrop second, alpha mode.
+    _ = video.advance(&bus, hblank_start);
+    try std.testing.expectEqualSlices(u16, &.{ 0x001f, 0x3c0f, 0x7c00 }, video.frame[0..3]);
+
+    try bus.write(u16, 0x0400_0050, 0x2040); // Clear OBJ first-target bit.
+    _ = video.advance(&bus, cycles_per_line);
+    try std.testing.expectEqualSlices(u16, &.{ 0x001f, 0x001f }, video.frame[screen_width..][0..2]);
+
+    try bus.write(u16, 0x0400_0050, 0x2010); // Disable alpha mode.
+    _ = video.advance(&bus, cycles_per_line);
+    try std.testing.expectEqualSlices(u16, &.{ 0x001f, 0x001f }, video.frame[2 * screen_width ..][0..2]);
 }
 
 test "VBlank transition triggers VBlank DMA" {
