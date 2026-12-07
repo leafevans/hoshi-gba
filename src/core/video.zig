@@ -53,13 +53,18 @@ pub const Video = struct {
         const pixels = self.frame[start..][0..screen_width];
         if (bus.dispcnt & 0x80 != 0) {
             @memset(pixels, 0x7fff);
-        } else if (bus.dispcnt & 0x0400 == 0) {
-            @memset(pixels, 0);
-        } else switch (bus.dispcnt & 7) {
-            3 => for (pixels, start..) |*pixel, i| {
-                pixel.* = std.mem.readInt(u16, bus.vram[i * 2 ..][0..2], .little) & 0x7fff;
+            return;
+        }
+        switch (bus.dispcnt & 7) {
+            0 => self.renderText(bus, line, pixels),
+            3 => {
+                if (bus.dispcnt & 0x0400 == 0) return @memset(pixels, 0);
+                for (pixels, start..) |*pixel, i| {
+                    pixel.* = std.mem.readInt(u16, bus.vram[i * 2 ..][0..2], .little) & 0x7fff;
+                }
             },
             4 => {
+                if (bus.dispcnt & 0x0400 == 0) return @memset(pixels, 0);
                 const page: usize = if (bus.dispcnt & 0x0010 != 0) 0xa000 else 0;
                 for (pixels, bus.vram[page + start ..][0..screen_width]) |*pixel, index| {
                     const color_offset = @as(usize, index) * 2;
@@ -69,7 +74,69 @@ pub const Video = struct {
             else => @memset(pixels, 0),
         }
     }
+
+    /// Mode 0: tile backgrounds BG0-BG3 with scroll but no affine transform.
+    fn renderText(self: *Video, bus: *const Bus, line: usize, pixels: []u16) void {
+        @memset(pixels, paletteColor(bus, 0));
+        var priority: [screen_width]u8 = @splat(4);
+        var bg: usize = 4;
+        // Lower BG numbers win ties, so draw from BG3 down to BG0.
+        while (bg > 0) {
+            bg -= 1;
+            if (bus.dispcnt & (@as(u16, 0x0100) << @intCast(bg)) == 0) continue;
+            self.renderBackground(bus, @intCast(bg), line, pixels, &priority);
+        }
+    }
+
+    fn renderBackground(self: *Video, bus: *const Bus, bg: u2, line: usize, pixels: []u16, priority: *[screen_width]u8) void {
+        _ = self;
+        const control = bus.bgcnt[bg];
+        const bg_priority: u8 = @truncate(control & 3);
+        const eight_bpp = control & 0x0080 != 0;
+        const char_base: u32 = @as(u32, (control >> 2) & 3) * 0x4000;
+        const screen_base: u32 = @as(u32, (control >> 8) & 0x1f) * 0x800;
+        const size = (control >> 14) & 3;
+        const map_width: u32 = if (size & 1 != 0) 512 else 256;
+        const map_height: u32 = if (size & 2 != 0) 512 else 256;
+        const blocks_per_row = map_width / 256;
+        const horizontal: u32 = bus.bghofs[bg] & 0x01ff;
+        const vertical: u32 = bus.bgvofs[bg] & 0x01ff;
+        const sy = (@as(u32, @intCast(line)) + vertical) % map_height;
+
+        for (pixels, 0..) |*pixel, x| {
+            if (bg_priority > priority[x]) continue;
+            const sx = (@as(u32, @intCast(x)) + horizontal) % map_width;
+            const tile_x = sx & 0xff;
+            const tile_y = sy & 0xff;
+            const block = sx / 256 + (sy / 256) * blocks_per_row;
+            // Each map block is 32x32 tile entries of two bytes each.
+            const entry_offset = screen_base + block * 0x800 + (tile_y >> 3) * 64 + (tile_x >> 3) * 2;
+            const entry = readHalf(&bus.vram, entry_offset);
+            const tile: u32 = entry & 0x03ff;
+            const px: u32 = if (entry & 0x0400 != 0) 7 - (tile_x & 7) else tile_x & 7;
+            const py: u32 = if (entry & 0x0800 != 0) 7 - (tile_y & 7) else tile_y & 7;
+
+            const index: u16 = if (eight_bpp) blk: {
+                break :blk bus.vram[char_base + tile * 64 + py * 8 + px];
+            } else blk: {
+                const byte = bus.vram[char_base + tile * 32 + py * 4 + px / 2];
+                const nibble = if (px & 1 == 0) byte & 0x0f else byte >> 4;
+                break :blk (@as(u16, entry >> 12) & 0x0f) * 16 + nibble;
+            };
+            if (index == 0) continue;
+            pixel.* = paletteColor(bus, index);
+            priority[x] = bg_priority;
+        }
+    }
 };
+
+fn readHalf(bytes: []const u8, offset: u32) u16 {
+    return std.mem.readInt(u16, bytes[offset..][0..2], .little);
+}
+
+fn paletteColor(bus: *const Bus, index: u16) u16 {
+    return readHalf(&bus.palette, @as(u32, index) * 2) & 0x7fff;
+}
 
 test "scanline counter reaches VBlank and wraps without losing cycles" {
     var bus: Bus = .{ .rom = &.{} };
@@ -176,6 +243,63 @@ test "Mode 4 uses BG palette indices and shows a VBlank page flip on the next fr
     try std.testing.expectEqualSlices(u16, &.{ 0x03e0, 0x03e0, 0x7c00 }, video.frame[0..3]);
     _ = video.advance(&bus, (screen_height - 1) * cycles_per_line);
     try std.testing.expectEqual(@as(u16, 0x03e0), video.frame[last_row]);
+}
+
+test "Mode 0 draws 4bpp tiles with a palette bank over the backdrop" {
+    var bus: Bus = .{ .rom = &.{} };
+    var video: Video = .{};
+    try bus.write(u16, 0x0400_0000, 0x0100); // Mode 0, BG0 enabled
+    try bus.write(u16, 0x0400_0008, 0x0100); // screen base block 1, char base 0, 4bpp
+    try std.testing.expectEqual(@as(u16, 0x0100), try bus.read(u16, 0x0400_0008));
+    try bus.write(u16, 0x0500_0000, 0x7c00); // Backdrop
+    try bus.write(u16, 0x0500_0000 + 17 * 2, 0x001f);
+    try bus.write(u16, 0x0600_0800, 3 | (1 << 12)); // Tile 3, palette bank 1
+    for (0..16) |i| try bus.write(u16, 0x0600_0060 + @as(u32, @intCast(i)) * 2, 0x1111);
+
+    _ = video.advance(&bus, hblank_start);
+    for (video.frame[0..8]) |pixel| try std.testing.expectEqual(@as(u16, 0x001f), pixel);
+    try std.testing.expectEqual(@as(u16, 0x7c00), video.frame[8]);
+}
+
+test "Mode 0 resolves 8bpp tiles and honours horizontal scroll" {
+    var bus: Bus = .{ .rom = &.{} };
+    var video: Video = .{};
+    try bus.write(u16, 0x0400_0000, 0x0100); // Mode 0, BG0 enabled
+    try bus.write(u16, 0x0400_0008, 0x0180); // screen base block 1, 8bpp
+    try bus.write(u16, 0x0500_0000, 0x7c00);
+    try bus.write(u16, 0x0500_0000 + 5 * 2, 0x03e0);
+    try bus.write(u16, 0x0600_0800, 1); // Tile 1
+    for (0..32) |i| try bus.write(u16, 0x0600_0040 + @as(u32, @intCast(i)) * 2, 0x0505);
+
+    _ = video.advance(&bus, hblank_start);
+    for (video.frame[0..8]) |pixel| try std.testing.expectEqual(@as(u16, 0x03e0), pixel);
+
+    try bus.write(u16, 0x0400_0010, 232); // BG0HOFS past the only populated tile
+    try std.testing.expectEqual(@as(u16, 232), try bus.read(u16, 0x0400_0010));
+    _ = video.advance(&bus, cycles_per_line);
+    for (video.frame[screen_width..][0..8]) |pixel| try std.testing.expectEqual(@as(u16, 0x7c00), pixel);
+}
+
+test "Mode 0 layers backgrounds by priority and breaks ties on BG number" {
+    var bus: Bus = .{ .rom = &.{} };
+    var video: Video = .{};
+    try bus.write(u16, 0x0400_0000, 0x0300); // Mode 0, BG0 and BG1 enabled
+    try bus.write(u16, 0x0400_0008, 0x0101); // BG0: screen block 1, priority 1
+    try bus.write(u16, 0x0400_000a, 0x0200); // BG1: screen block 2, priority 0
+    try bus.write(u16, 0x0500_0000, 0x7c00);
+    try bus.write(u16, 0x0500_0000 + 17 * 2, 0x001f);
+    try bus.write(u16, 0x0500_0000 + 34 * 2, 0x03e0); // Palette bank 2, index 2
+    try bus.write(u16, 0x0600_0800, 3 | (1 << 12)); // BG0 map: tile 3, bank 1
+    try bus.write(u16, 0x0600_1000, 5 | (2 << 12)); // BG1 map: tile 5, bank 2
+    for (0..16) |i| try bus.write(u16, 0x0600_0060 + @as(u32, @intCast(i)) * 2, 0x1111);
+    for (0..16) |i| try bus.write(u16, 0x0600_00a0 + @as(u32, @intCast(i)) * 2, 0x2222);
+
+    _ = video.advance(&bus, hblank_start);
+    try std.testing.expectEqual(@as(u16, 0x03e0), video.frame[0]); // BG1 has priority 0
+
+    try bus.write(u16, 0x0400_0008, 0x0100); // BG0 now also priority 0
+    _ = video.advance(&bus, cycles_per_line);
+    try std.testing.expectEqual(@as(u16, 0x001f), video.frame[screen_width]); // Lower BG wins the tie
 }
 
 test "VBlank transition triggers VBlank DMA" {

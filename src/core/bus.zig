@@ -15,6 +15,9 @@ pub const Bus = struct {
     oam: [0x400]u8 = @splat(0),
     dispcnt: u16 = 0x0080,
     dispstat: u16 = 0x0004,
+    bgcnt: [4]u16 = @splat(0),
+    bghofs: [4]u16 = @splat(0),
+    bgvofs: [4]u16 = @splat(0),
     vcount: u16 = 0,
     keys: u10 = 0,
     ie: u16 = 0,
@@ -68,6 +71,31 @@ pub const Bus = struct {
                     return;
                 },
                 0x0400_0006, 0x0400_0007 => return, // VCOUNT is read-only.
+                0x0400_0008...0x0400_000e => {
+                    const idx: u2 = @truncate((aligned - 0x0400_0008) >> 1);
+                    if (T == u32) {
+                        // A word write fills two consecutive BG control registers.
+                        self.bgcnt[idx] = @truncate(value);
+                        self.bgcnt[idx | 1] = @truncate(value >> 16);
+                    } else {
+                        self.bgcnt[idx] = mergeHalf(self.bgcnt[idx], T, aligned & 1, value);
+                    }
+                    return;
+                },
+                0x0400_0010...0x0400_001e => {
+                    const rel = aligned - 0x0400_0010;
+                    const idx: u2 = @truncate(rel >> 2);
+                    const is_vertical = (rel & 2) != 0;
+                    if (T == u32 and !is_vertical) {
+                        self.bghofs[idx] = @as(u16, @truncate(value)) & 0x01ff;
+                        self.bgvofs[idx] = @as(u16, @truncate(value >> 16)) & 0x01ff;
+                    } else if (is_vertical) {
+                        self.bgvofs[idx] = mergeHalf(self.bgvofs[idx], T, aligned & 1, value) & 0x01ff;
+                    } else {
+                        self.bghofs[idx] = mergeHalf(self.bghofs[idx], T, aligned & 1, value) & 0x01ff;
+                    }
+                    return;
+                },
                 0x0400_0200 => {
                     if (T == u32) {
                         self.ie = @truncate(value);
@@ -144,7 +172,7 @@ pub const Bus = struct {
                 },
                 6 => {
                     const offset = vramOffset(aligned) & ~@as(usize, 1);
-                    if ((self.dispcnt & 7 == 3 or self.dispcnt & 7 == 4) and offset < 0x14000) {
+                    if ((self.dispcnt & 7) <= 4 and offset < 0x14000) {
                         self.vram[offset] = value;
                         self.vram[offset + 1] = value;
                         return;
@@ -181,6 +209,12 @@ pub const Bus = struct {
             0x0400_0002 => 0,
             0x0400_0004 => self.dispstat,
             0x0400_0006 => self.vcount,
+            0x0400_0008...0x0400_000e => self.bgcnt[@as(u2, @truncate((address - 0x0400_0008) >> 1))],
+            0x0400_0010...0x0400_001e => blk: {
+                const rel = address - 0x0400_0010;
+                const idx: u2 = @truncate(rel >> 2);
+                break :blk if (rel & 2 != 0) self.bgvofs[idx] else self.bghofs[idx];
+            },
             0x0400_00b0...0x0400_00de => blk: {
                 const rel = address - 0x0400_00b0;
                 const idx: u2 = @truncate(rel / 12);
@@ -227,6 +261,31 @@ pub const Bus = struct {
         };
     }
 };
+
+/// Merge a register write into a 16-bit I/O register.
+/// Byte writes replace one half; wider writes replace the whole register.
+fn mergeHalf(current: u16, comptime T: type, byte_index: u32, value: anytype) u16 {
+    if (T != u8) return @truncate(value);
+    const byte: u8 = @truncate(value);
+    return if (byte_index == 0)
+        (current & 0xff00) | byte
+    else
+        (current & 0x00ff) | (@as(u16, byte) << 8);
+}
+
+test "BG control and scroll registers accept halfword, byte, and word writes" {
+    var bus: Bus = .{ .rom = &.{} };
+    try bus.write(u16, 0x0400_0008, 0x1234);
+    try std.testing.expectEqual(@as(u16, 0x1234), try bus.read(u16, 0x0400_0008));
+    try bus.write(u8, 0x0400_0009, 0x56);
+    try std.testing.expectEqual(@as(u16, 0x5634), try bus.read(u16, 0x0400_0008));
+    try bus.write(u32, 0x0400_000c, 0x1111_2222); // BG2 and BG3 control
+    try std.testing.expectEqual(@as(u16, 0x2222), try bus.read(u16, 0x0400_000c));
+    try std.testing.expectEqual(@as(u16, 0x1111), try bus.read(u16, 0x0400_000e));
+    try bus.write(u16, 0x0400_0014, 0x01ff); // BG1HOFS keeps only 9 bits
+    try std.testing.expectEqual(@as(u16, 0x01ff), try bus.read(u16, 0x0400_0014));
+    try std.testing.expectEqual(@as(u16, 0), try bus.read(u16, 0x0400_0016));
+}
 
 test "KEYINPUT reports pressed buttons as zero bits" {
     var bus: Bus = .{ .rom = &.{}, .keys = 1 << 4 };

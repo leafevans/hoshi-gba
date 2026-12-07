@@ -26,8 +26,13 @@ pub const Emulator = struct {
         @memset(&self.bus.ewram, 0);
         @memset(&self.bus.iwram, 0);
         @memset(&self.bus.vram, 0);
+        @memset(&self.bus.palette, 0);
+        @memset(&self.bus.oam, 0);
         self.bus.dispcnt = 0x0080;
         self.bus.dispstat = 0x0004;
+        self.bus.bgcnt = @splat(0);
+        self.bus.bghofs = @splat(0);
+        self.bus.bgvofs = @splat(0);
         self.bus.vcount = 0;
         self.bus.keys = 0;
         self.bus.ie = 0;
