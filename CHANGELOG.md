@@ -7,7 +7,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 ### Added
 
 - Zig emulator core with ARM and Thumb interpretation, banked CPU modes, keypad input, and Mode 3 output.
-- SDL3 Windows desktop demo and a reproducible Mode 3 ROM with deterministic replay tests.
+- Reproducible Mode 3 test ROMs with deterministic replay tests.
 - Documented development and contribution conventions.
 - Continuous integration for formatting, building, and testing on Windows and Linux.
 - Hardware timers TM0-TM3 with prescalers, cascade mode, reload, and IRQ requests.

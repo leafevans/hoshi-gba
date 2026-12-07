@@ -30,7 +30,7 @@ if ($SampleFrames | Where-Object { $_ -lt 1 -or $_ -gt $Keys.Count })
     throw 'Sample frame must be within the input sequence.'
 }
 
-zig build
+zig build frame-dump
 if ($LASTEXITCODE)
 {
     exit $LASTEXITCODE
@@ -46,7 +46,7 @@ foreach ($frame in $SampleFrames)
 {
     $sequence = $Keys[0..($frame - 1)]
 
-    .\zig-out\bin\hoshi_gba.exe $Rom --dump-frame $hoshiFrame @sequence
+    .\zig-out\bin\hoshi_dump_frame.exe $Rom $hoshiFrame @sequence
     if ($LASTEXITCODE)
     {
         exit $LASTEXITCODE

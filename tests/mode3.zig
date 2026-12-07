@@ -106,6 +106,30 @@ test "VBlank frame sampling shows each guest input update in the next visible fr
     }
 }
 
+test "Mode 0 replay has stable RGB555 hashes across hosts" {
+    const emu = try std.testing.allocator.create(gba.Emulator);
+    defer std.testing.allocator.destroy(emu);
+    try emu.init(@embedFile("fixtures/mode0_obj.gba"));
+    const keys = [_]u10{ 0, 0, 16, 0 };
+    const hashes = [_][]const u8{
+        "59f8b047c9171e3ea5b80c5828281b15b3cb23a9847c58b3f40b0fa57a93786d",
+        "a96f4ecebb602bbe31791d3d63bd981d1e433671dbdb76b03da2f3165f5bc04f",
+        "a96f4ecebb602bbe31791d3d63bd981d1e433671dbdb76b03da2f3165f5bc04f",
+    };
+    for (keys, 0..) |pressed, sample| {
+        emu.setKeys(pressed);
+        try emu.runToVBlank();
+        if (sample == 0) continue; // BIOS-less startup differs from mGBA.
+        var bytes: [gba.screen_width * gba.screen_height * 2]u8 = undefined;
+        for (emu.framebuffer(), 0..) |pixel, i| {
+            std.mem.writeInt(u16, bytes[i * 2 ..][0..2], pixel, .little);
+        }
+        var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(&bytes, &digest, .{});
+        try std.testing.expectEqualStrings(hashes[sample - 1], &std.fmt.bytesToHex(digest, .lower));
+    }
+}
+
 test "A ROM clearing forced blank on line 8 leaves earlier scanlines white" {
     var blank_rom: [0xc0]u8 = @splat(0);
     const code = [_]u32{

@@ -5,8 +5,8 @@
 Use the Zig version documented in the [README](README.md). Keep each change focused and run:
 
 ```sh
-zig fmt build.zig build.zig.zon src tests
-zig build
+zig fmt build.zig build.zig.zon src tests tools
+zig build frame-dump
 zig build test
 ```
 
