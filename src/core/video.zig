@@ -37,6 +37,12 @@ pub const Video = struct {
                 if (self.cycle == cycles_per_frame) {
                     self.cycle = 0;
                     wrapped = true;
+                    for (&bus.bg2_cursor, bus.bg2_reference) |*cursor, reference| {
+                        cursor.* = @as(i28, @bitCast(@as(u28, @truncate(reference))));
+                    }
+                } else if (bus.dispcnt & 7 == 1) {
+                    bus.bg2_cursor[0] +%= @as(i16, @bitCast(bus.bg2_matrix[1]));
+                    bus.bg2_cursor[1] +%= @as(i16, @bitCast(bus.bg2_matrix[3]));
                 }
                 bus.vcount = @intCast(self.cycle / cycles_per_line);
                 bus.setDisplayStatus(1, false);
@@ -56,7 +62,7 @@ pub const Video = struct {
             return;
         }
         switch (bus.dispcnt & 7) {
-            0 => self.renderText(bus, line, pixels),
+            0, 1 => self.renderText(bus, line, pixels),
             3 => {
                 if (bus.dispcnt & 0x0400 == 0) return @memset(pixels, 0);
                 for (pixels, start..) |*pixel, i| {
@@ -93,10 +99,12 @@ pub const Video = struct {
                 }
             }
         }
-        for (0..4) |bg| {
+        const mode1 = bus.dispcnt & 7 == 1;
+        for (0..(if (mode1) @as(usize, 2) else 4)) |bg| {
             if (bus.dispcnt & (@as(u16, 0x0100) << @intCast(bg)) == 0) continue;
             renderBackground(bus, @intCast(bg), line, &layers, &masks);
         }
+        if (mode1 and bus.dispcnt & 0x0400 != 0) renderAffineBg2(bus, &layers, &masks);
         if (bus.dispcnt & 0x1000 != 0) renderObjects(false, bus, line, &layers, &masks);
         const effects = ColorEffects.init(bus);
         for (pixels, layers, masks) |*pixel, pair, mask| pixel.* = effects.resolve(pair, mask & 0x20 != 0);
@@ -142,6 +150,30 @@ pub const Video = struct {
         }
     }
 };
+
+fn renderAffineBg2(bus: *const Bus, layers: *[screen_width]PixelLayers, masks: *const [screen_width]u8) void {
+    const control = bus.bgcnt[2];
+    const size = @as(i32, 128) << @as(u2, @truncate(control >> 14));
+    const wrap = control & 0x2000 != 0;
+    const map = @as(usize, (control >> 8) & 31) * 0x800;
+    const tiles = @as(usize, (control >> 2) & 3) * 0x4000;
+    const pa: i16 = @bitCast(bus.bg2_matrix[0]);
+    const pc: i16 = @bitCast(bus.bg2_matrix[2]);
+    for (layers, masks, 0..) |*pair, mask, x| {
+        if (mask & 4 == 0) continue;
+        var sx = (bus.bg2_cursor[0] +% (@as(i32, @intCast(x)) * pa)) >> 8;
+        var sy = (bus.bg2_cursor[1] +% (@as(i32, @intCast(x)) * pc)) >> 8;
+        if (wrap) {
+            sx = @mod(sx, size);
+            sy = @mod(sy, size);
+        } else if (sx < 0 or sy < 0 or sx >= size or sy >= size) continue;
+        const ux: usize = @intCast(sx);
+        const uy: usize = @intCast(sy);
+        const tile = bus.vram[(map + (uy / 8) * @as(usize, @intCast(size >> 3)) + ux / 8) & 0xffff];
+        const index = bus.vram[tiles + @as(usize, tile) * 64 + (uy & 7) * 8 + (ux & 7)];
+        if (index != 0) pair.insert(.{ .color = paletteColor(bus, index), .layer = 2, .order = @as(u8, @truncate(control & 3)) * 5 + 3 });
+    }
+}
 
 fn renderObjects(comptime window_pass: bool, bus: *const Bus, line: usize, layers: *[screen_width]PixelLayers, masks: *[screen_width]u8) void {
     const dimensions = [3][4][2]u32{
@@ -720,6 +752,76 @@ test "Mode 0 brightness respects window effects and clamps BLDY" {
     try bus.write(u32, 0x0400_0054, 31);
     _ = video.advance(&bus, cycles_per_line);
     try std.testing.expectEqualSlices(u16, &.{ 0x001f, 0 }, video.frame[2 * screen_width ..][0..2]);
+}
+
+test "Mode 1 affine BG2 samples identity, rotation, and signed wrapping" {
+    var bus: Bus = .{ .rom = &.{} };
+    var video: Video = .{};
+    try bus.write(u16, 0x0400_0000, 0x0401);
+    try bus.write(u16, 0x0400_000c, 0x0100);
+    try bus.write(u16, 0x0500_0002, 0x001f);
+    try bus.write(u16, 0x0500_0004, 0x03e0);
+    try bus.write(u16, 0x0600_0800, 0x0001);
+    try bus.write(u16, 0x0600_080e, 0x0100);
+    try bus.write(u16, 0x0600_0040, 0x0201);
+    try bus.write(u16, 0x0600_0048, 0x0002);
+    try bus.write(u16, 0x0600_0046, 0x0100);
+    _ = video.advance(&bus, hblank_start);
+    try std.testing.expectEqualSlices(u16, &.{ 0x001f, 0x03e0 }, video.frame[0..2]);
+
+    try bus.write(u32, 0x0400_0020, 0xff00_0000);
+    try bus.write(u32, 0x0400_0024, 0x0000_0100);
+    try bus.write(u32, 0x0400_0028, 0);
+    try bus.write(u32, 0x0400_002c, 0);
+    _ = video.advance(&bus, cycles_per_line - hblank_start);
+    try bus.write(u32, 0x0400_0028, 0);
+    _ = video.advance(&bus, hblank_start);
+    try std.testing.expectEqualSlices(u16, &.{ 0x001f, 0x03e0 }, video.frame[screen_width..][0..2]);
+
+    _ = video.advance(&bus, cycles_per_line - hblank_start);
+    try bus.write(u32, 0x0400_0028, 0x0fff_ff00);
+    try bus.write(u16, 0x0400_000c, 0x2100);
+    _ = video.advance(&bus, hblank_start);
+    try std.testing.expectEqual(@as(u16, 0x001f), video.frame[2 * screen_width]);
+
+    _ = video.advance(&bus, cycles_per_line - hblank_start);
+    try bus.write(u16, 0x0400_000c, 0x0100); // Same negative origin without wrap.
+    try bus.write(u32, 0x0400_0028, 0x0fff_ff00);
+    _ = video.advance(&bus, hblank_start);
+    try std.testing.expectEqual(@as(u16, 0), video.frame[3 * screen_width]);
+
+    _ = video.advance(&bus, cycles_per_line - hblank_start);
+    try bus.write(u32, 0x0400_0020, 0x0000_0100);
+    try bus.write(u32, 0x0400_0024, 0x0100_0000);
+    try bus.write(u32, 0x0400_0028, 0x100); // Translate source one pixel right.
+    try bus.write(u32, 0x0400_002c, 0);
+    _ = video.advance(&bus, hblank_start);
+    try std.testing.expectEqual(@as(u16, 0x03e0), video.frame[4 * screen_width]);
+}
+
+test "Mode 1 orders text BG and OBJ against affine BG2" {
+    var bus: Bus = .{ .rom = &.{} };
+    var video: Video = .{};
+    try bus.write(u16, 0x0400_0000, 0x1501);
+    try bus.write(u16, 0x0400_0008, 0x0201);
+    try bus.write(u16, 0x0400_000c, 0x0101);
+    try bus.write(u16, 0x0600_0800, 1);
+    try bus.write(u16, 0x0600_0040, 0x0202);
+    try bus.write(u16, 0x0600_0000, 0x0001);
+    try bus.write(u16, 0x0601_0000, 0x0010);
+    try bus.write(u16, 0x0500_0002, 0x03e0);
+    try bus.write(u16, 0x0500_0004, 0x7c00);
+    try bus.write(u16, 0x0500_0202, 0x001f);
+    for (1..128) |slot| try bus.write(u16, 0x0700_0000 + @as(u32, @intCast(slot * 8)), 0x0200);
+    _ = video.advance(&bus, hblank_start);
+    try std.testing.expectEqualSlices(u16, &.{ 0x03e0, 0x001f }, video.frame[0..2]);
+    try bus.write(u16, 0x0400_000c, 0x0100);
+    try bus.write(u16, 0x0600_0048, 0x0202);
+    try bus.write(u16, 0x0600_0004, 0x0001);
+    try bus.write(u16, 0x0601_0004, 0x0010);
+    try bus.write(u16, 0x0700_0004, 0x0400);
+    _ = video.advance(&bus, cycles_per_line);
+    try std.testing.expectEqualSlices(u16, &.{ 0x7c00, 0x7c00 }, video.frame[screen_width..][0..2]);
 }
 
 test "VBlank transition triggers VBlank DMA" {

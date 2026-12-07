@@ -18,6 +18,9 @@ pub const Bus = struct {
     bgcnt: [4]u16 = @splat(0),
     bghofs: [4]u16 = @splat(0),
     bgvofs: [4]u16 = @splat(0),
+    bg2_matrix: [4]u16 = .{ 0x100, 0, 0, 0x100 },
+    bg2_reference: [2]u32 = @splat(0),
+    bg2_cursor: [2]i32 = @splat(0),
     window_bounds: [4]u16 = @splat(0), // WIN0H, WIN1H, WIN0V, WIN1V
     window_in: u16 = 0,
     window_out: u16 = 0,
@@ -157,9 +160,12 @@ pub const Bus = struct {
                     }
                     return;
                 },
-                // The Mode 3 renderer currently supports only the identity BG2 transform.
-                0x0400_0020, 0x0400_0026 => if (T != u16 or value != 0x0100) return error.UnmappedAddress else return,
-                0x0400_0022, 0x0400_0024 => if (T != u16 or value != 0) return error.UnmappedAddress else return,
+                0x0400_0020...0x0400_0027 => {
+                    const i = (aligned - 0x0400_0020) / 2;
+                    self.bg2_matrix[i] = mergeHalf(self.bg2_matrix[i], T, aligned & 1, value);
+                    if (T == u32) self.bg2_matrix[i + 1] = @truncate(value >> 16);
+                    return;
+                },
                 0x0400_0040...0x0400_0047 => {
                     const idx: usize = (aligned - 0x0400_0040) / 2;
                     self.window_bounds[idx] = mergeHalf(self.window_bounds[idx], T, aligned & 1, value);
@@ -190,7 +196,14 @@ pub const Bus = struct {
                     }
                     return;
                 },
-                0x0400_0028, 0x0400_002c => if (T != u32 or value != 0) return error.UnmappedAddress else return,
+                0x0400_0028...0x0400_002f => {
+                    const i = (aligned - 0x0400_0028) / 4;
+                    const shift: u5 = @intCast((aligned & 3) * 8);
+                    const mask = @as(u32, std.math.maxInt(T)) << shift;
+                    self.bg2_reference[i] = ((self.bg2_reference[i] & ~mask) | (@as(u32, value) << shift)) & 0x0fff_ffff;
+                    self.bg2_cursor[i] = @as(i28, @bitCast(@as(u28, @truncate(self.bg2_reference[i]))));
+                    return;
+                },
                 else => return error.UnmappedAddress,
             }
         }
