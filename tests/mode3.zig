@@ -1,0 +1,62 @@
+const std = @import("std");
+const gba = @import("hoshi_gba");
+
+const rom = @embedFile("fixtures/mode3.gba");
+
+fn expectBlock(frame: *const gba.Frame, x: usize, y: usize) !void {
+    for (frame, 0..) |pixel, i| {
+        const px = i % gba.screen_width;
+        const py = i / gba.screen_width;
+        const inside = px >= x and px < x + 16 and py >= y and py < y + 16;
+        try std.testing.expectEqual(@as(u16, if (inside) 0x001f else 0), pixel);
+    }
+}
+
+fn tick(emu: *gba.Emulator) !void {
+    emu.runFrame() catch |err| {
+        if (emu.fault) |fault| std.debug.print("guest fault at {x}: {?x} ({s})\n", .{ fault.pc, fault.instruction, @errorName(err) });
+        return err;
+    };
+}
+
+test "Mode 3 ROM draws a block and responds deterministically to directional input" {
+    const allocator = std.testing.allocator;
+    const emu = try allocator.create(gba.Emulator);
+    defer allocator.destroy(emu);
+    const expected = try allocator.create(gba.Frame);
+    defer allocator.destroy(expected);
+
+    for (0..2) |replay| {
+        try emu.init(rom);
+        try tick(emu);
+        try expectBlock(emu.framebuffer(), 112, 72);
+        emu.setKeys(1 << 4); // Right
+        try tick(emu);
+        try expectBlock(emu.framebuffer(), 113, 72);
+        try tick(emu);
+        try expectBlock(emu.framebuffer(), 114, 72);
+        emu.setKeys(1 << 7); // Down
+        try tick(emu);
+        try expectBlock(emu.framebuffer(), 114, 73);
+        emu.setKeys(1 << 5); // Left
+        try tick(emu);
+        try expectBlock(emu.framebuffer(), 113, 73);
+        emu.setKeys(1 << 6); // Up
+        try tick(emu);
+        try expectBlock(emu.framebuffer(), 113, 72);
+        emu.setKeys(0);
+        try tick(emu);
+        try expectBlock(emu.framebuffer(), 113, 72);
+        if (replay == 0) expected.* = emu.framebuffer().* else try std.testing.expectEqualSlices(u16, expected, emu.framebuffer());
+    }
+}
+
+test "unsupported ARM instruction records its address and encoding" {
+    var invalid: [0xc0]u8 = @splat(0);
+    invalid[0..4].* = .{ 0, 0, 0, 0xef }; // SWI #0
+    const emu = try std.testing.allocator.create(gba.Emulator);
+    defer std.testing.allocator.destroy(emu);
+    try emu.init(&invalid);
+    try std.testing.expectError(error.UnsupportedInstruction, emu.runFrame());
+    try std.testing.expectEqual(gba.Emulator.Fault{ .pc = 0x0800_0000, .instruction = 0xef00_0000 }, emu.fault.?);
+}

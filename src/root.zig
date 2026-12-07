@@ -1,0 +1,69 @@
+//! Platform-independent GBA core entry point.
+const std = @import("std");
+const bus_mod = @import("core/bus.zig");
+const cpu_mod = @import("core/cpu.zig");
+const video_mod = @import("core/video.zig");
+
+pub const screen_width = video_mod.screen_width;
+pub const screen_height = video_mod.screen_height;
+pub const Frame = video_mod.Frame;
+pub const max_rom_size = 32 * 1024 * 1024;
+
+pub const Emulator = struct {
+    bus: bus_mod.Bus,
+    cpu: cpu_mod.Cpu,
+    video: video_mod.Video,
+    fault: ?Fault,
+
+    pub const Fault = struct { pc: u32, instruction: ?u32 };
+
+    /// Start at the cartridge entry point without a BIOS. ROM bytes are borrowed
+    /// and must remain readable and unchanged for the life of the emulator.
+    pub fn init(self: *Emulator, rom: []const u8) error{InvalidRomSize}!void {
+        if (rom.len < 0xc0 or rom.len > max_rom_size) return error.InvalidRomSize;
+        self.bus.rom = rom;
+        @memset(&self.bus.ewram, 0);
+        @memset(&self.bus.iwram, 0);
+        @memset(&self.bus.vram, 0);
+        self.bus.dispcnt = 0x0080;
+        self.bus.vcount = 0;
+        self.bus.keys = 0;
+        self.cpu = .init();
+        self.video.cycle = 0;
+        @memset(&self.video.frame, 0x7fff);
+        self.fault = null;
+    }
+
+    /// Set a pressed-button bit mask in KEYINPUT order (bit 0 = A).
+    pub fn setKeys(self: *Emulator, pressed: u10) void {
+        self.bus.keys = pressed;
+    }
+
+    /// Execute guest instructions until the next frame boundary. On error,
+    /// fault contains the guest PC and, if fetched, the instruction encoding.
+    pub fn runFrame(self: *Emulator) cpu_mod.Error!void {
+        self.fault = null;
+        while (true) {
+            const pc = self.cpu.regs[15];
+            const cycles = self.cpu.step(&self.bus) catch |err| {
+                self.fault = .{ .pc = pc, .instruction = self.cpu.instruction };
+                return err;
+            };
+            if (self.video.advance(&self.bus, cycles)) break;
+        }
+        self.video.capture(&self.bus);
+    }
+
+    /// Borrow the current 240x160 frame in row-major GBA RGB555 (red in bits 0-4).
+    /// Its contents are overwritten on the next successful runFrame call.
+    pub fn framebuffer(self: *const Emulator) *const Frame {
+        return &self.video.frame;
+    }
+};
+
+test {
+    std.testing.refAllDecls(@This());
+    _ = bus_mod;
+    _ = cpu_mod;
+    _ = video_mod;
+}

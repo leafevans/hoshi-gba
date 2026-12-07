@@ -1,0 +1,15 @@
+.{
+    .name = .hoshi_gba,
+    .version = "0.0.0",
+    .fingerprint = 0x16f44d0229fe99df, // Changing this has security and trust implications.
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "tests",
+        "LICENSE",
+        "README.md",
+    },
+}
