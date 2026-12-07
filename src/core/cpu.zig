@@ -1439,3 +1439,18 @@ test "CPU enters IRQ mode when IME, IE, IF are active and I flag is clear" {
     try std.testing.expectEqual(start_pc +% 4, cpu.regs[14]);
     try std.testing.expectEqual(@as(u32, 0x0000_0018), cpu.regs[15]);
 }
+
+test "CPU ignores IRQ when IME is zero or I flag is set" {
+    const rom = [_]u8{ 0, 0, 0xa0, 0xe1 }; // nop
+    var bus: Bus = .{ .rom = &rom, .ime = 0, .ie = 1 << 3, .irq_flags = 1 << 3 };
+    var cpu = Cpu.init();
+    cpu.setFlag(Cpu.flag_i, false);
+    _ = try cpu.step(&bus);
+    try std.testing.expectEqual(Mode.system, cpu.currentMode());
+
+    bus.ime = 1;
+    cpu = Cpu.init();
+    cpu.setFlag(Cpu.flag_i, true);
+    _ = try cpu.step(&bus);
+    try std.testing.expectEqual(Mode.system, cpu.currentMode());
+}

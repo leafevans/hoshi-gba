@@ -133,3 +133,16 @@ test "Timer cascade increments only on previous channel overflow" {
     _ = timers.advance(3); // TM0 overflows 3 times
     try std.testing.expectEqual(@as(u16, 0xfff3), timers.readHalf(1, false));
 }
+
+test "Timer reload write while running takes effect on next overflow" {
+    var timers: Timers = .{};
+    timers.writeReload(0, 0xfffe);
+    timers.writeControl(0, 0x0080); // Enable, /1
+    timers.writeReload(0, 0x1234); // Update reload while running
+
+    try std.testing.expectEqual(@as(u16, 0xfffe), timers.readHalf(0, false));
+    _ = timers.advance(1);
+    try std.testing.expectEqual(@as(u16, 0xffff), timers.readHalf(0, false));
+    _ = timers.advance(1); // Overflow -> loads new reload 0x1234
+    try std.testing.expectEqual(@as(u16, 0x1234), timers.readHalf(0, false));
+}
