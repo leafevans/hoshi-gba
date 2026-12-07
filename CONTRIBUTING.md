@@ -31,6 +31,7 @@ The CI workflow checks the same format, build, and test commands. In a PR, expla
 
 - `tools/compare_frames.ps1` compares the headless frame dump against the mGBA libretro core. Pass the core as a local file, for example `mgba_libretro.dll` from the [libretro buildbot](https://buildbot.libretro.com/nightly/windows/x86_64/latest/mgba_libretro.dll.zip). The pinned reference version and current results are recorded in [docs/architecture.md](docs/architecture.md).
 - C helpers follow [`.clang-format`](.clang-format) and the minimal check set in [`.clang-tidy`](.clang-tidy): run `clang-format -i tools/*.c` and `clang-tidy tools/*.c`. Both must report nothing, and the file must compile cleanly under `zig cc -std=c11 -Wall -Wextra -Wpedantic`.
+- [`compile_flags.txt`](compile_flags.txt) gives clangd the same language standard and warning flags, so the editor reports what those gates report instead of guessing. A user-wide clangd `config.yaml` that enables extra checks overrides project settings, so keep check selection in the repository rather than in a global file.
 - PowerShell helpers follow the PSScriptAnalyzer formatter: `Invoke-Formatter` must leave them unchanged, and `Invoke-ScriptAnalyzer -Path tools/compare_frames.ps1` must report nothing.
 
 `.clang-tidy` stays deliberately small. Its checks catch real readability problems here, while the default set mostly demands renames in a thin binding whose names mirror the libretro API.
