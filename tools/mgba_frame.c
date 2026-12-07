@@ -1,11 +1,22 @@
 // Headless libretro frontend: runs a ROM and writes the last video frame as
 // little-endian RGB555, matching the layout HoshiGBA's frame dump uses.
 // Built by tools/compare_frames.ps1; not part of the emulator or its tests.
+#ifdef _WIN32
+// This translation unit uses standard fopen on every host.
+#ifndef _CRT_SECURE_NO_WARNINGS
+#define _CRT_SECURE_NO_WARNINGS
+#endif
+#endif
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
 
 enum {
     SCREEN_WIDTH = 240,
@@ -168,20 +179,35 @@ static size_t audio_sample_batch(const int16_t *data, size_t frames) {
     return frames;
 }
 
-// Resolves a libretro entry point and leaves it in a typed local variable, so
-// a missing export fails the run instead of calling through a null pointer.
-// Storing through a void* avoids the ISO C function-pointer cast warning;
-// Windows has no other portable way to fetch a symbol from a shared library.
+#ifdef _WIN32
+typedef HMODULE library_handle;
+typedef FARPROC library_symbol;
+#define open_library(path) LoadLibraryA(path)
+#define find_symbol(handle, name) GetProcAddress(handle, name)
+#define close_library(handle) FreeLibrary(handle)
+#else
+typedef void *library_handle;
+typedef void *library_symbol;
+#define open_library(path) dlopen(path, RTLD_NOW | RTLD_LOCAL)
+#define find_symbol(handle, name) dlsym(handle, name)
+#define close_library(handle) dlclose(handle)
+#endif
+
+// The supported loader ABIs represent symbols and function pointers at the
+// same width. Copy the representation without pointer aliasing.
 #define LOAD_ENTRY(return_type, name, parameters)                              \
-    return_type(*name) parameters = NULL;                                      \
-    *(void **)(&(name)) = (void *)GetProcAddress(library, #name);              \
-    if ((name) == NULL) {                                                      \
+    return_type(*name) parameters;                                             \
+    library_symbol name##_symbol = find_symbol(library, #name);                \
+    _Static_assert(sizeof(name) == sizeof(name##_symbol), "symbol width");     \
+    if (name##_symbol == NULL) {                                               \
+        close_library(library);                                                \
         return EXIT_DLL;                                                       \
-    }
+    }                                                                          \
+    memcpy(&name, &name##_symbol, sizeof(name));
 
 static int run_libretro(const char *library_path, const char *rom_path,
                         const char *output_path, char **keys, int key_count) {
-    const HMODULE library = LoadLibraryA(library_path);
+    const library_handle library = open_library(library_path);
     if (library == NULL) {
         return EXIT_DLL;
     }
@@ -206,8 +232,9 @@ static int run_libretro(const char *library_path, const char *rom_path,
     retro_get_system_info(&info);
     printf("%s %s\n", info.name, info.version);
 
-    FILE *rom = NULL;
-    if (fopen_s(&rom, rom_path, "rb") != 0) {
+    FILE *rom = fopen(rom_path, "rb");
+    if (rom == NULL) {
+        close_library(library);
         return EXIT_ROM;
     }
     fseek(rom, 0, SEEK_END);
@@ -215,12 +242,14 @@ static int run_libretro(const char *library_path, const char *rom_path,
     rewind(rom);
     if (size <= 0) {
         fclose(rom);
+        close_library(library);
         return EXIT_ROM;
     }
     void *data = malloc((size_t)size);
     if (data == NULL || fread(data, 1, (size_t)size, rom) != (size_t)size) {
         free(data);
         fclose(rom);
+        close_library(library);
         return EXIT_ROM;
     }
     fclose(rom);
@@ -245,6 +274,7 @@ static int run_libretro(const char *library_path, const char *rom_path,
         retro_unload_game();
     }
     retro_deinit();
+    close_library(library);
     free(data);
     if (status != EXIT_OK) {
         return status;
@@ -253,8 +283,8 @@ static int run_libretro(const char *library_path, const char *rom_path,
         return EXIT_NO_FRAME;
     }
 
-    FILE *out = NULL;
-    if (fopen_s(&out, output_path, "wb") != 0) {
+    FILE *out = fopen(output_path, "wb");
+    if (out == NULL) {
         return EXIT_OUTPUT;
     }
     const size_t written = fwrite(frame, sizeof(*frame), PIXEL_COUNT, out);
@@ -267,7 +297,7 @@ static int run_libretro(const char *library_path, const char *rom_path,
 int main(int argc, char **argv) {
     if (argc < ARGUMENT_COUNT) {
         fprintf(stderr,
-                "Usage: mgba_frame <libretro.dll> <rom.gba> <out.rgb555> "
+                "Usage: mgba_frame <libretro-library> <rom.gba> <out.rgb555> "
                 "<key-mask>...\n");
         return EXIT_USAGE;
     }
