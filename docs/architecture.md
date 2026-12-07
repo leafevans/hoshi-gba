@@ -10,6 +10,19 @@
 
 The host loads SDL at runtime. The core does not use host time, files, or platform APIs. It counts guest cycles and advances the 228-line frame using 1,232 cycles per line. The host submits input as a pressed-bit mask; only the guest bus exposes the inverted KEYINPUT register. On an execution error the core records the guest PC and fetched instruction, if available.
 
-The milestone skips BIOS execution, implements only a subset of ARM instructions, and uses approximate instruction timing without bus wait states. Thumb execution, interrupts, DMA, audio, saves, and other display modes are not implemented. Mode 3 captures an identity-transformed snapshot at a frame boundary; it does not render individual scanlines or emulate affine transformations. Windows is the current desktop target; mobile packaging is out of scope.
+The core skips BIOS execution and interprets ARM and Thumb instructions, including banked CPU modes. Instruction timing is approximate and does not model bus wait states. IRQ delivery, timers, DMA, audio, saves, and other display modes are not implemented. Mode 3 captures an identity-transformed snapshot at a frame boundary; it does not render individual scanlines or emulate affine transformations. Windows is the current desktop target; mobile packaging is out of scope.
 
-The original Mode 3 ROM is checked against [mGBA](https://github.com/mgba-emu/mgba). Use [GBATEK](https://problemkaputt.de/gbatek.htm) for hardware details and the [mGBA Test Suite](https://github.com/mgba-emu/suite) as the core gains the required features.
+## Verified behavior
+
+Run `zig build test --summary all` with Zig 0.17.1. The tests do not require SDL or a BIOS image. Both self-authored Mode 3 ROMs are covered by headless integration tests. The CPU tests step instruction bytes through the guest bus and check registers, flags, and execution state:
+
+| Area | CPU regression coverage |
+| --- | --- |
+| Interworking | ARM `BX` enters Thumb; Thumb `BX` returns to ARM with word alignment; Thumb `BLX` (an ARMv5T encoding) reports an unsupported instruction. |
+| Register shifts | ARM and Thumb `ROR` with counts 0, 32, 33, and 256; check result and carry, and verify overflow is preserved. |
+| Arithmetic flags | ARM and Thumb `ADC` and `SBC` across the signed overflow boundary. |
+| Unaligned RAM loads | ARM word rotation; ARM and Thumb unsigned rotation and signed-byte fallback for odd-address halfword loads. |
+
+The new vectors are local tests informed by the [mGBA Test Suite](https://github.com/mgba-emu/suite) carry, shifter, and memory tests and the [mGBA](https://github.com/mgba-emu/mgba) Thumb decoder. The upstream ROM itself was not run: these results do not cover its BIOS and IRQ services, timer and DMA cases, or exact timing. This baseline is not a claim of full instruction or commercial ROM compatibility.
+
+The original Mode 3 ROM was previously checked against mGBA. See [GBATEK](https://problemkaputt.de/gbatek.htm) for hardware details.

@@ -721,7 +721,11 @@ pub const Cpu = struct {
         }
         if (top10 >> 7 == 0b001) return thumbImmAlu;
         if (top10 >> 4 == 0b010000) return thumbAlu;
-        if (top10 >> 4 == 0b010001) return thumbHiRegBx;
+        if (top10 >> 4 == 0b010001) {
+            // Thumb BLX (register) was introduced after ARMv4T.
+            if (top10 >> 1 == 0b0100_0111_1) return thumbUnimplemented;
+            return thumbHiRegBx;
+        }
         if (top10 >> 5 == 0b01001) return thumbLdrPc;
         if (top10 >> 6 == 0b0101) {
             return if (top10 & (1 << 3) != 0) thumbLoadStoreRegExt else thumbLoadStoreReg;
@@ -1266,6 +1270,97 @@ test "ARM BX enters Thumb and executes PUSH/POP/ADD" {
     _ = try cpu.step(&bus); // pop {r1, pc}
     try std.testing.expectEqual(bus_mod.rom_base + 5, cpu.regs[1]);
     try std.testing.expectEqual(bus_mod.rom_base + 0x10, cpu.regs[15]);
+}
+
+test "Thumb BX returns to ARM and aligns the target" {
+    // bx r0; padding; mov r2, #42 (ARM)
+    const rom = [_]u8{ 0x00, 0x47, 0, 0, 0x2a, 0x20, 0xa0, 0xe3 };
+    var bus: Bus = .{ .rom = &rom };
+    var cpu = Cpu.init();
+    cpu.setFlag(Cpu.flag_t, true);
+    cpu.regs[0] = bus_mod.rom_base + 6;
+    _ = try cpu.step(&bus);
+    try std.testing.expect(!cpu.isThumb());
+    try std.testing.expectEqual(bus_mod.rom_base + 4, cpu.regs[15]);
+    _ = try cpu.step(&bus);
+    try std.testing.expectEqual(@as(u32, 42), cpu.regs[2]);
+}
+
+test "Thumb BLX register encoding is not supported on ARMv4T" {
+    const rom = [_]u8{ 0x80, 0x47 }; // blx r0 on ARMv5T
+    var bus: Bus = .{ .rom = &rom };
+    var cpu = Cpu.init();
+    cpu.setFlag(Cpu.flag_t, true);
+    cpu.regs[0] = bus_mod.rom_base + 4;
+    try std.testing.expectError(error.UnsupportedInstruction, cpu.step(&bus));
+    try std.testing.expect(cpu.isThumb());
+    try std.testing.expectEqual(bus_mod.rom_base, cpu.regs[15]);
+}
+
+test "ARM and Thumb register ROR distinguish zero and multiples of 32" {
+    const cases = [_]struct { amount: u32, result: u32, carry: bool }{
+        .{ .amount = 0, .result = 0x8000_0001, .carry = false },
+        .{ .amount = 32, .result = 0x8000_0001, .carry = true },
+        .{ .amount = 33, .result = 0xc000_0000, .carry = true },
+        .{ .amount = 256, .result = 0x8000_0001, .carry = false },
+    };
+    const arm = [_]u8{ 0x71, 0x12, 0xb0, 0xe1 }; // movs r1, r1, ror r2
+    const thumb = [_]u8{ 0xd1, 0x41 }; // rors r1, r2
+    var bus: Bus = .{ .rom = &arm };
+    for ([_]bool{ false, true }) |is_thumb| {
+        bus.rom = if (is_thumb) &thumb else &arm;
+        for (cases) |case| {
+            var cpu = Cpu.init();
+            cpu.setFlag(Cpu.flag_t, is_thumb);
+            cpu.setFlag(Cpu.flag_c, false);
+            cpu.setFlag(Cpu.flag_v, true);
+            cpu.regs[1] = 0x8000_0001;
+            cpu.regs[2] = case.amount;
+            _ = try cpu.step(&bus);
+            try std.testing.expectEqual(case.result, cpu.regs[1]);
+            try std.testing.expectEqual(case.carry, cpu.flagC());
+            try std.testing.expect(cpu.flagN() and !cpu.flagZ() and cpu.flagV());
+        }
+    }
+}
+
+test "ARM and Thumb ADC and SBC distinguish carry from signed overflow" {
+    const arm = [_]u8{ 0x01, 0x00, 0xb0, 0xe0, 0x01, 0x00, 0xd0, 0xe0 }; // adcs; sbcs r0, r0, r1
+    const thumb = [_]u8{ 0x48, 0x41, 0x88, 0x41 }; // adcs; sbcs r0, r1
+    var bus: Bus = .{ .rom = &arm };
+    for ([_]bool{ false, true }) |is_thumb| {
+        bus.rom = if (is_thumb) &thumb else &arm;
+        var cpu = Cpu.init();
+        cpu.setFlag(Cpu.flag_t, is_thumb);
+        cpu.setFlag(Cpu.flag_c, true);
+        cpu.regs[0] = 0x7fff_ffff;
+        _ = try cpu.step(&bus);
+        try std.testing.expectEqual(@as(u32, 0x8000_0000), cpu.regs[0]);
+        try std.testing.expect(cpu.flagN() and !cpu.flagZ() and !cpu.flagC() and cpu.flagV());
+        _ = try cpu.step(&bus);
+        try std.testing.expectEqual(@as(u32, 0x7fff_ffff), cpu.regs[0]);
+        try std.testing.expect(!cpu.flagN() and !cpu.flagZ() and cpu.flagC() and cpu.flagV());
+    }
+}
+
+test "ARM and Thumb odd-address halfword loads rotate or sign-extend" {
+    // ldrh r0, [r1, r2]; ldrsh r3, [r1, r2]
+    const arm = [_]u8{ 0xb2, 0x00, 0x91, 0xe1, 0xf2, 0x30, 0x91, 0xe1 };
+    const thumb = [_]u8{ 0x88, 0x5a, 0x8b, 0x5e };
+    const base = 0x0300_0000;
+    var bus: Bus = .{ .rom = &arm };
+    try bus.write(u16, base, 0x80a5);
+    for ([_]bool{ false, true }) |is_thumb| {
+        bus.rom = if (is_thumb) &thumb else &arm;
+        var cpu = Cpu.init();
+        cpu.setFlag(Cpu.flag_t, is_thumb);
+        cpu.regs[1] = base;
+        cpu.regs[2] = 1;
+        _ = try cpu.step(&bus);
+        _ = try cpu.step(&bus);
+        try std.testing.expectEqual(@as(u32, 0xa500_0080), cpu.regs[0]);
+        try std.testing.expectEqual(@as(u32, 0xffff_ff80), cpu.regs[3]);
+    }
 }
 
 test "ARM unaligned LDR rotates bytes and register shift reads PC+12" {
