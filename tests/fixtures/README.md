@@ -32,3 +32,14 @@ For a BIOS-less interpreter, map the ROM at `0x08000000` and start there in
 ARM state. The code polls VCOUNT at `0x04000006` for the transition into
 VBlank (scanline 160) and samples active-low KEYINPUT at `0x04000130` once
 per update. It redraws only when the position changes.
+
+## Mode 0 sprite fixture
+
+[mode0_obj.s](<mode0_obj.s>) builds [mode0_obj.gba](<mode0_obj.gba>), a self-authored ROM with a red sprite that moves with the D-pad, over a blue background and behind a green foreground tile. The sprite's left and right edges are transparent. It updates OAM during VBlank and uses the same zero-filled logo convention as the Mode 3 fixture.
+
+```sh
+zig cc -target arm-freestanding-eabi -mcpu=arm7tdmi -c tests/fixtures/mode0_obj.s -o mode0_obj.o
+zig objcopy -O binary -j .text mode0_obj.o tests/fixtures/mode0_obj.gba
+```
+
+Expected SHA-256: `b1ab397c546bd6a89bff4812a8c0c8b2631d597defa27e4269fcb3c7985efade`.

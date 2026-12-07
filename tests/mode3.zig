@@ -65,6 +65,23 @@ test "Mode 3 ROM draws a block and responds deterministically to directional inp
     }
 }
 
+test "Mode 0 ROM moves an OAM sprite behind the foreground at VBlank" {
+    const emu = try std.testing.allocator.create(gba.Emulator);
+    defer std.testing.allocator.destroy(emu);
+    try emu.init(@embedFile("fixtures/mode0_obj.gba"));
+    try tick(emu);
+    try tick(emu);
+    const row = 8 * gba.screen_width;
+    const initial = [_]u16{ 0x03e0, 0x001f, 0x001f, 0x001f, 0x7c00, 0x7c00 };
+    try std.testing.expectEqualSlices(u16, &initial, emu.framebuffer()[row + 15 ..][0..6]);
+    emu.setKeys(1 << 4);
+    try tick(emu);
+    try std.testing.expectEqualSlices(u16, &initial, emu.framebuffer()[row + 15 ..][0..6]);
+    emu.setKeys(0);
+    try tick(emu);
+    try std.testing.expectEqualSlices(u16, &.{ 0x03e0, 0x001f, 0x001f, 0x001f, 0x001f, 0x7c00 }, emu.framebuffer()[row + 15 ..][0..6]);
+}
+
 test "unsupported ARM instruction records its address and encoding" {
     var invalid: [0xc0]u8 = @splat(0);
     invalid[0..4].* = .{ 0, 0, 0, 0xef }; // SWI #0
