@@ -2,6 +2,7 @@
 const std = @import("std");
 const dma_mod = @import("dma.zig");
 const timers_mod = @import("timers.zig");
+const sound_mod = @import("sound.zig");
 
 pub const rom_base: u32 = 0x0800_0000;
 pub const Error = error{ UnmappedAddress, ReadOnly };
@@ -12,21 +13,10 @@ const vram_bytes: usize = 0x18000;
 /// Bit 13 ("area overflow") has no meaning for the text backgrounds, so reads
 /// mask it off there; the affine backgrounds keep all 16 bits.
 const bgcnt_text_read_mask: u16 = 0xdfff;
-const sound_registers = struct {
-    const first: u32 = 0x0400_0060;
-    const last: u32 = 0x0400_00a9;
-    const base: u32 = 0x0400_0060;
-    /// Writable bits of 0x60..0x7e; the gaps between sound channels read as 0.
-    const channel_masks = [16]u16{
-        0x007f, 0xffc0, 0x4000, 0, 0xffc0, 0, 0x4000, 0,
-        0x00e0, 0xe000, 0x4000, 0, 0xff00, 0, 0x40ff, 0,
-    };
-    /// SOUNDCNT_L, SOUNDCNT_H, SOUNDCNT_X.
-    const control_masks = [3]u16{ 0xff77, 0x770f, 0x0080 };
-    const wave_first: u32 = 0x0400_0090;
-    const wave_last: u32 = 0x0400_009f;
-};
-
+/// DMA3 keeps bit 11 in its control register; the other channels do not.
+fn dma_control_mask(index: u2) u16 {
+    return if (index == 3) 0xffe0 else 0xf7e0;
+}
 pub const Bus = struct {
     rom: []const u8,
     ewram: [0x40000]u8 = @splat(0),
@@ -52,9 +42,7 @@ pub const Bus = struct {
     blend_control: u16 = 0,
     blend_alpha: u16 = 0,
     blend_y: u16 = 0,
-    sound: [16]u16 = @splat(0),
-    sound_control: [3]u16 = @splat(0),
-    wave_ram: [8]u16 = @splat(0),
+    sound: sound_mod.Sound = .{},
     vcount: u16 = 0,
     keys: u10 = 0,
     rcnt: u16 = 0x8000,
@@ -167,16 +155,8 @@ pub const Bus = struct {
                     return;
                 },
                 // The suite writes to the mGBA log even if its handshake fails.
-                sound_registers.first...sound_registers.last => {
-                    if (address >= sound_registers.wave_first and address <= sound_registers.wave_last) {
-                        self.wave_ram[(address - sound_registers.wave_first) >> 1] = @truncate(value);
-                    } else if (address == 0x0400_0080 or address == 0x0400_0082 or address == 0x0400_0084) {
-                        const index = (address - 0x0400_0080) >> 1;
-                        self.sound_control[index] = @as(u16, @truncate(value)) & sound_registers.control_masks[index];
-                    } else if (address < 0x0400_0080) {
-                        const index = (address - sound_registers.base) >> 1;
-                        self.sound[index] = @as(u16, @truncate(value)) & sound_registers.channel_masks[index];
-                    }
+                sound_mod.Sound.base...sound_mod.Sound.last => {
+                    self.sound.writeHalf(address, @truncate(value));
                     return;
                 },
                 0x04ff_f600...0x04ff_f701, 0x04ff_f780, 0x04ff_f781 => return,
@@ -348,7 +328,14 @@ pub const Bus = struct {
                 const rel = address - 0x0400_00b0;
                 const idx: u2 = @truncate(rel / 12);
                 const reg = rel % 12;
-                break :blk if (reg == 10) self.dma.channels[idx].control else 0;
+                break :blk switch (reg) {
+                    // Source and destination are write-only.
+                    0, 2, 4, 6 => self.open_bus,
+                    // The count register reads as zero.
+                    8 => 0,
+                    10 => self.dma.channels[idx].control & dma_control_mask(idx),
+                    else => self.open_bus,
+                };
             },
             0x0400_0100...0x0400_010e => {
                 const idx: u2 = @truncate((address - 0x0400_0100) >> 2);
@@ -365,22 +352,12 @@ pub const Bus = struct {
             0x0400_0202 => self.irq_flags,
             0x0400_0208 => self.ime,
             0x0400_020a => 0,
-            sound_registers.first...sound_registers.last => blk: {
-                if (address >= sound_registers.wave_first and address <= sound_registers.wave_last) {
-                    break :blk self.wave_ram[(address - sound_registers.wave_first) >> 1];
-                }
-                if (address == 0x0400_0080 or address == 0x0400_0082 or address == 0x0400_0084) {
-                    break :blk self.sound_control[(address - 0x0400_0080) >> 1];
-                }
-                if (address < 0x0400_0080) {
-                    break :blk self.sound[(address - sound_registers.base) >> 1];
-                }
-                // FIFO ports and the gaps around SOUNDCNT_X are write-only.
-                break :blk self.open_bus;
-            },
+            sound_mod.Sound.base...sound_mod.Sound.last => self.sound.readHalf(address, self.open_bus),
             0x04ff_f780, 0x04ff_fa00...0x04ff_fa06 => 0, // Emulator debug ports absent.
+            // These holes read as zero instead of open bus.
+            0x0400_0136, 0x0400_0142, 0x0400_015a, 0x0400_0206, 0x0400_0302 => 0,
             // Unimplemented I/O reads as open bus, like hardware.
-            else => 0,
+            else => self.open_bus,
         };
     }
 

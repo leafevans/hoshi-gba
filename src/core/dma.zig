@@ -13,8 +13,15 @@ pub const Dma = struct {
         internal_count: u32 = 0,
         pending: bool = false,
 
+        // DMxCNT_H: enable (15), IRQ (14), timing (12-13), 32-bit (10),
+        // repeat (9), address control (5-7).
+        const enable_bit: u16 = 0x8000;
+        const irq_bit: u16 = 0x4000;
+        const repeat_bit: u16 = 0x0200;
+        const word_bit: u16 = 0x0400;
+
         pub inline fn enabled(self: Channel) bool {
-            return self.control & 0x8000 != 0;
+            return self.control & enable_bit != 0;
         }
 
         pub inline fn startTiming(self: Channel) u2 {
@@ -22,15 +29,15 @@ pub const Dma = struct {
         }
 
         pub inline fn is32Bit(self: Channel) bool {
-            return self.control & 0x0400 != 0;
+            return self.control & word_bit != 0;
         }
 
         pub inline fn irqEnabled(self: Channel) bool {
-            return self.control & 0x4000 != 0;
+            return self.control & irq_bit != 0;
         }
 
         pub inline fn repeat(self: Channel) bool {
-            return self.control & 0x0200 != 0;
+            return self.control & repeat_bit != 0;
         }
     };
 
@@ -52,7 +59,7 @@ pub const Dma = struct {
     pub fn writeControl(self: *Dma, index: u2, value: u16) void {
         const ch = &self.channels[index];
         const was_enabled = ch.enabled();
-        ch.control = value & 0xf7e0;
+        ch.control = value & (if (index == 3) @as(u16, 0xffe0) else 0xf7e0);
         if (!was_enabled and ch.enabled()) {
             ch.internal_src = ch.sad;
             ch.internal_dst = ch.dad;
@@ -127,7 +134,7 @@ pub const Dma = struct {
                 result.irq_mask |= @as(u16, 1) << @as(u4, @intCast(8 + idx));
             }
             if (!ch.repeat() or ch.startTiming() == 0) {
-                ch.control &= ~@as(u16, 0x8000);
+                ch.control &= ~Channel.enable_bit;
             } else if (dst_ctrl == 3) {
                 ch.internal_dst = ch.dad;
             }
