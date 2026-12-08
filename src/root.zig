@@ -93,11 +93,7 @@ pub const Emulator = struct {
                 @min(self.dma_stall, video_mod.cycles_per_line - self.video.cycle % video_mod.cycles_per_line)
             else
                 self.cpu.step(&self.bus) catch |err| {
-                    self.fault = .{
-                        .pc = pc,
-                        .instruction = self.cpu.instruction,
-                        .address = if (err == error.UnmappedAddress) bus_mod.Bus.last_unmapped_address else null,
-                    };
+                    self.noteFault(pc, err);
                     return err;
                 };
             const started = self.bus.timers.enabledMask() & ~enabled_before;
@@ -112,11 +108,7 @@ pub const Emulator = struct {
             }
             if (self.dma_stall == 0) {
                 const completion = self.bus.dma.runPendingTimed(&self.bus) catch |err| {
-                    self.fault = .{
-                        .pc = pc,
-                        .instruction = self.cpu.instruction,
-                        .address = if (err == error.UnmappedAddress) bus_mod.Bus.last_unmapped_address else null,
-                    };
+                    self.noteFault(pc, err);
                     return err;
                 };
                 self.dma_stall = completion.cycles;
@@ -128,6 +120,16 @@ pub const Emulator = struct {
             }
             if (if (vblank) old_line < screen_height and self.bus.vcount == screen_height else wrapped) break;
         }
+    }
+
+    /// Record where a guest fault happened, including the bus address when the
+    /// failure was an unmapped access.
+    fn noteFault(self: *Emulator, pc: u32, err: anyerror) void {
+        self.fault = .{
+            .pc = pc,
+            .instruction = self.cpu.instruction,
+            .address = if (err == error.UnmappedAddress) bus_mod.Bus.last_unmapped_address else null,
+        };
     }
 
     /// Borrow the current 240x160 frame in row-major GBA RGB555 (red in bits 0-4).

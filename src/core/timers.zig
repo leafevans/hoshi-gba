@@ -10,16 +10,22 @@ pub const Timers = struct {
         control: u16 = 0,
         prescaler_cycles: u32 = 0,
 
+        // TMxCNT_H: prescaler select (0-1), cascade (2), IRQ (6), enable (7).
+        const enable_bit: u16 = 0x0080;
+        const irq_bit: u16 = 0x0040;
+        const cascade_bit: u16 = 0x0004;
+        const writable_bits: u16 = 0x00c7;
+
         pub inline fn enabled(self: Channel) bool {
-            return self.control & 0x0080 != 0;
+            return self.control & enable_bit != 0;
         }
 
         pub inline fn cascade(self: Channel) bool {
-            return self.control & 0x0004 != 0;
+            return self.control & cascade_bit != 0;
         }
 
         pub inline fn irqEnabled(self: Channel) bool {
-            return self.control & 0x0040 != 0;
+            return self.control & irq_bit != 0;
         }
 
         pub fn prescalerShift(self: Channel) u5 {
@@ -44,8 +50,7 @@ pub const Timers = struct {
     pub fn writeControl(self: *Timers, index: u2, value: u16) void {
         const ch = &self.channels[index];
         const was_enabled = ch.enabled();
-        // Bits 0-1 (prescaler), 2 (cascade), 6 (IRQ), 7 (enable) are writable.
-        ch.control = value & 0x00c7;
+        ch.control = value & Channel.writable_bits;
         if (!was_enabled and ch.enabled()) {
             ch.counter = ch.reload;
             ch.prescaler_cycles = 0;

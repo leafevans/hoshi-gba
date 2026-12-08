@@ -15,6 +15,16 @@ const bgcnt_text_read_mask: u16 = 0xdfff;
 const sound_registers = struct {
     const first: u32 = 0x0400_0060;
     const last: u32 = 0x0400_00a9;
+    const base: u32 = 0x0400_0060;
+    /// Writable bits of 0x60..0x7e; the gaps between sound channels read as 0.
+    const channel_masks = [16]u16{
+        0x007f, 0xffc0, 0x4000, 0, 0xffc0, 0, 0x4000, 0,
+        0x00e0, 0xe000, 0x4000, 0, 0xff00, 0, 0x40ff, 0,
+    };
+    /// SOUNDCNT_L, SOUNDCNT_H, SOUNDCNT_X.
+    const control_masks = [3]u16{ 0xff77, 0x770f, 0x0080 };
+    const wave_first: u32 = 0x0400_0090;
+    const wave_last: u32 = 0x0400_009f;
 };
 
 pub const Bus = struct {
@@ -42,6 +52,9 @@ pub const Bus = struct {
     blend_control: u16 = 0,
     blend_alpha: u16 = 0,
     blend_y: u16 = 0,
+    sound: [16]u16 = @splat(0),
+    sound_control: [3]u16 = @splat(0),
+    wave_ram: [8]u16 = @splat(0),
     vcount: u16 = 0,
     keys: u10 = 0,
     rcnt: u16 = 0x8000,
@@ -154,8 +167,18 @@ pub const Bus = struct {
                     return;
                 },
                 // The suite writes to the mGBA log even if its handshake fails.
-                // Sound is not modelled yet; writes are ignored.
-                sound_registers.first...sound_registers.last => return,
+                sound_registers.first...sound_registers.last => {
+                    if (address >= sound_registers.wave_first and address <= sound_registers.wave_last) {
+                        self.wave_ram[(address - sound_registers.wave_first) >> 1] = @truncate(value);
+                    } else if (address == 0x0400_0080 or address == 0x0400_0082 or address == 0x0400_0084) {
+                        const index = (address - 0x0400_0080) >> 1;
+                        self.sound_control[index] = @as(u16, @truncate(value)) & sound_registers.control_masks[index];
+                    } else if (address < 0x0400_0080) {
+                        const index = (address - sound_registers.base) >> 1;
+                        self.sound[index] = @as(u16, @truncate(value)) & sound_registers.channel_masks[index];
+                    }
+                    return;
+                },
                 0x04ff_f600...0x04ff_f701, 0x04ff_f780, 0x04ff_f781 => return,
                 0x0400_0200 => {
                     if (T == u32) {
@@ -342,8 +365,19 @@ pub const Bus = struct {
             0x0400_0202 => self.irq_flags,
             0x0400_0208 => self.ime,
             0x0400_020a => 0,
-            // Sound is not modelled yet; its registers read as zero.
-            sound_registers.first...sound_registers.last => 0,
+            sound_registers.first...sound_registers.last => blk: {
+                if (address >= sound_registers.wave_first and address <= sound_registers.wave_last) {
+                    break :blk self.wave_ram[(address - sound_registers.wave_first) >> 1];
+                }
+                if (address == 0x0400_0080 or address == 0x0400_0082 or address == 0x0400_0084) {
+                    break :blk self.sound_control[(address - 0x0400_0080) >> 1];
+                }
+                if (address < 0x0400_0080) {
+                    break :blk self.sound[(address - sound_registers.base) >> 1];
+                }
+                // FIFO ports and the gaps around SOUNDCNT_X are write-only.
+                break :blk self.open_bus;
+            },
             0x04ff_f780, 0x04ff_fa00...0x04ff_fa06 => 0, // Emulator debug ports absent.
             // Unimplemented I/O reads as open bus, like hardware.
             else => 0,
@@ -429,6 +463,19 @@ test "ROM writes are ignored and the BIOS region reads as open bus" {
     try std.testing.expectEqual(@as(u16, 0), try bus.read(u16, 0x0000_3ff8));
     try bus.write(u32, 0x0000_3ff8, 0x1111_2222);
     try std.testing.expectEqual(@as(u16, 0), try bus.read(u16, 0x0000_3ff8));
+}
+
+test "sound registers keep their writable bits" {
+    var bus: Bus = .{ .rom = &.{} };
+    try bus.write(u16, 0x0400_0060, 0xffff);
+    try std.testing.expectEqual(@as(u16, 0x007f), try bus.read(u16, 0x0400_0060));
+    try bus.write(u16, 0x0400_0084, 0xffff);
+    try std.testing.expectEqual(@as(u16, 0x0080), try bus.read(u16, 0x0400_0084));
+    try bus.write(u16, 0x0400_0090, 0x1234);
+    try std.testing.expectEqual(@as(u16, 0x1234), try bus.read(u16, 0x0400_0090));
+    // FIFO ports are write-only.
+    try bus.write(u16, 0x0400_00a0, 0x1234);
+    try std.testing.expectEqual(@as(u16, 0), try bus.read(u16, 0x0400_00a0));
 }
 
 test "write-only PPU registers read as open bus" {
