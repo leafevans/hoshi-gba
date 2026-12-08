@@ -5,6 +5,8 @@ on: [push, pull_request]
 permissions:
   contents: read
 
+# This repository uses Git's SHA-256 object format, which actions/checkout
+# cannot initialise, so each job clones with the matching format itself.
 jobs:
   core:
     name: Core (${{ matrix.os }})
@@ -14,9 +16,19 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+      - name: Checkout
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          git init --object-format=sha256 .
+          git remote add origin "https://x-access-token:${TOKEN}@github.com/${REPO}.git"
+          git fetch --depth=1 origin "${SHA}" ||
+            git fetch --depth=1 origin "+refs/heads/*:refs/remotes/origin/*"
+          git checkout --detach "${SHA}"
       - uses: mlugg/setup-zig@v2
         with:
           version: '0.17.1'
@@ -27,18 +39,28 @@ jobs:
   shell:
     name: Android shell
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: mobile
     steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
+      - name: Checkout
+        shell: bash
+        env:
+          TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          git init --object-format=sha256 .
+          git remote add origin "https://x-access-token:${TOKEN}@github.com/${REPO}.git"
+          git fetch --depth=1 origin "${SHA}" ||
+            git fetch --depth=1 origin "+refs/heads/*:refs/remotes/origin/*"
+          git checkout --detach "${SHA}"
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
           flutter-version: '3.50.2'
-      - run: flutter pub get
-      - run: dart format --output=none --set-exit-if-changed lib test
-      - run: flutter analyze
-      - run: flutter test
+      - name: Analyze and test
+        working-directory: mobile
+        run: |
+          flutter pub get
+          dart format --output=none --set-exit-if-changed lib test
+          flutter analyze
+          flutter test
