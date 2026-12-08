@@ -219,8 +219,9 @@ pub const Cpu = struct {
     fn biosCpuSet(self: *Cpu, bus: *Bus) Error!void {
         const control = self.regs[2];
         const count: u32 = control & 0x1f_ffff;
-        const word = control & (1 << 24) != 0;
-        const fill = control & (1 << 26) != 0;
+        // Control bit 26 selects 32-bit units; bit 24 selects fill.
+        const word = control & (1 << 26) != 0;
+        const fill = control & (1 << 24) != 0;
         var src = self.regs[0];
         var dst = self.regs[1];
         for (0..count) |_| {
@@ -239,15 +240,18 @@ pub const Cpu = struct {
     }
 
     /// BIOS CpuFastSet: 32-bit copy of control[0..20] words, rounded up to
-    /// a multiple of eight.
+    /// a multiple of eight; bit 24 fills instead of copying.
     fn biosCpuFastSet(self: *Cpu, bus: *Bus) Error!void {
-        const requested = self.regs[2] & 0x1f_ffff;
+        const control = self.regs[2];
+        const requested = control & 0x1f_ffff;
         const count = (requested + 7) & ~@as(u32, 7);
+        const fill = control & (1 << 24) != 0;
         var src = self.regs[0];
         var dst = self.regs[1];
         for (0..count) |_| {
-            try bus.write(u32, dst, try bus.read(u32, src));
-            src +%= 4;
+            const value: u32 = if (fill) src else try bus.read(u32, src);
+            try bus.write(u32, dst, value);
+            if (!fill) src +%= 4;
             dst +%= 4;
         }
     }
@@ -1703,9 +1707,17 @@ test "CpuSet copies and fills, CpuFastSet rounds to eight words" {
 
     cpu.regs[0] = 0x1234_5678;
     cpu.regs[1] = 0x0200_0020;
-    cpu.regs[2] = (1 << 26) | 1; // one halfword, fill
+    cpu.regs[2] = (1 << 24) | 1; // one halfword, fill
     try cpu.biosCpuSet(&bus);
     try std.testing.expectEqual(@as(u16, 0x5678), try bus.read(u16, 0x0200_0020));
+
+    // Bit 26 selects 32-bit units.
+    try bus.write(u32, 0x0200_0030, 0x1122_3344);
+    cpu.regs[0] = 0x0200_0030;
+    cpu.regs[1] = 0x0200_0034;
+    cpu.regs[2] = (1 << 26) | 1;
+    try cpu.biosCpuSet(&bus);
+    try std.testing.expectEqual(@as(u32, 0x1122_3344), try bus.read(u32, 0x0200_0034));
 
     try bus.write(u32, 0x0200_0040, 0x1111_2222);
     cpu.regs[0] = 0x0200_0040;
