@@ -36,16 +36,14 @@ The CI workflow checks the same format, build, and test commands. In a PR, expla
 
 ## Tools and reference checks
 
-`tools/` holds development harnesses. They are not part of the emulator or its test suite, and CI runs only the Zig format, build, and test steps.
+`tools/` holds development harnesses. They are not part of the emulator or its test suite, and CI runs only the Zig and Flutter checks.
+
+Zig has no linter dependency on purpose: `zig fmt --check` parses every source file and `zig build test` compiles and runs them, so a pinned third-party linter would add a toolchain to keep in sync without catching anything these two miss today.
 
 - `tools/compare_frames.ps1` compares the headless frame dump against the mGBA libretro core. Pass the core as a local file, for example `mgba_libretro.dll` from the [libretro buildbot](https://buildbot.libretro.com/nightly/windows/x86_64/latest/mgba_libretro.dll.zip). The pinned reference version and current results are recorded in [docs/architecture.md](docs/architecture.md).
 - C helpers follow [`.clang-format`](.clang-format) and the minimal check set in [`.clang-tidy`](.clang-tidy): run `clang-format -i tools/*.c` and `clang-tidy tools/*.c`. Both must report nothing, and the file must compile cleanly under `zig cc -std=c11 -Wall -Wextra -Wpedantic`.
 - [`compile_flags.txt`](compile_flags.txt) gives clangd the same language standard and warning flags, so the editor reports what those gates report instead of guessing. Keep tool configuration in the repository: clangd, clang-format, and clang-tidy also search parent directories and the home directory, so a user-wide file silently changes what this project checks and formats.
 - PowerShell helpers follow the PSScriptAnalyzer formatter: `Invoke-Formatter` must leave them unchanged, and `Invoke-ScriptAnalyzer -Path tools/compare_frames.ps1` must report nothing.
-
-Zig linting uses [`.zlint.json`](.zlint.json) with `zlint src tests tools`. It is
-optional today: the Windows build of zlint 0.10.0 misreads path arguments and
-reports every run as zero files, so the rules are configured but not yet a gate.
 
 `.clang-tidy` stays deliberately small. Its checks catch real readability problems here, while the default set mostly demands renames in a thin binding whose names mirror the libretro API.
 
