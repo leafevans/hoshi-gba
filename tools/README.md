@@ -38,7 +38,7 @@ per suite, A to start, then 300 idle frames:
 | DMA | 898/1244 pass |
 | Timer count-up | 28/936 pass |
 | Timer IRQ | 65/90 pass |
-| I/O read | 27/130 pass |
+| I/O read | 59/130 pass |
 
 The remaining failures are timer accuracy and unimplemented I/O, not startup.
 See the [timing baseline](../docs/architecture.md#timing-baseline) for the

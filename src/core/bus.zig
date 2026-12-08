@@ -6,15 +6,29 @@ const timers_mod = @import("timers.zig");
 pub const rom_base: u32 = 0x0800_0000;
 pub const Error = error{ UnmappedAddress, ReadOnly };
 
+/// Cartridge ROM is mirrored across the 32 MiB window above its base.
+const rom_mirror_mask: u32 = 0x01ff_ffff;
+const vram_bytes: usize = 0x18000;
+/// Bit 13 ("area overflow") has no meaning for the text backgrounds, so reads
+/// mask it off there; the affine backgrounds keep all 16 bits.
+const bgcnt_text_read_mask: u16 = 0xdfff;
+const sound_registers = struct {
+    const first: u32 = 0x0400_0060;
+    const last: u32 = 0x0400_00a9;
+};
+
 pub const Bus = struct {
     rom: []const u8,
     ewram: [0x40000]u8 = @splat(0),
     iwram: [0x8000]u8 = @splat(0),
     palette: [0x400]u8 = @splat(0),
-    vram: [0x18000]u8 = @splat(0),
+    vram: [vram_bytes]u8 = @splat(0),
     oam: [0x400]u8 = @splat(0),
     sram: [0x8000]u8 = @splat(0xff),
     dispcnt: u16 = 0x0080,
+    /// Last value the CPU prefetched; read-only I/O registers report it as open
+    /// bus, like hardware.
+    open_bus: u16 = 0,
     dispstat: u16 = 0x0004,
     bgcnt: [4]u16 = @splat(0),
     bghofs: [4]u16 = @splat(0),
@@ -43,7 +57,7 @@ pub const Bus = struct {
     pub fn read(self: *const Bus, comptime T: type, address: u32) Error!T {
         const aligned = address & ~@as(u32, @sizeOf(T) - 1);
         if (aligned >= rom_base and aligned < 0x0e00_0000) {
-            const offset = (aligned - rom_base) & 0x01ff_ffff;
+            const offset = (aligned - rom_base) & rom_mirror_mask;
             if (offset + @sizeOf(T) <= self.rom.len) {
                 return std.mem.readInt(T, self.rom[offset..][0..@sizeOf(T)], .little);
             }
@@ -141,7 +155,7 @@ pub const Bus = struct {
                 },
                 // The suite writes to the mGBA log even if its handshake fails.
                 // Sound is not modelled yet; writes are ignored.
-                0x0400_0060...0x0400_00a9 => return,
+                sound_registers.first...sound_registers.last => return,
                 0x04ff_f600...0x04ff_f701, 0x04ff_f780, 0x04ff_f781 => return,
                 0x0400_0200 => {
                     if (T == u32) {
@@ -262,7 +276,7 @@ pub const Bus = struct {
                     const offset = vramOffset(aligned) & ~@as(usize, 1);
                     // Bitmap modes store bytes across the whole VRAM window;
                     // the unused 0x14000-0x17fff span still accepts writes.
-                    if ((self.dispcnt & 7) <= 4 and offset < 0x18000) {
+                    if ((self.dispcnt & 7) <= 4 and offset < vram_bytes) {
                         self.vram[offset] = value;
                         self.vram[offset + 1] = value;
                         return;
@@ -299,20 +313,14 @@ pub const Bus = struct {
             0x0400_0002 => 0,
             0x0400_0004 => self.dispstat,
             0x0400_0006 => self.vcount,
-            0x0400_0008...0x0400_000e => self.bgcnt[@as(u2, @truncate((address - 0x0400_0008) >> 1))],
-            0x0400_0010...0x0400_001e => blk: {
-                const rel = address - 0x0400_0010;
-                const idx: u2 = @truncate(rel >> 2);
-                break :blk if (rel & 2 != 0) self.bgvofs[idx] else self.bghofs[idx];
+            0x0400_0008...0x0400_000e => blk: {
+                const idx: u2 = @truncate((address - 0x0400_0008) >> 1);
+                // Bit 13 reads as zero for the two text backgrounds.
+                break :blk self.bgcnt[idx] & (if (idx < 2) bgcnt_text_read_mask else 0xffff);
             },
-            0x0400_0020...0x0400_0027 => self.bg2_matrix[(address - 0x0400_0020) >> 1],
-            0x0400_0028...0x0400_002f => blk: {
-                const rel = address - 0x0400_0028;
-                const reference = self.bg2_reference[rel >> 2];
-                break :blk if (rel & 2 != 0) @truncate(reference >> 16) else @truncate(reference);
-            },
-            0x0400_0040...0x0400_0047 => self.window_bounds[(address - 0x0400_0040) >> 1],
-            0x0400_0054, 0x0400_0055 => self.blend_y,
+            // Scroll, affine, window-bounds, mosaic, and brightness writes are
+            // not readable; hardware returns the prefetched value.
+            0x0400_0010...0x0400_003f, 0x0400_0040...0x0400_0047, 0x0400_004c, 0x0400_0054...0x0400_0055 => self.open_bus,
             0x0400_00b0...0x0400_00de => blk: {
                 const rel = address - 0x0400_00b0;
                 const idx: u2 = @truncate(rel / 12);
@@ -335,7 +343,7 @@ pub const Bus = struct {
             0x0400_0208 => self.ime,
             0x0400_020a => 0,
             // Sound is not modelled yet; its registers read as zero.
-            0x0400_0060...0x0400_00a9 => 0,
+            sound_registers.first...sound_registers.last => 0,
             0x04ff_f780, 0x04ff_fa00...0x04ff_fa06 => 0, // Emulator debug ports absent.
             // Unimplemented I/O reads as open bus, like hardware.
             else => 0,
@@ -404,8 +412,10 @@ test "BG control and scroll registers accept halfword, byte, and word writes" {
     try std.testing.expectEqual(@as(u16, 0x2222), try bus.read(u16, 0x0400_000c));
     try std.testing.expectEqual(@as(u16, 0x1111), try bus.read(u16, 0x0400_000e));
     try bus.write(u16, 0x0400_0014, 0x01ff); // BG1HOFS keeps only 9 bits
-    try std.testing.expectEqual(@as(u16, 0x01ff), try bus.read(u16, 0x0400_0014));
-    try std.testing.expectEqual(@as(u16, 0), try bus.read(u16, 0x0400_0016));
+    try std.testing.expectEqual(@as(u16, 0x01ff), bus.bghofs[1]);
+    try std.testing.expectEqual(@as(u16, 0), bus.bgvofs[1]);
+    // Scrolling is write-only, so reading it returns open bus.
+    try std.testing.expectEqual(@as(u16, 0), try bus.read(u16, 0x0400_0014));
 }
 
 test "ROM writes are ignored and the BIOS region reads as open bus" {
@@ -421,17 +431,24 @@ test "ROM writes are ignored and the BIOS region reads as open bus" {
     try std.testing.expectEqual(@as(u16, 0), try bus.read(u16, 0x0000_3ff8));
 }
 
-test "affine, window, and brightness registers read back what was written" {
-    var bus: Bus = .{ .rom = &.{} };
+test "write-only PPU registers read as open bus" {
+    var bus: Bus = .{ .rom = &.{}, .open_bus = 0xdead };
     try bus.write(u16, 0x0400_0024, 0x1234); // BG2PC
-    try std.testing.expectEqual(@as(u16, 0x1234), try bus.read(u16, 0x0400_0024));
-    try bus.write(u32, 0x0400_0028, 0x0001_5678); // BG2X
-    try std.testing.expectEqual(@as(u16, 0x5678), try bus.read(u16, 0x0400_0028));
-    try std.testing.expectEqual(@as(u16, 0x0001), try bus.read(u16, 0x0400_002a));
+    try std.testing.expectEqual(@as(u16, 0xdead), try bus.read(u16, 0x0400_0024));
+    try bus.write(u16, 0x0400_0012, 0x01ff); // BG0VOFS
+    try std.testing.expectEqual(@as(u16, 0xdead), try bus.read(u16, 0x0400_0012));
     try bus.write(u16, 0x0400_0042, 0x0a14); // WIN1 bounds
-    try std.testing.expectEqual(@as(u16, 0x0a14), try bus.read(u16, 0x0400_0042));
+    try std.testing.expectEqual(@as(u16, 0xdead), try bus.read(u16, 0x0400_0042));
     try bus.write(u16, 0x0400_0054, 0x001f); // BLDY
-    try std.testing.expectEqual(@as(u16, 0x001f), try bus.read(u16, 0x0400_0054));
+    try std.testing.expectEqual(@as(u16, 0xdead), try bus.read(u16, 0x0400_0054));
+}
+
+test "background control reports the writable bits" {
+    var bus: Bus = .{ .rom = &.{} };
+    try bus.write(u16, 0x0400_0008, 0xffff); // text background
+    try std.testing.expectEqual(@as(u16, 0xdfff), try bus.read(u16, 0x0400_0008));
+    try bus.write(u16, 0x0400_000c, 0xffff); // affine background
+    try std.testing.expectEqual(@as(u16, 0xffff), try bus.read(u16, 0x0400_000c));
 }
 
 test "unimplemented I/O reads as open bus and ignores writes" {

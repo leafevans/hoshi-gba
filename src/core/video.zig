@@ -481,7 +481,7 @@ test "Mode 0 resolves 8bpp tiles and honours horizontal scroll" {
     for (video.frame[0..8]) |pixel| try std.testing.expectEqual(@as(u16, 0x03e0), pixel);
 
     try bus.write(u16, 0x0400_0010, 232); // BG0HOFS past the only populated tile
-    try std.testing.expectEqual(@as(u16, 232), try bus.read(u16, 0x0400_0010));
+    try std.testing.expectEqual(@as(u16, 232), bus.bghofs[0]);
     _ = video.advance(&bus, cycles_per_line);
     for (video.frame[screen_width..][0..8]) |pixel| try std.testing.expectEqual(@as(u16, 0x7c00), pixel);
 }

@@ -158,6 +158,10 @@ pub const Cpu = struct {
     /// Interrupt entry cost: the fitted value that reproduces the measured
     /// peripheral timing in the regression fixtures (see the suite baselines).
     const irq_entry_cycles: u32 = 9;
+    /// Instructions the pipeline holds ahead of the one executing; read-only
+    /// I/O reports that slot as open bus.
+    const prefetch_thumb_bytes: u32 = 4;
+    const prefetch_arm_bytes: u32 = 8;
 
     pub fn step(self: *Cpu, bus: *Bus) Error!u32 {
         const irq_ready = (self.cpsr & flag_i) == 0 and (bus.ime & 1) != 0 and (bus.ie & bus.irq_flags) != 0;
@@ -195,9 +199,13 @@ pub const Cpu = struct {
         if (self.isThumb()) {
             const half = try bus.read(u16, pc);
             self.instruction = half;
+            // The pipeline holds the instruction two slots ahead, which is what
+            // read-only I/O reports as open bus.
+            bus.open_bus = bus.read(u16, pc +% prefetch_thumb_bytes) catch bus.open_bus;
             return try thumb_table[half >> 6](self, bus, half);
         }
         const word = try bus.read(u32, pc);
+        bus.open_bus = @truncate(bus.read(u32, pc +% prefetch_arm_bytes) catch @as(u32, bus.open_bus));
         self.instruction = word;
         if (!self.condition(@truncate(word >> 28))) {
             self.regs[15] = pc +% 4;
