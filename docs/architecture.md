@@ -10,11 +10,16 @@
 
 ## Mobile shell
 
-The Flutter app owns presentation only. `lib/emulator_worker.dart` runs the core on
-a background isolate, copies its ROM once at startup, and sends one RGBA frame per
-completed VBlank; `lib/handheld.dart` paces frames, maps multi-touch to the ten-bit
-key mask, and clears input when the app leaves the foreground. Frames are drawn with
-`RawImage` at nearest-neighbour scaling on a 3:2 screen area.
+The Flutter app owns presentation only. `lib/emulator_session.dart` owns the core
+isolate: it copies the ROM once when opened, runs one frame per `step`, and closes
+the isolate before another ROM is opened, so a superseded ROM cannot deliver a
+frame. `lib/emulator_worker.dart` is that isolate and talks to `libhoshi_mobile.so`
+over FFI. `lib/controls.dart` maps multi-touch to the ten-bit key mask, one finger
+per key, so chords such as Right+A work; `lib/handheld.dart` paces frames, clears
+input when the app leaves the foreground, and draws each frame with `RawImage` at
+nearest-neighbour scaling on a 3:2 screen area. `lib/rom_loader.dart` supplies
+either the bundled ROM or a file from the system picker, which needs no storage
+permission.
 
 Android links against bionic, which Zig cannot supply on its own, so the build
 compiles the core to a position-independent object and links it with the NDK's

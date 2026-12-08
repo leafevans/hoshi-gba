@@ -23,6 +23,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 - Headless frame export and a Windows mGBA pixel comparison tool, with `.clang-format`, `.clang-tidy`, and PSScriptAnalyzer checks for that tooling.
 - Android Flutter shell with a handheld UI, multi-touch controls, and a native core loaded over FFI.
 - `src/mobile.zig` C ABI plus `zig build android-core` / `android-core-x86_64`, linked against bionic with the NDK.
+- The Android shell can open a .gba file through the system picker, which replaces the running ROM without storage permissions.
 
 ### Changed
 

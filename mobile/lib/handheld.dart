@@ -1,151 +1,113 @@
-import 'dart:isolate';
+import 'dart:async';
+import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter/scheduler.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
-import 'emulator_worker.dart';
+import 'controls.dart';
+import 'emulator_session.dart';
+import 'rom_loader.dart';
 
 const _frameIntervalMicros = 16743;
 
-Future<Uint8List> loadDemoRom() async {
-  final data = await rootBundle.load('assets/mode0_obj.gba');
-  return data.buffer.asUint8List(data.offsetInBytes, data.lengthInBytes);
-}
-
+/// Handheld screen: pixel display, touch gamepad, and ROM switching.
 class Handheld extends StatefulWidget {
-  const Handheld({super.key, this.loadRom = loadDemoRom});
+  const Handheld({
+    super.key,
+    this.loadRom = loadBundledRom,
+    this.pickRomFile = pickRom,
+  });
 
-  final Future<Uint8List> Function() loadRom;
+  /// Supplies the ROM shown on launch.
+  final Future<Uint8List?> Function() loadRom;
+
+  /// Supplies a ROM chosen by the user; null means the user cancelled.
+  final Future<Uint8List?> Function() pickRomFile;
+
   @override
   State<Handheld> createState() => _HandheldState();
 }
 
 class _HandheldState extends State<Handheld>
     with SingleTickerProviderStateMixin, WidgetsBindingObserver {
-  final _frames = ReceivePort();
-  final _pressed = <int, int>{};
-  SendPort? _worker;
-  Isolate? _isolate;
+  late final EmulatorSession _session;
   late final Ticker _ticker;
   ui.Image? _image;
   String? _error;
-  bool _active = true, _pending = false;
+  int _mask = 0;
+  bool _active = true;
+  bool _busy = false;
   int _nextFrame = 0;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _frames.listen(_receive);
-    _ticker = createTicker((elapsed) {
-      if (!_active ||
-          _pending ||
-          _worker == null ||
-          _error != null ||
-          elapsed.inMicroseconds < _nextFrame) {
-        return;
-      }
-      _nextFrame += _frameIntervalMicros;
-      if (_nextFrame + _frameIntervalMicros < elapsed.inMicroseconds) {
-        _nextFrame = elapsed.inMicroseconds + _frameIntervalMicros;
-      }
-      _pending = true;
-      _worker!.send(_pressed.values.fold<int>(0, (mask, key) => mask | key));
-    })..start();
-    _start();
+    _session = EmulatorSession(onError: _report);
+    _ticker = createTicker(_tick)..start();
+    unawaited(_open(widget.loadRom));
   }
-
-  Future<void> _start() async {
-    try {
-      final bytes = await widget.loadRom();
-      if (!mounted) return;
-      final isolate = await Isolate.spawn(emulate, (_frames.sendPort, bytes));
-      if (mounted) {
-        _isolate = isolate;
-      } else {
-        isolate.kill();
-      }
-    } catch (error) {
-      if (mounted) setState(() => _error = error.toString());
-    }
-  }
-
-  void _receive(Object? message) {
-    if (!mounted) return;
-    if (message is SendPort) _worker = message;
-    if (message is String) setState(() => _error = message);
-    if (message is TransferableTypedData) {
-      ui.decodeImageFromPixels(
-        message.materialize().asUint8List(),
-        screenWidth,
-        screenHeight,
-        ui.PixelFormat.rgba8888,
-        (image) {
-          _pending = false;
-          if (!mounted) {
-            image.dispose();
-            return;
-          }
-          final previous = _image;
-          setState(() => _image = image);
-          previous?.dispose();
-        },
-      );
-    }
-  }
-
-  @override
-  void didChangeAppLifecycleState(AppLifecycleState state) => setState(() {
-    _active = state == AppLifecycleState.resumed;
-    _pressed.clear();
-  });
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _ticker.dispose();
-    if (_worker case final worker?) {
-      worker.send(null);
-    } else {
-      _isolate?.kill();
-    }
-    _frames.close();
+    _session.dispose();
     _image?.dispose();
     super.dispose();
   }
 
-  Widget _key(String label, int bit, {bool round = false}) {
-    final mask = 1 << bit;
-    void release(PointerEvent event) =>
-        setState(() => _pressed.remove(event.pointer));
-    return Semantics(
-      button: true,
-      label: label,
-      child: Listener(
-        key: ValueKey(label),
-        behavior: HitTestBehavior.opaque,
-        onPointerDown: (event) {
-          if (_active) setState(() => _pressed[event.pointer] = mask);
-        },
-        onPointerUp: release,
-        onPointerCancel: release,
-        child: Container(
-          alignment: Alignment.center,
-          decoration: BoxDecoration(
-            color: _pressed.containsValue(mask)
-                ? const Color(0xffee8778)
-                : round
-                ? const Color(0xff983d48)
-                : const Color(0xff383a3b),
-            shape: round ? BoxShape.circle : BoxShape.rectangle,
-            borderRadius: round ? null : BorderRadius.circular(6),
-          ),
-          child: Text(label),
-        ),
-      ),
-    );
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    setState(() {
+      _active = state == AppLifecycleState.resumed;
+      _mask = 0;
+    });
+  }
+
+  void _report(String message) {
+    if (mounted) setState(() => _error = message);
+  }
+
+  Future<void> _open(Future<Uint8List?> Function() source) async {
+    try {
+      final rom = await source();
+      if (rom == null) return;
+      await _session.open(rom);
+      if (!mounted) return;
+      setState(() {
+        _error = null;
+        _nextFrame = 0;
+      });
+    } catch (error) {
+      _report(error.toString());
+    }
+  }
+
+  void _tick(Duration elapsed) {
+    if (!_active || _busy || _error != null || !_session.isReady) return;
+    if (elapsed.inMicroseconds < _nextFrame) return;
+    _nextFrame = elapsed.inMicroseconds + _frameIntervalMicros;
+    _busy = true;
+    _session
+        .step(_mask)
+        .then(
+          (image) {
+            _busy = false;
+            if (!mounted) {
+              image.dispose();
+              return;
+            }
+            final previous = _image;
+            setState(() => _image = image);
+            previous?.dispose();
+          },
+          onError: (Object error) {
+            _busy = false;
+            _report(error.toString());
+          },
+        );
   }
 
   @override
@@ -165,7 +127,17 @@ class _HandheldState extends State<Handheld>
               constraints: const BoxConstraints(maxWidth: 440),
               child: Column(
                 children: [
-                  const Text('HOSHI GBA', style: TextStyle(fontSize: 21)),
+                  Row(
+                    children: [
+                      const Expanded(
+                        child: Text(
+                          'HOSHI GBA',
+                          style: TextStyle(fontSize: 21),
+                        ),
+                      ),
+                      _OpenButton(onPressed: () => _open(widget.pickRomFile)),
+                    ],
+                  ),
                   const SizedBox(height: 16),
                   AspectRatio(
                     aspectRatio: 1.5,
@@ -183,90 +155,33 @@ class _HandheldState extends State<Handheld>
                     ),
                   ),
                   const SizedBox(height: 24),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: SizedBox(height: 44, child: _key('L', 9)),
-                      ),
-                      const SizedBox(width: 24),
-                      Expanded(
-                        child: SizedBox(height: 44, child: _key('R', 8)),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 20),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      SizedBox(
-                        width: 132,
-                        height: 132,
-                        child: Stack(
-                          children: [
-                            Positioned(
-                              left: 44,
-                              top: 0,
-                              width: 44,
-                              height: 44,
-                              child: _key('Up', 6),
-                            ),
-                            Positioned(
-                              left: 0,
-                              top: 44,
-                              width: 44,
-                              height: 44,
-                              child: _key('Left', 5),
-                            ),
-                            Positioned(
-                              left: 88,
-                              top: 44,
-                              width: 44,
-                              height: 44,
-                              child: _key('Right', 4),
-                            ),
-                            Positioned(
-                              left: 44,
-                              top: 88,
-                              width: 44,
-                              height: 44,
-                              child: _key('Down', 7),
-                            ),
-                          ],
-                        ),
-                      ),
-                      Padding(
-                        padding: const EdgeInsets.only(top: 24),
-                        child: SizedBox(
-                          width: 54,
-                          height: 54,
-                          child: _key('B', 1, round: true),
-                        ),
-                      ),
-                      Padding(
-                        padding: const EdgeInsets.only(bottom: 24),
-                        child: SizedBox(
-                          width: 54,
-                          height: 54,
-                          child: _key('A', 0, round: true),
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: 20),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      SizedBox(width: 78, height: 44, child: _key('Select', 2)),
-                      const SizedBox(width: 16),
-                      SizedBox(width: 78, height: 44, child: _key('Start', 3)),
-                    ],
-                  ),
+                  Gamepad(enabled: _active, onMask: (mask) => _mask = mask),
                 ],
               ),
             ),
           ),
         ),
       ),
+    ),
+  );
+}
+
+class _OpenButton extends StatelessWidget {
+  const _OpenButton({required this.onPressed});
+
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) => GestureDetector(
+    onTap: onPressed,
+    behavior: HitTestBehavior.opaque,
+    child: Container(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+      decoration: BoxDecoration(
+        color: const Color(0xff383a3b),
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: const Text('Open ROM'),
     ),
   );
 }

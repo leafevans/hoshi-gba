@@ -1,16 +1,20 @@
 # HoshiGBA mobile shell
 
-Flutter frontend for the Zig emulator core. Android only for now; the app runs a
-built-in self-authored ROM so the core, the touch controls, and the pixel path can
-be exercised without any ROM import UI yet.
+Flutter frontend for the Zig emulator core, Android only for now. The app boots a
+bundled self-authored ROM and can open another `.gba` file through the system
+picker, so the core, the touch controls, and the pixel path stay testable without
+a private ROM collection.
 
 ## Layout
 
 | Path | Responsibility |
 | --- | --- |
 | `lib/main.dart` | Application entry point. |
-| `lib/handheld.dart` | Handheld screen: pixel display, touch controls, lifecycle handling, frame pacing. |
-| `lib/emulator_worker.dart` | Background isolate that loads `libhoshi_mobile.so` through FFI and emits frames as RGBA. |
+| `lib/handheld.dart` | Screen composition: header, pixel display, gamepad, lifecycle. |
+| `lib/controls.dart` | Touch gamepad: per-finger tracking, key masks, `PadKey` bits. |
+| `lib/emulator_session.dart` | Emulator isolate lifecycle: open, step, close. |
+| `lib/emulator_worker.dart` | The isolate itself: FFI calls into `libhoshi_mobile.so`. |
+| `lib/rom_loader.dart` | Bundled ROM plus the system file picker. |
 
 The Zig side lives in the repository root; see [`src/mobile.zig`](../src/mobile.zig)
 for the C ABI and [`docs/architecture.md`](../docs/architecture.md) for the
@@ -41,4 +45,5 @@ flutter analyze
 flutter test
 ```
 
-Widget tests inject their own ROM loader, so they do not need the native library.
+Widget tests inject their own ROM sources, so they need neither the native library
+nor the file picker.

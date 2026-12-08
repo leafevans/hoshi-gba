@@ -2,7 +2,7 @@
 
 A Game Boy Advance (GBA) emulator built from scratch in Zig.
 
-**Status:** HoshiGBA targets Android. The Flutter shell runs a built-in self-authored Mode 0 ROM on a phone-sized handheld UI with touch controls. ROM import, audio, and saves are not implemented, and commercial ROM compatibility is not supported.
+**Status:** HoshiGBA targets Android. The Flutter shell runs a built-in self-authored Mode 0 ROM on a phone-sized handheld UI with touch controls, and can open another `.gba` file through the system picker. Audio, saves, and settings are not implemented, and commercial ROM compatibility is not supported.
 
 The desktop frontend has been removed. Host-side tooling remains for core development and validation.
 
