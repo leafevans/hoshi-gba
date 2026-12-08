@@ -1,0 +1,12 @@
+{
+  "rules": {
+    "duplicate-case": "off",
+    "homeless-try": "error",
+    "no-catch-return": "warn",
+    "no-print": "off",
+    "no-unresolved": "warn",
+    "unsafe-undefined": "warn",
+    "unused-decls": "warn",
+    "useless-error-return": "warn"
+  }
+}

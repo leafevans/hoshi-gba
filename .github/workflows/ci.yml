@@ -19,6 +19,17 @@ jobs:
         with:
           version: '0.17.1'
       - run: zig fmt --check build.zig build.zig.zon src tests tools
+      - name: Run ZLint
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          zlint="$RUNNER_TEMP/zlint"
+          curl --fail --silent --show-error --location --retry 3 --max-time 60 \
+            https://github.com/DonIsaac/zlint/releases/download/v0.10.0/zlint-linux-x86_64 \
+            --output "$zlint"
+          printf '%s  %s\n' 0b331646d5e40bec3cfcb0694c5da0b13b9de8b10af12937a777ab3144b70b65 "$zlint" | sha256sum --check
+          chmod +x "$zlint"
+          zig build lint "-Dzlint=$zlint"
       - run: zig build frame-dump
       - run: zig build test --summary all
 

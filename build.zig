@@ -4,6 +4,12 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
+    const zlint = b.option([]const u8, "zlint", "Path to the ZLint executable") orelse "zlint";
+    // ZLint 0.10.0 on Windows can silently skip files when given explicit paths.
+    const lint = b.addSystemCommand(&.{zlint});
+    lint.setCwd(b.path("."));
+    b.step("lint", "Check Zig source with ZLint (requires ZLint)").dependOn(&lint.step);
+
     const core = b.addModule("hoshi_gba", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,

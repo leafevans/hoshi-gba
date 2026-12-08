@@ -15,6 +15,19 @@ CI runs the same steps. A pull request states the behavior change, how it was ve
 
 ## Zig
 
+For optional static analysis, install [ZLint v0.10.0](https://github.com/DonIsaac/zlint/releases/tag/v0.10.0)
+and run `zig build lint`. This checks `build.zig` and the Zig sources in `src/`,
+`tests/`, and `tools/` without editing them. If ZLint is not on your `PATH`, pass
+`zig build lint -Dzlint=/path/to/zlint` (use the `.exe` path on Windows).
+
+The linter discovers `zlint.json` from the project root. `homeless-try` fails
+the lint step; warnings do not block CI. `duplicate-case` is disabled because
+distinct MMIO register addresses can legitimately share the same switch body.
+`no-print` is disabled because host tools and tests intentionally print diagnostics.
+CI runs `zig build lint` on Ubuntu with a pinned, checksum-verified ZLint release.
+On Windows with ZLint 0.10.0, run from the project root without passing explicit
+file or config paths to `zlint`, as those arguments can fail or scan zero files.
+
 - `zig fmt` decides formatting. `lowerCamelCase` functions, `TitleCase` types, `snake_case` variables, fields, and constants; `snake_case.zig` for modules that do not define one type.
 - `//!` describes a module, `///` a public contract. Comment why a rule exists, not what the line does.
 - Use fixed-width integers for emulated values and keep host sizes separate. Make guest wrapping and endianness explicit. For non-obvious hardware behavior, name the rule and cite GBATEK, a test ROM, or the reference implementation.
