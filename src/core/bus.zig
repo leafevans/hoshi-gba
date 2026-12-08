@@ -295,6 +295,14 @@ pub const Bus = struct {
                 const idx: u2 = @truncate(rel >> 2);
                 break :blk if (rel & 2 != 0) self.bgvofs[idx] else self.bghofs[idx];
             },
+            0x0400_0020...0x0400_0027 => self.bg2_matrix[(address - 0x0400_0020) >> 1],
+            0x0400_0028...0x0400_002f => blk: {
+                const rel = address - 0x0400_0028;
+                const reference = self.bg2_reference[rel >> 2];
+                break :blk if (rel & 2 != 0) @truncate(reference >> 16) else @truncate(reference);
+            },
+            0x0400_0040...0x0400_0047 => self.window_bounds[(address - 0x0400_0040) >> 1],
+            0x0400_0054, 0x0400_0055 => self.blend_y,
             0x0400_00b0...0x0400_00de => blk: {
                 const rel = address - 0x0400_00b0;
                 const idx: u2 = @truncate(rel / 12);
@@ -401,6 +409,19 @@ test "ROM writes are ignored and the BIOS region reads as open bus" {
     try std.testing.expectEqual(@as(u16, 0), try bus.read(u16, 0x0000_3ff8));
     try bus.write(u32, 0x0000_3ff8, 0x1111_2222);
     try std.testing.expectEqual(@as(u16, 0), try bus.read(u16, 0x0000_3ff8));
+}
+
+test "affine, window, and brightness registers read back what was written" {
+    var bus: Bus = .{ .rom = &.{} };
+    try bus.write(u16, 0x0400_0024, 0x1234); // BG2PC
+    try std.testing.expectEqual(@as(u16, 0x1234), try bus.read(u16, 0x0400_0024));
+    try bus.write(u32, 0x0400_0028, 0x0001_5678); // BG2X
+    try std.testing.expectEqual(@as(u16, 0x5678), try bus.read(u16, 0x0400_0028));
+    try std.testing.expectEqual(@as(u16, 0x0001), try bus.read(u16, 0x0400_002a));
+    try bus.write(u16, 0x0400_0042, 0x0a14); // WIN1 bounds
+    try std.testing.expectEqual(@as(u16, 0x0a14), try bus.read(u16, 0x0400_0042));
+    try bus.write(u16, 0x0400_0054, 0x001f); // BLDY
+    try std.testing.expectEqual(@as(u16, 0x001f), try bus.read(u16, 0x0400_0054));
 }
 
 test "unimplemented I/O reads as open bus and ignores writes" {
