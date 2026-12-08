@@ -26,9 +26,11 @@ suite case. For an upstream ROM, build `suite.gba` from the
 
 ### Upstream startup baseline
 
-Suite revision `e694203`, built unmodified with the devkitARM `20260610` image
-(amd64), produced a ROM with SHA-256
-`1f17966c2d35538a5b813bdd050bf7ccdb713c8fbfc542c56135cd1c517f4bf8`.
+Rebuild the ROM outside the repository; it is not committed. Cloning the suite
+and running `make` inside the `devkitpro/devkitarm` image is the recipe used
+below (the current image yields SHA-256
+`8cf68cd31c5468a70aca8a1c5b63dc372fe755c40b446cf6aa6d0fc6e3a1f035`, and the
+suite results are the same as with the earlier `20260610` image).
 The initial startup faults were an unmapped RCNT write at `0x08002924`
 (Thumb `0x801a`) and an unmapped SRAM write at `0x08022b08` (Thumb
 `0x6019`). With RCNT, volatile SRAM, word reads of IME, and absent debug-port
