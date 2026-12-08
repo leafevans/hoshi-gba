@@ -4,7 +4,7 @@ import 'handheld.dart';
 
 void main() => runApp(
   WidgetsApp(
-    color: Color(0xff191a1b),
+    color: const Color(0xff191a1b),
     debugShowCheckedModeBanner: false,
     builder: (context, child) => const Handheld(),
   ),

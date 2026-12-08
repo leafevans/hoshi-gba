@@ -1,0 +1,13 @@
+# Lint configuration for zlint (https://github.com/DonIsaac/zlint).
+# CI does not run zlint yet; see CONTRIBUTING.md for the local check.
+{
+  "rules": {
+    "no_unused": "warn",
+    "no_undef": "error",
+    "redundant_test_prefix": "warn",
+    "duplicate_import": "error",
+    "unused_import": "warn",
+    "function_returns": "warn",
+    "shadowing": "warn"
+  }
+}

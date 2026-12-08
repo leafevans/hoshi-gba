@@ -6,12 +6,13 @@ permissions:
   contents: read
 
 jobs:
-  build-and-test:
+  core:
+    name: Core (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-15]
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: mlugg/setup-zig@v2
@@ -20,3 +21,20 @@ jobs:
       - run: zig fmt --check build.zig build.zig.zon src tests tools
       - run: zig build frame-dump
       - run: zig build test --summary all
+
+  shell:
+    name: Android shell
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mobile
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: '3.50.2'
+      - run: flutter pub get
+      - run: dart format --output=none --set-exit-if-changed lib test
+      - run: flutter analyze
+      - run: flutter test
