@@ -215,6 +215,43 @@ pub const Cpu = struct {
         return try arm_table[idx](self, bus, word);
     }
 
+    /// BIOS CpuSet: copy or fill control[0..20] units, 16- or 32-bit.
+    fn biosCpuSet(self: *Cpu, bus: *Bus) Error!void {
+        const control = self.regs[2];
+        const count: u32 = control & 0x1f_ffff;
+        const word = control & (1 << 24) != 0;
+        const fill = control & (1 << 26) != 0;
+        var src = self.regs[0];
+        var dst = self.regs[1];
+        for (0..count) |_| {
+            if (word) {
+                const value: u32 = if (fill) src else try bus.read(u32, src);
+                try bus.write(u32, dst, value);
+                if (!fill) src +%= 4;
+                dst +%= 4;
+            } else {
+                const value: u16 = if (fill) @truncate(src) else try bus.read(u16, src);
+                try bus.write(u16, dst, value);
+                if (!fill) src +%= 2;
+                dst +%= 2;
+            }
+        }
+    }
+
+    /// BIOS CpuFastSet: 32-bit copy of control[0..20] words, rounded up to
+    /// a multiple of eight.
+    fn biosCpuFastSet(self: *Cpu, bus: *Bus) Error!void {
+        const requested = self.regs[2] & 0x1f_ffff;
+        const count = (requested + 7) & ~@as(u32, 7);
+        var src = self.regs[0];
+        var dst = self.regs[1];
+        for (0..count) |_| {
+            try bus.write(u32, dst, try bus.read(u32, src));
+            src +%= 4;
+            dst +%= 4;
+        }
+    }
+
     fn stepBiosIrqStub(self: *Cpu, bus: *Bus, pc: u32) Error!u32 {
         if (pc == 0x0000_0018) {
             const saved = [_]u32{ self.regs[0], self.regs[1], self.regs[2], self.regs[3], self.regs[12], self.regs[14] };
@@ -875,7 +912,13 @@ pub const Cpu = struct {
                 }
                 return 3;
             },
-            0x0b, 0x0c => { // CpuSet, CpuFastSet: no wait-state model to update
+            0x0b => { // CpuSet
+                try self.biosCpuSet(bus);
+                self.regs[15] +%= insn_size;
+                return 3;
+            },
+            0x0c => { // CpuFastSet
+                try self.biosCpuFastSet(bus);
                 self.regs[15] +%= insn_size;
                 return 3;
             },
@@ -1642,6 +1685,35 @@ test "BIOS IRQ stub dispatches to 0x03007FFC handler and restores state" {
     try std.testing.expectEqual(interrupted_pc, cpu.regs[15]);
     try std.testing.expectEqual(@as(u32, 0x1111_2222), cpu.regs[0]);
     try std.testing.expectEqual(@as(u32, 0x42), cpu.regs[4]);
+}
+
+test "CpuSet copies and fills, CpuFastSet rounds to eight words" {
+    var bus: Bus = .{ .rom = &.{} };
+    var cpu = Cpu.init();
+    cpu.setFlag(Cpu.flag_t, true);
+
+    try bus.write(u16, 0x0200_0000, 0xbeef);
+    try bus.write(u16, 0x0200_0002, 0xcafe);
+    cpu.regs[0] = 0x0200_0000;
+    cpu.regs[1] = 0x0200_0010;
+    cpu.regs[2] = 2; // two halfwords, copy
+    try cpu.biosCpuSet(&bus);
+    try std.testing.expectEqual(@as(u16, 0xbeef), try bus.read(u16, 0x0200_0010));
+    try std.testing.expectEqual(@as(u16, 0xcafe), try bus.read(u16, 0x0200_0012));
+
+    cpu.regs[0] = 0x1234_5678;
+    cpu.regs[1] = 0x0200_0020;
+    cpu.regs[2] = (1 << 26) | 1; // one halfword, fill
+    try cpu.biosCpuSet(&bus);
+    try std.testing.expectEqual(@as(u16, 0x5678), try bus.read(u16, 0x0200_0020));
+
+    try bus.write(u32, 0x0200_0040, 0x1111_2222);
+    cpu.regs[0] = 0x0200_0040;
+    cpu.regs[1] = 0x0200_0080;
+    cpu.regs[2] = 1; // rounds up to eight words
+    try cpu.biosCpuFastSet(&bus);
+    try std.testing.expectEqual(@as(u32, 0x1111_2222), try bus.read(u32, 0x0200_0080));
+    try std.testing.expectEqual(@as(u32, 0), try bus.read(u32, 0x0200_0084));
 }
 
 test "IntrWait (0x04) waits for an acknowledged IRQ source" {

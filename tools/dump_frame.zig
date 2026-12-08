@@ -12,6 +12,16 @@ pub fn main(init: std.process.Init) !void {
         , .{});
         return;
     }
+    if (std.mem.eql(u8, args[1], "--sram")) {
+        if (args.len < 4) return error.InvalidArguments;
+        const emu = try loadRom(init, args[2]);
+        for (args[4..], 1..) |input, number| {
+            const keys = try std.fmt.parseInt(u10, input, 0);
+            try runFrame(emu, number, keys);
+        }
+        try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = args[3], .data = &emu.bus.sram });
+        return;
+    }
     if (std.mem.eql(u8, args[1], "--trace-pc")) {
         if (args.len < 3) return error.InvalidArguments;
         const emu = try loadRom(init, args[2]);
