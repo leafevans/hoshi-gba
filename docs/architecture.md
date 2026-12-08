@@ -5,6 +5,21 @@
 | `src/root.zig` | Public Zig API: borrow ROM bytes, set input, run a frame, and read pixels. |
 | `src/core/` | ARM decode and execution, guest bus, and Mode 3 capture. |
 | `tools/dump_frame.zig` | Headless ROM replay and frame export for development. |
+| `src/mobile.zig` | C ABI for the mobile shell: create, run a frame, destroy. |
+| `mobile/` | Flutter Android shell: handheld UI, touch input, and the FFI worker isolate. |
+
+## Mobile shell
+
+The Flutter app owns presentation only. `lib/emulator_worker.dart` runs the core on
+a background isolate, copies its ROM once at startup, and sends one RGBA frame per
+completed VBlank; `lib/handheld.dart` paces frames, maps multi-touch to the ten-bit
+key mask, and clears input when the app leaves the foreground. Frames are drawn with
+`RawImage` at nearest-neighbour scaling on a 3:2 screen area.
+
+Android links against bionic, which Zig cannot supply on its own, so the build
+compiles the core to a position-independent object and links it with the NDK's
+clang (`zig build android-core` and `android-core-x86_64`, both driven by
+`android/app/build.gradle.kts`). The APK carries `arm64-v8a` and `x86_64`.
 | `tests/` | Headless integration tests and the reproducible assembly fixture. |
 
 The core does not use host time, files, or platform APIs. It counts guest cycles and advances the 228-line frame using 1,232 cycles per line. The host submits input as a pressed-bit mask; only the guest bus exposes the inverted KEYINPUT register. On an execution error the core records the guest PC and fetched instruction, if available.

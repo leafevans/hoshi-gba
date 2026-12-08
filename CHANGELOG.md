@@ -21,9 +21,12 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 - Normal Mode 0 sprites support alpha blending when selected as a first target and allowed by the current window.
 - Shared tiled-layer compositor for background alpha blending and brightness effects, plus Mode 1 affine BG2.
 - Headless frame export and a Windows mGBA pixel comparison tool, with `.clang-format`, `.clang-tidy`, and PSScriptAnalyzer checks for that tooling.
+- Android Flutter shell with a handheld UI, multi-touch controls, and a native core loaded over FFI.
+- `src/mobile.zig` C ABI plus `zig build android-core` / `android-core-x86_64`, linked against bionic with the NDK.
 
 ### Changed
 
 - Frames now draw each visible line at its HBlank instead of capturing VRAM once at the frame boundary.
+- The desktop SDL3 frontend was removed; the product targets Android.
 
 There have been no releases yet.

@@ -27,24 +27,6 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{.{ .name = "hoshi_gba", .module = core }},
     });
-    const android_arch = b.option(enum { aarch64, x86_64 }, "android-arch", "Android CPU architecture (default: aarch64)") orelse .aarch64;
-    const android = b.addLibrary(.{
-        .name = "hoshi_mobile",
-        .linkage = .dynamic,
-        .use_llvm = true,
-        .use_lld = true,
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/mobile.zig"),
-            .target = b.resolveTargetQuery(.{ .cpu_arch = switch (android_arch) {
-                .aarch64 => .aarch64,
-                .x86_64 => .x86_64,
-            }, .os_tag = .linux, .abi = .android }),
-            .optimize = optimize,
-        }),
-    });
-    const install_android = b.addInstallArtifact(android, .{});
-    b.step("android-core", "Build the ARM64 Android core library").dependOn(&install_android.step);
-
     const mobile_tests = b.createModule(.{
         .root_source_file = b.path("src/mobile.zig"),
         .target = target,
@@ -55,4 +37,56 @@ pub fn build(b: *std.Build) void {
         const tests = b.addTest(.{ .root_module = module });
         test_step.dependOn(&b.addRunArtifact(tests).step);
     }
+
+    const ndk = b.option([]const u8, "android-ndk", "Android NDK root, e.g. $ANDROID_HOME/ndk/28.2.13676358");
+    b.step("android-core", "Build the arm64-v8a Android core library").dependOn(
+        addAndroidCore(b, ndk, optimize, .aarch64),
+    );
+    b.step("android-core-x86_64", "Build the x86_64 Android core library").dependOn(
+        addAndroidCore(b, ndk, optimize, .x86_64),
+    );
 }
+
+/// Android links against bionic, which Zig cannot supply on its own: the core is
+/// compiled to a position-independent object and linked by the NDK's clang.
+/// Pass -Dandroid-ndk=<ndk root>; the Android build does this automatically.
+fn addAndroidCore(b: *std.Build, ndk: ?[]const u8, optimize: std.builtin.OptimizeMode, arch: Arch) *std.Build.Step {
+    if (ndk == null) {
+        return &b.addFail("the Android NDK is required: pass -Dandroid-ndk=<ndk root>").step;
+    }
+    const host = switch (b.graph.host.result.os.tag) {
+        .windows => "windows-x86_64",
+        .macos => "darwin-x86_64",
+        else => "linux-x86_64",
+    };
+    const clang = b.pathJoin(&.{ ndk.?, "toolchains", "llvm", "prebuilt", host, "bin", "clang" });
+    const triple = switch (arch) {
+        .aarch64 => "aarch64-linux-android24",
+        .x86_64 => "x86_64-linux-android24",
+    };
+
+    const object = b.addObject(.{
+        .name = b.fmt("hoshi_mobile_{s}", .{@tagName(arch)}),
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/mobile.zig"),
+            .target = b.resolveTargetQuery(.{
+                .cpu_arch = switch (arch) {
+                    .aarch64 => .aarch64,
+                    .x86_64 => .x86_64,
+                },
+                .os_tag = .linux,
+                .abi = .android,
+            }),
+            .optimize = optimize,
+            .pic = true,
+        }),
+    });
+    object.bundle_compiler_rt = true;
+
+    const link = b.addSystemCommand(&.{ clang, b.fmt("--target={s}", .{triple}), "-shared", "-o" });
+    const library = link.addOutputFileArg("libhoshi_mobile.so");
+    link.addFileArg(object.getEmittedBin());
+    return &b.addInstallFileWithDir(library, .lib, "libhoshi_mobile.so").step;
+}
+
+const Arch = enum { aarch64, x86_64 };

@@ -2,20 +2,32 @@
 
 A Game Boy Advance (GBA) emulator built from scratch in Zig.
 
-**Status:** HoshiGBA targets mobile devices, starting with Android. The Zig core runs self-authored test ROMs without a frontend. An Android APK is not available yet, and commercial ROM compatibility is not supported.
+**Status:** HoshiGBA targets Android. The Flutter shell runs a built-in self-authored Mode 0 ROM on a phone-sized handheld UI with touch controls. ROM import, audio, and saves are not implemented, and commercial ROM compatibility is not supported.
 
-The desktop frontend has been removed. Host-side tooling remains available for core development and validation.
+The desktop frontend has been removed. Host-side tooling remains for core development and validation.
+
+## Run on Android
+
+The APK builds the Zig core itself, so a local Android SDK with the Flutter NDK version, the pinned Zig toolchain, and `flutter pub get` are all that is needed.
+
+```sh
+cd mobile
+flutter build apk --debug                        # device (arm64-v8a + x86_64)
+flutter build apk --debug --target-platform android-x64   # emulator
+flutter install
+```
+
+On networks where `download.flutter.io` is unreachable, set `FLUTTER_STORAGE_BASE_URL=https://storage.flutter-io.cn` first. See the [mobile shell](mobile/README.md) for the app layout and checks.
 
 ## Android core library
 
-Build the Zig core without Flutter or the Android SDK:
+The core can be built without Flutter. It needs the NDK only so the library can be
+linked against bionic:
 
 ```sh
-zig build android-core -Doptimize=ReleaseSafe
-zig build android-core -Dandroid-arch=x86_64 -Doptimize=ReleaseSafe --prefix zig-out/android-x86_64
+zig build android-core -Doptimize=ReleaseSafe -Dandroid-ndk=<ndk root>
+zig build android-core-x86_64 -Doptimize=ReleaseSafe -Dandroid-ndk=<ndk root>
 ```
-
-The first command produces `zig-out/lib/libhoshi_mobile.so` for ARM64 (`arm64-v8a`). The second builds the same library for an x86-64 Android emulator under a separate prefix. These are native libraries, not installable APKs.
 
 The [mobile C ABI](src/mobile.zig) exposes `hoshi_create`, `hoshi_run_frame`, and `hoshi_destroy`. Creation copies ROM bytes (returns null on failure). Each handle must be used serially and destroyed once. The caller supplies a buffer of at least 38,400 `uint16_t` elements and a ten-bit pressed-key mask in GBA KEYINPUT order. A successful frame writes row-major 240x160 RGB555 (red in bits 0-4) at VBlank. The frame call returns 0 on success, 1 for invalid arguments, or 2 for a guest execution fault, leaving the output unchanged on failure.
 
