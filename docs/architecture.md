@@ -20,6 +20,25 @@ Android links against bionic, which Zig cannot supply on its own, so the build
 compiles the core to a position-independent object and links it with the NDK's
 clang (`zig build android-core` and `android-core-x86_64`, both driven by
 `android/app/build.gradle.kts`). The APK carries `arm64-v8a` and `x86_64`.
+
+### Performance baseline
+
+Measured on the Android 16 x86_64 emulator with SwiftShader (software GL) and the
+profile build, so the UI-side numbers are pessimistic for a phone:
+
+| Measurement | Result |
+| --- | ---: |
+| Core alone, 600 frames via the C ABI | 7.5 ms/frame |
+| Core step inside the app isolate | 9.4–10.0 ms/frame |
+| RGB555 to RGBA conversion in Dart | 0.75–0.86 ms/frame |
+| End-to-end pipeline | about 29 fps (35 ms/frame) |
+
+The core fits inside the 16.7 ms frame budget with headroom, and the Dart
+conversion is under a millisecond. The remaining cost is frame delivery —
+`decodeImageFromPixels` plus a full-screen repaint on the software renderer.
+That is why the shell still uses `RawImage` with nearest-neighbour scaling: moving
+to `Texture` would trade Dart work for native plumbing without evidence that the
+GPU path is the limit. Re-measure on a physical device before changing it.
 | `tests/` | Headless integration tests and the reproducible assembly fixture. |
 
 The core does not use host time, files, or platform APIs. It counts guest cycles and advances the 228-line frame using 1,232 cycles per line. The host submits input as a pressed-bit mask; only the guest bus exposes the inverted KEYINPUT register. On an execution error the core records the guest PC and fetched instruction, if available.
