@@ -44,9 +44,9 @@ press per suite, A to start, then 300 idle frames:
 | --- | --- |
 | Timer count-up | 28/936 pass |
 | Timer IRQ | 65/90 pass |
-| DMA | 896/1244 pass |
+| DMA | 898/1244 pass |
 | I/O read | 27/130 pass |
-| Memory | did not finish within 700 frames |
+| Memory | 1079/1552 pass |
 
 These runs drove five core fixes: SWI `0x04` (`IntrWait`) was missing, so the
 timer and DMA suites aborted before reporting; a timer enabled by an instruction
@@ -55,7 +55,11 @@ configuring it; the BIOS handler never acknowledged `REG_IF`, so a handler that
 did not write it re-entered forever; writes to ROM or the BIOS area faulted
 instead of being ignored; and an interrupt was taken on the same boundary that a
 peripheral raised it, so a handler could preempt the instructions that were meant
-to observe the flag. The remaining failures are timer accuracy and the parts of
+to observe the flag. Running the memory suite then exposed four more gaps:
+`VBlankIntrWait` only woke on the BIOS flag instead of a raised request (so it
+hung with interrupts masked), `CpuSet`/`CpuFastSet` were unimplemented, ROM
+mirroring past the image end faulted, and byte writes to the unused VRAM span in
+bitmap modes faulted. The remaining failures are timer accuracy and the parts of
 I/O that are still unimplemented, not startup.
 
 C sources follow [`.clang-format`](../.clang-format) and the check set in

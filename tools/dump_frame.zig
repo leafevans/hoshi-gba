@@ -12,6 +12,31 @@ pub fn main(init: std.process.Init) !void {
         , .{});
         return;
     }
+    if (std.mem.eql(u8, args[1], "--trace-pc")) {
+        if (args.len < 3) return error.InvalidArguments;
+        const emu = try loadRom(init, args[2]);
+        for (args[3..], 1..) |input, number| {
+            emu.setKeys(try std.fmt.parseInt(u10, input, 0));
+            emu.runToVBlank() catch |err| {
+                std.debug.print("guest fault on frame {d}: {s}", .{ number, @errorName(err) });
+                if (emu.fault) |fault| {
+                    std.debug.print(" pc=0x{x:0>8}", .{fault.pc});
+                    if (fault.instruction) |instruction| std.debug.print(" instruction=0x{x:0>8}", .{instruction});
+                    if (fault.address) |address| std.debug.print(" address=0x{x:0>8}", .{address});
+                }
+                std.debug.print("\n", .{});
+                return err;
+            };
+            const bios_if = emu.bus.read(u16, 0x0300_7ff8) catch 0xffff;
+            std.debug.print("frame {d}: pc={x:0>8} thumb={} mode={s} ie={x} if={x} ime={x} bios_if={x}\n", .{
+                number,            emu.cpu.regs[15],
+                emu.cpu.isThumb(), @tagName(emu.cpu.currentMode()),
+                emu.bus.ie,        emu.bus.irq_flags,
+                emu.bus.ime,       bios_if,
+            });
+        }
+        return;
+    }
     if (std.mem.eql(u8, args[1], "--trace-timer")) {
         if (args.len < 3) return error.InvalidArguments;
         const emu = try loadRom(init, args[2]);

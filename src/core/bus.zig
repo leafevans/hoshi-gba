@@ -44,8 +44,16 @@ pub const Bus = struct {
         const aligned = address & ~@as(u32, @sizeOf(T) - 1);
         if (aligned >= rom_base and aligned < 0x0e00_0000) {
             const offset = (aligned - rom_base) & 0x01ff_ffff;
-            if (offset + @sizeOf(T) > self.rom.len) return error.UnmappedAddress;
-            return std.mem.readInt(T, self.rom[offset..][0..@sizeOf(T)], .little);
+            if (offset + @sizeOf(T) <= self.rom.len) {
+                return std.mem.readInt(T, self.rom[offset..][0..@sizeOf(T)], .little);
+            }
+            // Cartridge ROM mirrors across the 32 MiB window; a power-of-two
+            // image repeats, which the suite exercises with mirrored reads.
+            if (std.math.isPowerOfTwo(self.rom.len)) {
+                const wrapped = offset & (self.rom.len - 1);
+                return std.mem.readInt(T, self.rom[wrapped..][0..@sizeOf(T)], .little);
+            }
+            return error.UnmappedAddress;
         }
         if (aligned >> 24 == 4) {
             var value: T = 0;
@@ -57,9 +65,9 @@ pub const Bus = struct {
             }
             return value;
         }
-        // No BIOS image is loaded; report the region as open bus instead of
-        // failing the guest.
-        if (aligned >> 24 == 0) return 0;
+        // No BIOS image is loaded; the BIOS and unmapped regions read as open
+        // bus instead of failing the guest.
+        if (aligned >> 24 <= 1) return 0;
         if (isSram(address)) {
             const byte = self.sram[address & 0x7fff];
             var value: T = 0;
@@ -84,7 +92,7 @@ pub const Bus = struct {
         if (aligned >= rom_base and aligned < 0x0e00_0000) return;
         // Writes to the BIOS area and to the unmapped 0x0000_4000-0x01ff_ffff
         // range are ignored by hardware; the suite uses them to check that.
-        if (aligned >> 24 == 0) return;
+        if (aligned >> 24 <= 1) return;
         if (aligned >> 24 == 4) {
             switch (aligned) {
                 0x0400_0000 => {
@@ -252,7 +260,9 @@ pub const Bus = struct {
                 },
                 6 => {
                     const offset = vramOffset(aligned) & ~@as(usize, 1);
-                    if ((self.dispcnt & 7) <= 4 and offset < 0x14000) {
+                    // Bitmap modes store bytes across the whole VRAM window;
+                    // the unused 0x14000-0x17fff span still accepts writes.
+                    if ((self.dispcnt & 7) <= 4 and offset < 0x18000) {
                         self.vram[offset] = value;
                         self.vram[offset + 1] = value;
                         return;

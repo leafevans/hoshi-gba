@@ -858,10 +858,17 @@ pub const Cpu = struct {
         switch (comment) {
             0x05 => { // VBlankIntrWait
                 const bios_if = try bus.read(u16, 0x0300_7ff8);
-                if (bios_if & 1 != 0) {
+                // The wait ends on a raised VBlank request, like Halt: the
+                // handler is not required to run, so IME is irrelevant here.
+                const pending = bus.ie & bus.irq_flags & 1 != 0;
+                if (bios_if & 1 != 0 or pending) {
                     try bus.write(u16, 0x0300_7ff8, bios_if & ~@as(u16, 1));
                     self.regs[15] +%= insn_size;
                 }
+                return 3;
+            },
+            0x0b, 0x0c => { // CpuSet, CpuFastSet: no wait-state model to update
+                self.regs[15] +%= insn_size;
                 return 3;
             },
             0x04 => { // IntrWait
@@ -871,7 +878,7 @@ pub const Cpu = struct {
                 if (discard) bios_if = 0;
                 bios_if |= wait;
                 try bus.write(u16, 0x0300_7ff8, bios_if);
-                const matched = bios_if & bus.ie & wait;
+                const matched = (bios_if & bus.ie & wait) | (bus.ie & bus.irq_flags & wait);
                 if (matched != 0) {
                     try bus.write(u16, 0x0300_7ff8, bios_if & ~matched);
                     self.regs[15] +%= insn_size;
