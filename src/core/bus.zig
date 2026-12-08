@@ -13,6 +13,7 @@ pub const Bus = struct {
     palette: [0x400]u8 = @splat(0),
     vram: [0x18000]u8 = @splat(0),
     oam: [0x400]u8 = @splat(0),
+    sram: [0x8000]u8 = @splat(0xff),
     dispcnt: u16 = 0x0080,
     dispstat: u16 = 0x0004,
     bgcnt: [4]u16 = @splat(0),
@@ -29,6 +30,7 @@ pub const Bus = struct {
     blend_y: u16 = 0,
     vcount: u16 = 0,
     keys: u10 = 0,
+    rcnt: u16 = 0x8000,
     ie: u16 = 0,
     irq_flags: u16 = 0,
     ime: u16 = 0,
@@ -55,6 +57,15 @@ pub const Bus = struct {
             }
             return value;
         }
+        // No BIOS image is loaded; report the region as open bus instead of
+        // failing the guest.
+        if (aligned >> 24 == 0) return 0;
+        if (isSram(address)) {
+            const byte = self.sram[address & 0x7fff];
+            var value: T = 0;
+            inline for (0..@sizeOf(T)) |i| value |= @as(T, byte) << (i * 8);
+            return value;
+        }
         const slice = try self.ramSliceConst(aligned);
         return std.mem.readInt(T, slice[0..@sizeOf(T)], .little);
     }
@@ -63,7 +74,17 @@ pub const Bus = struct {
     /// Halfword and word writes force-align the address down.
     pub fn write(self: *Bus, comptime T: type, address: u32, value: T) Error!void {
         const aligned = address & ~@as(u32, @sizeOf(T) - 1);
-        if (aligned >= rom_base and aligned < 0x0e00_0000) return error.ReadOnly;
+        if (isSram(address)) {
+            // The 8-bit save bus writes only the byte selected by the address.
+            const shift = (address & (@sizeOf(T) - 1)) * 8;
+            self.sram[address & 0x7fff] = @truncate(@as(u32, value) >> @as(u5, @intCast(shift)));
+            return;
+        }
+        // Cartridge ROM is read-only: writes are ignored, not faults.
+        if (aligned >= rom_base and aligned < 0x0e00_0000) return;
+        // Writes to the BIOS area and to the unmapped 0x0000_4000-0x01ff_ffff
+        // range are ignored by hardware; the suite uses them to check that.
+        if (aligned >> 24 == 0) return;
         if (aligned >> 24 == 4) {
             switch (aligned) {
                 0x0400_0000 => {
@@ -105,6 +126,15 @@ pub const Bus = struct {
                     }
                     return;
                 },
+                0x0400_0134, 0x0400_0135 => {
+                    // Serial mode and GPIO latch only; no external link or pin events.
+                    self.rcnt = mergeHalf(self.rcnt, T, aligned & 1, value) & 0xc1ff;
+                    return;
+                },
+                // The suite writes to the mGBA log even if its handshake fails.
+                // Sound is not modelled yet; writes are ignored.
+                0x0400_0060...0x0400_00a9 => return,
+                0x04ff_f600...0x04ff_f701, 0x04ff_f780, 0x04ff_f781 => return,
                 0x0400_0200 => {
                     if (T == u32) {
                         self.ie = @truncate(value);
@@ -204,7 +234,8 @@ pub const Bus = struct {
                     self.bg2_cursor[i] = @as(i28, @bitCast(@as(u28, @truncate(self.bg2_reference[i]))));
                     return;
                 },
-                else => return error.UnmappedAddress,
+                // Unimplemented I/O ignores writes, like hardware.
+                else => return,
             }
         }
 
@@ -280,17 +311,30 @@ pub const Bus = struct {
             0x0400_0052 => self.blend_alpha,
             0x0400_0130 => @as(u16, ~self.keys),
             0x0400_0132 => 0,
+            0x0400_0134 => self.rcnt,
             0x0400_0200 => self.ie,
             0x0400_0202 => self.irq_flags,
             0x0400_0208 => self.ime,
-            else => error.UnmappedAddress,
+            0x0400_020a => 0,
+            // Sound is not modelled yet; its registers read as zero.
+            0x0400_0060...0x0400_00a9 => 0,
+            0x04ff_f780, 0x04ff_fa00...0x04ff_fa06 => 0, // Emulator debug ports absent.
+            // Unimplemented I/O reads as open bus, like hardware.
+            else => 0,
         };
+    }
+
+    fn isSram(address: u32) bool {
+        return address >> 24 == 0x0e or address >> 24 == 0x0f;
     }
 
     fn vramOffset(address: u32) usize {
         const offset = address & 0x1ffff;
         return if (offset >= 0x18000) offset - 0x8000 else offset;
     }
+
+    /// Last address that failed to map, for fault reports. The core is single-threaded.
+    pub var last_unmapped_address: u32 = 0;
 
     fn ramSliceConst(self: *const Bus, address: u32) Error![]const u8 {
         return switch (address >> 24) {
@@ -299,7 +343,10 @@ pub const Bus = struct {
             5 => self.palette[address & 0x3ff ..],
             6 => self.vram[vramOffset(address)..],
             7 => self.oam[address & 0x3ff ..],
-            else => error.UnmappedAddress,
+            else => {
+                last_unmapped_address = address;
+                return error.UnmappedAddress;
+            },
         };
     }
 
@@ -310,7 +357,10 @@ pub const Bus = struct {
             5 => self.palette[address & 0x3ff ..],
             6 => self.vram[vramOffset(address)..],
             7 => self.oam[address & 0x3ff ..],
-            else => error.UnmappedAddress,
+            else => {
+                last_unmapped_address = address;
+                return error.UnmappedAddress;
+            },
         };
     }
 };
@@ -338,6 +388,68 @@ test "BG control and scroll registers accept halfword, byte, and word writes" {
     try bus.write(u16, 0x0400_0014, 0x01ff); // BG1HOFS keeps only 9 bits
     try std.testing.expectEqual(@as(u16, 0x01ff), try bus.read(u16, 0x0400_0014));
     try std.testing.expectEqual(@as(u16, 0), try bus.read(u16, 0x0400_0016));
+}
+
+test "ROM writes are ignored and the BIOS region reads as open bus" {
+    const rom = [_]u8{ 0x12, 0x34, 0x56, 0x78 };
+    var bus: Bus = .{ .rom = &rom };
+    // Cartridge ROM ignores writes instead of faulting.
+    try bus.write(u32, rom_base, 0xdead_beef);
+    try std.testing.expectEqual(@as(u32, 0x7856_3412), try bus.read(u32, rom_base));
+    // Without a BIOS image the region reports open bus and ignores writes.
+    try std.testing.expectEqual(@as(u32, 0), try bus.read(u32, 0x0000_0000));
+    try std.testing.expectEqual(@as(u16, 0), try bus.read(u16, 0x0000_3ff8));
+    try bus.write(u32, 0x0000_3ff8, 0x1111_2222);
+    try std.testing.expectEqual(@as(u16, 0), try bus.read(u16, 0x0000_3ff8));
+}
+
+test "unimplemented I/O reads as open bus and ignores writes" {
+    var bus: Bus = .{ .rom = &.{} };
+    try std.testing.expectEqual(@as(u16, 0), try bus.read(u16, 0x0400_0180));
+    try bus.write(u16, 0x0400_0180, 0x1234);
+    try std.testing.expectEqual(@as(u16, 0), try bus.read(u16, 0x0400_0180));
+    // Sound registers are in the same open-bus group for now.
+    try std.testing.expectEqual(@as(u16, 0), try bus.read(u16, 0x0400_0084));
+}
+
+test "the mGBA debug handshake reports an absent port" {
+    var bus: Bus = .{ .rom = &.{} };
+    try bus.write(u16, 0x04ff_f780, 0xc0de);
+    try std.testing.expectEqual(@as(u16, 0), try bus.read(u16, 0x04ff_f780));
+}
+
+test "IME supports the IRQ handler's word read" {
+    var bus: Bus = .{ .rom = &.{} };
+    try bus.write(u32, 0x0400_0208, 0xffff_ffff);
+    try std.testing.expectEqual(@as(u32, 1), try bus.read(u32, 0x0400_0208));
+}
+
+test "cartridge SRAM mirrors an erased 32 KiB byte bus" {
+    var bus: Bus = .{ .rom = &.{} };
+    const base = 0x0e00_0000;
+    try std.testing.expectEqual(@as(u32, 0xffff_ffff), try bus.read(u32, base));
+    try bus.write(u32, base, 0x1122_3344);
+    try std.testing.expectEqual(@as(u16, 0x4444), try bus.read(u16, 0x0f00_8000));
+    try bus.write(u32, base + 3, 0xaabb_ccdd);
+    try bus.write(u16, base + 1, 0x1234);
+    try std.testing.expectEqual(@as(u8, 0x12), try bus.read(u8, base + 1));
+    try std.testing.expectEqual(@as(u8, 0xff), try bus.read(u8, base + 2));
+    try std.testing.expectEqual(@as(u32, 0xaaaa_aaaa), try bus.read(u32, base + 3));
+    try bus.write(u8, base + 0x8000, 0x57);
+    try std.testing.expectEqual(@as(u8, 0x57), try bus.read(u8, base));
+}
+
+test "RCNT accepts the suite startup write and masks reserved bits" {
+    var bus: Bus = .{ .rom = &.{} };
+    const address = 0x0400_0134;
+    try std.testing.expectEqual(@as(u16, 0x8000), try bus.read(u16, address));
+    try bus.write(u16, address, 0);
+    try std.testing.expectEqual(@as(u16, 0), try bus.read(u16, address));
+    try bus.write(u16, address, 0xffff);
+    try std.testing.expectEqual(@as(u16, 0xc1ff), try bus.read(u16, address));
+    try bus.write(u8, address + 1, 0x80);
+    try bus.write(u8, address, 0x12);
+    try std.testing.expectEqual(@as(u16, 0x8012), try bus.read(u16, address));
 }
 
 test "KEYINPUT reports pressed buttons as zero bits" {

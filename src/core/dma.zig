@@ -1,6 +1,4 @@
 //! GBA DMA0-DMA3 controller (immediate transfers, address control, and IRQ).
-const std = @import("std");
-
 pub const Dma = struct {
     channels: [4]Channel = @splat(.{}),
 

@@ -52,8 +52,22 @@ pub const Timers = struct {
         }
     }
 
+    pub fn enabledMask(self: *const Timers) u4 {
+        var mask: u4 = 0;
+        for (self.channels, 0..) |ch, i| {
+            if (ch.enabled()) mask |= @as(u4, 1) << @as(u2, @intCast(i));
+        }
+        return mask;
+    }
+
     /// Advance all enabled timers by `cycles` and return the newly raised IRQ mask (bits 3-6).
     pub fn advance(self: *Timers, cycles: u32) u16 {
+        return self.advanceSkipping(cycles, 0);
+    }
+
+    /// Channels in `skip` were enabled by the instruction being retired, so its
+    /// cycles are not counted: hardware starts them after that instruction.
+    pub fn advanceSkipping(self: *Timers, cycles: u32, skip: u4) u16 {
         var irq_mask: u16 = 0;
         var prev_overflows: u32 = 0;
 
@@ -63,6 +77,7 @@ pub const Timers = struct {
                 prev_overflows = 0;
                 continue;
             }
+            const elapsed: u32 = if (skip & (@as(u4, 1) << @as(u2, @intCast(idx))) != 0) 0 else cycles;
 
             if (idx > 0 and ch.cascade()) {
                 if (prev_overflows > 0) {
@@ -70,7 +85,7 @@ pub const Timers = struct {
                 }
             } else {
                 const shift = ch.prescalerShift();
-                const total = ch.prescaler_cycles + cycles;
+                const total = ch.prescaler_cycles + elapsed;
                 const ticks = total >> shift;
                 ch.prescaler_cycles = total & ((@as(u32, 1) << shift) - 1);
                 if (ticks > 0) {
@@ -132,6 +147,25 @@ test "Timer cascade increments only on previous channel overflow" {
 
     _ = timers.advance(3); // TM0 overflows 3 times
     try std.testing.expectEqual(@as(u16, 0xfff3), timers.readHalf(1, false));
+}
+
+test "Timer cascade propagates multiple overflows and raises each enabled IRQ" {
+    var timers: Timers = .{};
+    timers.writeReload(0, 0xffff);
+    timers.writeControl(0, 0x00c0); // Enable, IRQ, /1
+    timers.writeReload(1, 0xfffe);
+    timers.writeControl(1, 0x00c4); // Enable, IRQ, cascade
+    timers.writeReload(2, 0xfffe);
+    timers.writeControl(2, 0x00c4);
+
+    // Five TM0 overflows produce two TM1 overflows and one TM2 overflow.
+    try std.testing.expectEqual(@as(u16, (1 << 3) | (1 << 4) | (1 << 5)), timers.advance(5));
+    try std.testing.expectEqual(@as(u16, 0xffff), timers.readHalf(1, false));
+    try std.testing.expectEqual(@as(u16, 0xfffe), timers.readHalf(2, false));
+
+    // The next cycle overflows TM0 and TM1, but only increments TM2.
+    try std.testing.expectEqual(@as(u16, (1 << 3) | (1 << 4)), timers.advance(1));
+    try std.testing.expectEqual(@as(u16, 0xffff), timers.readHalf(2, false));
 }
 
 test "Timer reload write while running takes effect on next overflow" {

@@ -10,6 +10,10 @@ pub const screen_height = video_mod.screen_height;
 pub const Frame = video_mod.Frame;
 pub const max_rom_size = 32 * 1024 * 1024;
 
+/// Development hook: called before each guest instruction when set.
+/// Used by the headless tools to dump timelines; the core never sets it.
+pub var instruction_hook: ?*const fn (*const Emulator) void = null;
+
 pub const Emulator = struct {
     bus: bus_mod.Bus,
     cpu: cpu_mod.Cpu,
@@ -18,7 +22,7 @@ pub const Emulator = struct {
     dma_stall: u32,
     dma_irq: u16,
 
-    pub const Fault = struct { pc: u32, instruction: ?u32 };
+    pub const Fault = struct { pc: u32, instruction: ?u32, address: ?u32 = null };
 
     /// Start at the cartridge entry point without a BIOS. ROM bytes are borrowed
     /// and must remain readable and unchanged for the life of the emulator.
@@ -30,6 +34,7 @@ pub const Emulator = struct {
         @memset(&self.bus.vram, 0);
         @memset(&self.bus.palette, 0);
         @memset(&self.bus.oam, 0);
+        @memset(&self.bus.sram, 0xff);
         self.bus.dispcnt = 0x0080;
         self.bus.dispstat = 0x0004;
         self.bus.bgcnt = @splat(0);
@@ -46,6 +51,7 @@ pub const Emulator = struct {
         self.bus.blend_y = 0;
         self.bus.vcount = 0;
         self.bus.keys = 0;
+        self.bus.rcnt = 0x8000;
         self.bus.ie = 0;
         self.bus.irq_flags = 0;
         self.bus.ime = 0;
@@ -78,17 +84,24 @@ pub const Emulator = struct {
     fn runToBoundary(self: *Emulator, comptime vblank: bool) cpu_mod.Error!void {
         self.fault = null;
         while (true) {
+            if (instruction_hook) |hook| hook(self);
             const old_line = self.bus.vcount;
+            const enabled_before = self.bus.timers.enabledMask();
             const pc = self.cpu.regs[15];
             const stalled = self.dma_stall != 0;
             const cycles = if (stalled)
                 @min(self.dma_stall, video_mod.cycles_per_line - self.video.cycle % video_mod.cycles_per_line)
             else
                 self.cpu.step(&self.bus) catch |err| {
-                    self.fault = .{ .pc = pc, .instruction = self.cpu.instruction };
+                    self.fault = .{
+                        .pc = pc,
+                        .instruction = self.cpu.instruction,
+                        .address = if (err == error.UnmappedAddress) bus_mod.Bus.last_unmapped_address else null,
+                    };
                     return err;
                 };
-            self.bus.irq_flags |= self.bus.timers.advance(cycles);
+            const started = self.bus.timers.enabledMask() & ~enabled_before;
+            self.bus.irq_flags |= self.bus.timers.advanceSkipping(cycles, started);
             const wrapped = self.video.advance(&self.bus, cycles);
             if (stalled) {
                 self.dma_stall -= cycles;
@@ -99,7 +112,11 @@ pub const Emulator = struct {
             }
             if (self.dma_stall == 0) {
                 const completion = self.bus.dma.runPendingTimed(&self.bus) catch |err| {
-                    self.fault = .{ .pc = pc, .instruction = self.cpu.instruction };
+                    self.fault = .{
+                        .pc = pc,
+                        .instruction = self.cpu.instruction,
+                        .address = if (err == error.UnmappedAddress) bus_mod.Bus.last_unmapped_address else null,
+                    };
                     return err;
                 };
                 self.dma_stall = completion.cycles;
@@ -135,6 +152,77 @@ test "HBlank DMA completes before the next guest instruction" {
     try emu.bus.write(u32, 0x0400_00dc, 0xa400_0001);
     try emu.runFrame();
     try std.testing.expectEqual(@as(u32, 0x1234_5678), emu.cpu.regs[0]);
+}
+
+test "HBlank DMA IRQ is taken at the next guest instruction boundary" {
+    const emu = try std.testing.allocator.create(Emulator);
+    defer std.testing.allocator.destroy(emu);
+    var rom: [0xc0]u8 = @splat(0);
+    // Entry: b . ; IRQ handler at 0x0800_0040: movs r5, #1; b .
+    rom[0..4].* = .{ 0xfe, 0xff, 0xff, 0xea };
+    rom[0x40..0x44].* = .{ 0x01, 0x25, 0xfe, 0xe7 };
+    try emu.init(&rom);
+
+    // Give IWRAM handler pointer priority over the ROM handler.
+    try emu.bus.write(u32, 0x0300_7ffc, 0x0800_0041);
+    try emu.bus.write(u32, 0x0200_0000, 0x1234_5678);
+    try emu.bus.write(u32, 0x0400_00d4, 0x0200_0000);
+    try emu.bus.write(u32, 0x0400_00d8, 0x0300_0000);
+    // DMA3: enable, IRQ, HBlank start, 32-bit, count 1.
+    try emu.bus.write(u32, 0x0400_00dc, 0xe400_0001);
+    try emu.bus.write(u16, 0x0400_0200, 1 << 11); // IE: DMA3
+    try emu.bus.write(u16, 0x0400_0208, 1); // IME
+
+    emu.video.cycle = 959;
+    try emu.runFrame();
+
+    try std.testing.expectEqual(@as(u32, 1), emu.cpu.regs[5]);
+    try std.testing.expectEqual(cpu_mod.Mode.irq, emu.cpu.currentMode());
+}
+
+test "A masked HBlank DMA IRQ keeps its flag and does not interrupt" {
+    const emu = try std.testing.allocator.create(Emulator);
+    defer std.testing.allocator.destroy(emu);
+    var rom: [0xc0]u8 = @splat(0);
+    rom[0..4].* = .{ 0xfe, 0xff, 0xff, 0xea };
+    rom[0x40..0x44].* = .{ 0x01, 0x25, 0xfe, 0xe7 };
+    try emu.init(&rom);
+
+    try emu.bus.write(u32, 0x0300_7ffc, 0x0800_0041);
+    try emu.bus.write(u32, 0x0200_0000, 0x1234_5678);
+    try emu.bus.write(u32, 0x0400_00d4, 0x0200_0000);
+    try emu.bus.write(u32, 0x0400_00d8, 0x0300_0000);
+    try emu.bus.write(u32, 0x0400_00dc, 0xe400_0001);
+    try emu.bus.write(u16, 0x0400_0200, 1 << 11);
+    try emu.bus.write(u16, 0x0400_0208, 0); // IME off
+
+    emu.video.cycle = 959;
+    try emu.runFrame();
+
+    try std.testing.expectEqual(@as(u32, 0), emu.cpu.regs[5]);
+    try std.testing.expectEqual(cpu_mod.Mode.system, emu.cpu.currentMode());
+    try std.testing.expect(emu.bus.irq_flags & (1 << 11) != 0);
+}
+
+test "TM0 enabled by a word write counts at /1" {
+    // ldr r1,[pc,#0x18]; ldr r2,[pc,#0x18]; str r2,[r1]; strh r3,[r1]; ldrh r0,[r1]; b .
+    const code = [_]u32{ 0xe59f1018, 0xe59f2018, 0xe5812000, 0xe1c130b0, 0xe1d100b0, 0xeafffffe };
+    var rom: [0xc0]u8 = @splat(0);
+    for (code, 0..) |word, i| std.mem.writeInt(u32, rom[i * 4 ..][0..4], word, .little);
+    // 0x0400_0100: TM0CNT_L = 0xFFFF, TM0CNT_H = 0x00C0 (enable, IRQ, /1).
+    std.mem.writeInt(u32, rom[0x20..0x24], 0x0400_0100, .little);
+    std.mem.writeInt(u32, rom[0x24..0x28], 0x00c0_ffff, .little);
+
+    const emu = try std.testing.allocator.create(Emulator);
+    defer std.testing.allocator.destroy(emu);
+    try emu.init(&rom);
+    try emu.runFrame();
+
+    // Enabling loads FFFF; the reload write of 0 makes the next tick wrap, so
+    // the read must leave the reload value instead of staying at 0xFFFF.
+    try std.testing.expect(emu.cpu.regs[0] != 0xffff);
+    try std.testing.expect(emu.cpu.regs[0] <= 2);
+    try std.testing.expect(emu.bus.irq_flags & (1 << 3) != 0);
 }
 
 test {

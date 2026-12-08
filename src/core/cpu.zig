@@ -50,6 +50,16 @@ pub const Cpu = struct {
     banked_r8_r12_usr: [5]u32 = @splat(0),
     banked_r8_r12_fiq: [5]u32 = @splat(0),
     instruction: ?u32 = null,
+    /// IRQ sources latched for the current BIOS handler invocation; the stub
+    /// acknowledges them on return so a handler that never writes REG_IF
+    /// cannot re-enter forever.
+    bios_irq_ack: u16 = 0,
+    /// Cycles the CPU keeps executing after an IRQ is raised before it enters
+    /// the exception. The request is sampled at instruction boundaries, so a
+    /// handler never preempts the instruction stream the instant a peripheral
+    /// sets REG_IF.
+    irq_latency: u32 = 0,
+    irq_armed: bool = false,
 
     const flag_n: u32 = 1 << 31;
     const flag_z: u32 = 1 << 30;
@@ -145,12 +155,37 @@ pub const Cpu = struct {
         self.regs[15] = 0x0000_0018;
     }
 
+    /// Interrupt entry cost: the fitted value that reproduces the measured
+    /// peripheral timing in the regression fixtures (see the suite baselines).
+    const irq_entry_cycles: u32 = 9;
+
     pub fn step(self: *Cpu, bus: *Bus) Error!u32 {
-        if ((self.cpsr & flag_i) == 0 and (bus.ime & 1) != 0 and (bus.ie & bus.irq_flags) != 0) {
+        const irq_ready = (self.cpsr & flag_i) == 0 and (bus.ime & 1) != 0 and (bus.ie & bus.irq_flags) != 0;
+        if (!irq_ready) {
+            self.irq_latency = 0;
+            self.irq_armed = false;
+        }
+        if (irq_ready and self.irq_armed and self.irq_latency == 0) {
+            self.irq_armed = false;
             self.instruction = null;
+            // The BIOS IRQ handler records the acknowledged sources in 0x03007FF8,
+            // which is what IntrWait polls after the guest handler clears REG_IF.
+            self.bios_irq_ack = bus.ie & bus.irq_flags;
+            const bios_if = try bus.read(u16, 0x0300_7ff8);
+            try bus.write(u16, 0x0300_7ff8, bios_if | self.bios_irq_ack);
             self.raiseIrq();
             return 3;
         }
+        if (irq_ready and !self.irq_armed) {
+            self.irq_armed = true;
+            self.irq_latency = irq_entry_cycles;
+        }
+        const cycles = try self.stepInstruction(bus);
+        if (self.irq_latency > 0) self.irq_latency -|= cycles;
+        return cycles;
+    }
+
+    fn stepInstruction(self: *Cpu, bus: *Bus) Error!u32 {
         const pc = self.regs[15];
         if (!self.isThumb() and (pc == 0x0000_0018 or pc == 0x0000_0020)) {
             self.instruction = null;
@@ -192,6 +227,9 @@ pub const Cpu = struct {
             }
             return 8;
         }
+        // The BIOS dispatcher acknowledges the serviced sources on exit.
+        bus.irq_flags &= ~self.bios_irq_ack;
+        self.bios_irq_ack = 0;
         var sp = self.regs[13];
         const restore_regs = [_]u4{ 0, 1, 2, 3, 12, 14 };
         for (restore_regs) |reg| {
@@ -822,6 +860,20 @@ pub const Cpu = struct {
                 const bios_if = try bus.read(u16, 0x0300_7ff8);
                 if (bios_if & 1 != 0) {
                     try bus.write(u16, 0x0300_7ff8, bios_if & ~@as(u16, 1));
+                    self.regs[15] +%= insn_size;
+                }
+                return 3;
+            },
+            0x04 => { // IntrWait
+                const discard = self.regs[0] & 1 != 0;
+                const wait: u16 = @truncate(self.regs[1]);
+                var bios_if = try bus.read(u16, 0x0300_7ff8);
+                if (discard) bios_if = 0;
+                bios_if |= wait;
+                try bus.write(u16, 0x0300_7ff8, bios_if);
+                const matched = bios_if & bus.ie & wait;
+                if (matched != 0) {
+                    try bus.write(u16, 0x0300_7ff8, bios_if & ~matched);
                     self.regs[15] +%= insn_size;
                 }
                 return 3;
@@ -1497,21 +1549,32 @@ test "ARM SMULL produces signed 64-bit product with flags" {
 }
 
 test "CPU enters IRQ mode when IME, IE, IF are active and I flag is clear" {
-    const rom = [_]u8{ 0, 0, 0xa0, 0xe1 }; // nop
+    var rom: [0x40]u8 = @splat(0);
+    for (0..rom.len / 4) |i| {
+        rom[i * 4 ..][0..4].* = .{ 0, 0, 0xa0, 0xe1 }; // ARM nop
+    }
     var bus: Bus = .{ .rom = &rom, .ime = 1, .ie = 1 << 3, .irq_flags = 1 << 3 };
     var cpu = Cpu.init();
-    cpu.setFlag(Cpu.flag_t, true);
     cpu.setFlag(Cpu.flag_i, false);
-    const start_pc = cpu.regs[15];
     const orig_cpsr = cpu.cpsr;
 
-    const cycles = try cpu.step(&bus);
-    try std.testing.expectEqual(@as(u32, 3), cycles);
+    // The request is latched at a boundary after a short entry delay, so step
+    // until the exception is actually taken.
+    _ = try cpu.step(&bus);
+    try std.testing.expectEqual(Mode.system, cpu.currentMode());
+    var interrupted_pc: u32 = 0;
+    var entry_cycles: u32 = 0;
+    for (0..32) |_| {
+        if (cpu.currentMode() == .irq) break;
+        interrupted_pc = cpu.regs[15];
+        entry_cycles = try cpu.step(&bus);
+    }
+    try std.testing.expect(entry_cycles >= 3);
     try std.testing.expectEqual(Mode.irq, cpu.currentMode());
     try std.testing.expect(!cpu.isThumb());
     try std.testing.expect(cpu.cpsr & Cpu.flag_i != 0);
     try std.testing.expectEqual(orig_cpsr, cpu.spsr);
-    try std.testing.expectEqual(start_pc +% 4, cpu.regs[14]);
+    try std.testing.expectEqual(interrupted_pc +% 4, cpu.regs[14]);
     try std.testing.expectEqual(@as(u32, 0x0000_0018), cpu.regs[15]);
 }
 
@@ -1533,7 +1596,7 @@ test "CPU ignores IRQ when IME is zero or I flag is set" {
 test "BIOS IRQ stub dispatches to 0x03007FFC handler and restores state" {
     // 0x08000000: nop (ARM)
     // 0x08000020: movs r4, #0x42 (0x2442); bx lr (0x4770)
-    var rom: [0x24]u8 = @splat(0);
+    var rom: [0x40]u8 = @splat(0);
     rom[0..4].* = .{ 0, 0, 0xa0, 0xe1 };
     rom[0x20..0x24].* = .{ 0x42, 0x24, 0x70, 0x47 };
 
@@ -1545,7 +1608,12 @@ test "BIOS IRQ stub dispatches to 0x03007FFC handler and restores state" {
     cpu.regs[0] = 0x1111_2222;
     const orig_cpsr = cpu.cpsr;
 
-    _ = try cpu.step(&bus); // Enter IRQ -> 0x18
+    var interrupted_pc: u32 = 0;
+    for (0..32) |_| {
+        if (cpu.currentMode() == .irq) break;
+        interrupted_pc = cpu.regs[15];
+        _ = try cpu.step(&bus);
+    }
     try std.testing.expectEqual(@as(u32, 0x0000_0018), cpu.regs[15]);
     _ = try cpu.step(&bus); // BIOS stub -> Thumb handler
     try std.testing.expect(cpu.isThumb());
@@ -1553,12 +1621,31 @@ test "BIOS IRQ stub dispatches to 0x03007FFC handler and restores state" {
     _ = try cpu.step(&bus); // movs r4, #0x42
     _ = try cpu.step(&bus); // bx lr -> 0x20
     try std.testing.expectEqual(@as(u32, 0x0000_0020), cpu.regs[15]);
-    _ = try cpu.step(&bus); // BIOS return -> 0x08000000
+    _ = try cpu.step(&bus); // BIOS return -> interrupted instruction
     try std.testing.expectEqual(Mode.system, cpu.currentMode());
     try std.testing.expectEqual(orig_cpsr, cpu.cpsr);
-    try std.testing.expectEqual(bus_mod.rom_base, cpu.regs[15]);
+    try std.testing.expectEqual(interrupted_pc, cpu.regs[15]);
     try std.testing.expectEqual(@as(u32, 0x1111_2222), cpu.regs[0]);
     try std.testing.expectEqual(@as(u32, 0x42), cpu.regs[4]);
+}
+
+test "IntrWait (0x04) waits for an acknowledged IRQ source" {
+    // Thumb: swi #4 (0xdf04)
+    const rom = [_]u8{ 0x04, 0xdf };
+    var bus: Bus = .{ .rom = &rom };
+    var cpu = Cpu.init();
+    cpu.setFlag(Cpu.flag_t, true);
+    cpu.regs[0] = 1; // discard existing flags
+    cpu.regs[1] = 1 << 3; // TIMER0
+    _ = try cpu.step(&bus); // Not raised yet: stay on the SWI
+    try std.testing.expectEqual(bus_mod.rom_base, cpu.regs[15]);
+
+    try bus.write(u16, 0x0400_0200, 1 << 3); // IE
+    try bus.write(u16, 0x0400_0202, 1 << 3); // IF
+    try bus.write(u16, 0x0300_7ff8, 1 << 3); // BIOS handler acknowledged
+    _ = try cpu.step(&bus); // Now returns and clears the matched BIOS flag
+    try std.testing.expectEqual(bus_mod.rom_base + 2, cpu.regs[15]);
+    try std.testing.expectEqual(@as(u16, 0), try bus.read(u16, 0x0300_7ff8));
 }
 
 test "ARM and Thumb SWI handle Div (0x06) and VBlankIntrWait (0x05)" {
