@@ -47,10 +47,16 @@ pub const Dma = struct {
     const destination_masks = [4]u32{ 0x07ff_fffe, 0x07ff_fffe, 0x07ff_fffe, 0x0fff_fffe };
 
     pub fn writeSad(self: *Dma, index: u2, value: u32) void {
+        // DMA0 cannot source from the cartridge window, and no channel can
+        // source from the BIOS or unmapped space; such writes are dropped.
+        if (value < 0x0200_0000) return;
+        if (index == 0 and value >= 0x0800_0000 and value < 0x0e00_0000) return;
         self.channels[index].sad = value & source_masks[index];
     }
 
     pub fn writeDad(self: *Dma, index: u2, value: u32) void {
+        // Only DMA3 can write into the cartridge window.
+        if (index != 3 and value >= 0x0800_0000) return;
         self.channels[index].dad = value & destination_masks[index];
     }
 

@@ -10,6 +10,8 @@ pub const Error = error{ UnmappedAddress, ReadOnly };
 /// Cartridge ROM is mirrored across the 32 MiB window above its base.
 const rom_mirror_mask: u32 = 0x01ff_ffff;
 const vram_bytes: usize = 0x18000;
+/// OBJ tiles start here; 8-bit writes to that span are ignored.
+const vram_object_base: usize = 0x10000;
 /// Bit 13 ("area overflow") has no meaning for the text backgrounds, so reads
 /// mask it off there; the affine backgrounds keep all 16 bits.
 const bgcnt_text_read_mask: u16 = 0xdfff;
@@ -85,8 +87,9 @@ pub const Bus = struct {
         // The BIOS and unmapped regions read as open bus when no image is
         // loaded, and never fault the guest either way.
         if (aligned >> 24 <= 1) {
-            if (self.bios.len != 0 and aligned + @sizeOf(T) <= self.bios.len) {
-                return std.mem.readInt(T, self.bios[aligned..][0..@sizeOf(T)], .little);
+            const index: usize = aligned;
+            if (self.bios.len >= @sizeOf(T) and index <= self.bios.len - @sizeOf(T)) {
+                return std.mem.readInt(T, self.bios[index..][0..@sizeOf(T)], .little);
             }
             return 0;
         }
@@ -284,14 +287,13 @@ pub const Bus = struct {
                 },
                 6 => {
                     const offset = vramOffset(aligned) & ~@as(usize, 1);
-                    // Bitmap modes store bytes across the whole VRAM window;
-                    // the unused 0x14000-0x17fff span still accepts writes.
-                    if ((self.dispcnt & 7) <= 4 and offset < vram_bytes) {
+                    // A byte write duplicates into both halves of the BG
+                    // halfword; the OBJ span ignores byte writes entirely.
+                    if (offset < vram_object_base) {
                         self.vram[offset] = value;
                         self.vram[offset + 1] = value;
-                        return;
                     }
-                    return error.UnmappedAddress;
+                    return;
                 },
                 7 => return,
                 else => {},
@@ -434,6 +436,26 @@ test "BG control and scroll registers accept halfword, byte, and word writes" {
     try std.testing.expectEqual(@as(u16, 0), bus.bgvofs[1]);
     // Scrolling is write-only, so reading it returns open bus.
     try std.testing.expectEqual(@as(u16, 0), try bus.read(u16, 0x0400_0014));
+}
+
+test "VRAM byte writes duplicate in BG memory and are ignored for OBJ" {
+    var bus: Bus = .{ .rom = &.{} };
+    try bus.write(u16, 0x0600_0000, 0x0000);
+    try bus.write(u8, 0x0600_0001, 0xab);
+    try std.testing.expectEqual(@as(u16, 0xabab), try bus.read(u16, 0x0600_0000));
+
+    try bus.write(u16, 0x0601_0000, 0x1122);
+    try bus.write(u8, 0x0601_0001, 0xcd);
+    try std.testing.expectEqual(@as(u16, 0x1122), try bus.read(u16, 0x0601_0000));
+}
+
+test "an out-of-range BIOS read does not fault or wrap" {
+    var bios: [0x4000]u8 = @splat(0);
+    var bus: Bus = .{ .rom = &.{}, .bios = &bios };
+    // Region 1 mirrors the BIOS window but lies past the image; the bounds
+    // check must not overflow into a valid range.
+    try std.testing.expectEqual(@as(u32, 0), try bus.read(u32, 0x01ff_fffc));
+    try std.testing.expectEqual(@as(u32, 0), try bus.read(u32, 0x0000_3ffe));
 }
 
 test "a loaded BIOS image supplies the BIOS region" {

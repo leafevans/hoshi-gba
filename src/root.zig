@@ -28,7 +28,9 @@ pub const Emulator = struct {
     /// and must remain readable and unchanged for the life of the emulator.
     pub fn init(self: *Emulator, rom: []const u8) error{InvalidRomSize}!void {
         if (rom.len < 0xc0 or rom.len > max_rom_size) return error.InvalidRomSize;
-        self.bus.rom = rom;
+        // Start from the struct defaults so fields added later (open bus, sound,
+        // BIOS) are never left holding uninitialised memory.
+        self.bus = .{ .rom = rom };
         @memset(&self.bus.ewram, 0);
         @memset(&self.bus.iwram, 0);
         @memset(&self.bus.vram, 0);
