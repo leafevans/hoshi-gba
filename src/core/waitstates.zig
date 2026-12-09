@@ -122,7 +122,7 @@ pub const Prefetcher = struct {
     /// timing. A hit needs no wait: the cartridge loaded it during the previous
     /// instruction.
     pub fn fetchCost(self: *const Prefetcher, pc: u32, bytes: u32, seq: u32) u32 {
-        if (self.enabled and pc >= self.ready_start and pc + bytes <= self.ready_end) return 0;
+        if (self.enabled and pc >= self.ready_start and pc +| bytes <= self.ready_end) return 0;
         return seq;
     }
 
@@ -139,9 +139,12 @@ pub const Prefetcher = struct {
         // bytes before it are dropped even when the window covers them.
         if (pc < self.ready_start or pc > self.ready_end) self.ready_end = pc;
         self.ready_start = pc;
-        const per_slot = @max(seq16 + 1, 1);
-        const slots = @min(cycles / per_slot, 8);
-        self.ready_end = @min(self.ready_end + slots * 2, self.ready_start + 16);
+        // The suite runs WAITCNT and the program counter at their extremes, so
+        // every step saturates: the window still never exceeds eight halfwords.
+        const per_slot: u64 = @max(@as(u64, seq16) + 1, 1);
+        const slots: u64 = @min(@as(u64, cycles) / per_slot, 8);
+        const span: u32 = @intCast(slots * 2);
+        self.ready_end = @min(self.ready_end +| span, self.ready_start +| 16);
     }
 
     fn isCartridgeRom(address: u32) bool {
@@ -173,6 +176,17 @@ test "prefetch does not serve an address below the window" {
     prefetcher.advance(0x0800_0000, 6, 2);
     prefetcher.advance(0x0800_0004, 6, 2);
     try std.testing.expectEqual(@as(u32, 2), prefetcher.fetchCost(0x0800_0000, 2, 2));
+}
+
+test "prefetch survives extreme cycle and timing inputs" {
+    var prefetcher = Prefetcher{ .enabled = true };
+    // The timing suite runs WAITCNT and the program counter at their extremes;
+    // the window must clamp instead of overflowing.
+    prefetcher.advance(0x0800_0000, 0xffff_ffff, 0xffff_ffff);
+    try std.testing.expect(prefetcher.ready_end - prefetcher.ready_start <= 16);
+    // Leaving the cartridge window resets instead of carrying stale slots.
+    prefetcher.advance(0xffff_fffe, 0xffff_ffff, 0);
+    try std.testing.expectEqual(@as(u32, 0), prefetcher.ready_start);
 }
 
 test "prefetch stays off until WAITCNT enables it" {

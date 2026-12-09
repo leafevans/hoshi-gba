@@ -118,7 +118,8 @@ pub const Bus = struct {
                 const wrapped = offset & (self.rom.len - 1);
                 return std.mem.readInt(T, self.rom[wrapped..][0..@sizeOf(T)], .little);
             }
-            return error.UnmappedAddress;
+            // Past the image hardware drives open bus, it never faults.
+            return self.openBusRead(T);
         }
         if (aligned >> 24 == 4) {
             var value: T = 0;
@@ -148,7 +149,7 @@ pub const Bus = struct {
             inline for (0..@sizeOf(T)) |i| value |= @as(T, byte) << (i * 8);
             return value;
         }
-        const slice = try self.ramSliceConst(aligned);
+        const slice = self.ramSliceConst(aligned) catch return self.openBusRead(T);
         return std.mem.readInt(T, slice[0..@sizeOf(T)], .little);
     }
 
@@ -298,7 +299,7 @@ pub const Bus = struct {
                             }
                         },
                         10 => self.dma.writeControl(idx, @truncate(value)),
-                        else => return error.UnmappedAddress,
+                        else => {},
                     }
                     return;
                 },
@@ -402,7 +403,8 @@ pub const Bus = struct {
             }
         }
 
-        const slice = try self.ramSlice(aligned);
+        // Unmapped space ignores the store; hardware does not fault.
+        const slice = self.ramSlice(aligned) catch return;
         std.mem.writeInt(T, slice[0..@sizeOf(T)], value, .little);
     }
 
@@ -469,6 +471,16 @@ pub const Bus = struct {
             // These holes read as zero instead of open bus.
             0x0400_0136, 0x0400_0142, 0x0400_015a, 0x0400_0206, 0x0400_0302 => 0,
             // Unimplemented I/O reads as open bus, like hardware.
+            else => self.open_bus,
+        };
+    }
+
+    /// Read with no memory behind the address: hardware repeats what the
+    /// 16-bit bus last carried. Writes to the same space are ignored.
+    fn openBusRead(self: *const Bus, comptime T: type) T {
+        return switch (T) {
+            u32 => (@as(u32, self.open_bus) << 16) | self.open_bus,
+            u8 => @truncate(self.open_bus),
             else => self.open_bus,
         };
     }
@@ -591,6 +603,15 @@ test "ROM writes are ignored and the BIOS region reads as open bus" {
     try std.testing.expectEqual(@as(u16, 0), try bus.read(u16, 0x0000_3ff8));
     try bus.write(u32, 0x0000_3ff8, 0x1111_2222);
     try std.testing.expectEqual(@as(u16, 0), try bus.read(u16, 0x0000_3ff8));
+}
+
+test "unmapped space reads as open bus and ignores writes" {
+    var bus: Bus = .{ .rom = &.{} };
+    // 0x1000_0000 and above has no memory behind it; hardware does not fault.
+    try std.testing.expectEqual(@as(u32, 0), try bus.read(u32, 0x1000_0000));
+    try std.testing.expectEqual(@as(u16, 0), try bus.read(u16, 0x1000_0000));
+    try bus.write(u32, 0x1000_0000, 0x1234_5678);
+    try std.testing.expectEqual(@as(u32, 0), try bus.read(u32, 0x1000_0000));
 }
 
 test "sound registers keep their writable bits" {

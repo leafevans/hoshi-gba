@@ -6,6 +6,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ### Added
 
+- Unmapped memory now reads as open bus and ignores writes instead of faulting the guest, which the misc-edge section exercises at 0x1000_0000 and above.
+- The prefetch buffer saturates its window arithmetic, so the timing section's extreme WAITCNT and program-counter values no longer overflow the core.
 - System-neutral core interface: `Machine`/`System` in `src/machine.zig`, `hoshi_create_system`, and `hoshi_frame_width`/`hoshi_frame_height` let hosts size their buffers from the machine. The Android shell now reads the frame dimensions instead of assuming 240x160; GB (1) and GBC (2) are reserved and rejected until their cores exist.
 - Zig emulator core with ARM and Thumb interpretation, banked CPU modes, keypad input, and Mode 3 output.
 - Reproducible Mode 3 test ROMs with deterministic replay tests.

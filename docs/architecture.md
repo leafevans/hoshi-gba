@@ -232,6 +232,14 @@ headless harness; `tools/run_suite.ps1` boots a section and reports its score:
 | Timer IRQ | 84/90 |
 | DMA | 1244/1244 |
 | Memory | 1484/1552 |
+| Video | 0 failures |
+| Shifter | 0 failures |
+| Carry | 0 failures |
+| Multiply long | 20 failures |
+| Misc edge | 11 failures |
+| SIO read | 69 failures |
+| SIO timing | 4 failures |
+| Timing | 779 failures |
 
 The math cases check the exact registers and flags after `ArcTan`, `ArcTan2`,
 `Sqrt`, `Div`, and `DivArm`. The memory score has an environmental ceiling: 102

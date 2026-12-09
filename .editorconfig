@@ -18,6 +18,14 @@ indent_size = 4
 indent_style = space
 indent_size = 2
 
+[*.{kt,kts}]
+indent_style = space
+indent_size = 4
+
+[*.{json,gradle}]
+indent_style = space
+indent_size = 2
+
 [*.ps1]
 indent_style = space
 indent_size = 4
