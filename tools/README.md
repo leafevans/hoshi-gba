@@ -36,7 +36,7 @@ per suite, A to start, then 300 idle frames:
 
 | Suite | Result |
 | --- | --- |
-| Memory | 1384/1552 pass |
+| Memory | 1460/1552 pass |
 | DMA | 928/1244 pass |
 | Timer count-up | 28/936 pass |
 | Timer IRQ | 65/90 pass |

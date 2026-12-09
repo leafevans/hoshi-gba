@@ -94,7 +94,9 @@ pub const Bus = struct {
             return 0;
         }
         if (isSram(address)) {
-            const byte = self.sram[address & 0x7fff];
+            // The 8-bit save bus returns the byte at the aligned address,
+            // replicated across the requested width.
+            const byte = self.sram[aligned & 0x7fff];
             var value: T = 0;
             inline for (0..@sizeOf(T)) |i| value |= @as(T, byte) << (i * 8);
             return value;
@@ -458,6 +460,15 @@ test "an out-of-range BIOS read does not fault or wrap" {
     try std.testing.expectEqual(@as(u32, 0), try bus.read(u32, 0x0000_3ffe));
 }
 
+test "SRAM reads replicate the byte at the aligned address" {
+    var bus: Bus = .{ .rom = &.{} };
+    try bus.write(u8, 0x0e00_0000, 'G');
+    try bus.write(u8, 0x0e00_0002, 'm');
+    try std.testing.expectEqual(@as(u32, 0x4747_4747), try bus.read(u32, 0x0e00_0002));
+    // A halfword read only clears bit 0, so it selects the byte at offset 2.
+    try std.testing.expectEqual(@as(u16, 0x6d6d), try bus.read(u16, 0x0e00_0002));
+}
+
 test "a loaded BIOS image supplies the BIOS region" {
     var bios: [0x4000]u8 = @splat(0x9a);
     bios[0x100] = 0x12;
@@ -545,7 +556,8 @@ test "cartridge SRAM mirrors an erased 32 KiB byte bus" {
     try bus.write(u16, base + 1, 0x1234);
     try std.testing.expectEqual(@as(u8, 0x12), try bus.read(u8, base + 1));
     try std.testing.expectEqual(@as(u8, 0xff), try bus.read(u8, base + 2));
-    try std.testing.expectEqual(@as(u32, 0xaaaa_aaaa), try bus.read(u32, base + 3));
+    // Reads align down before selecting the SRAM byte.
+    try std.testing.expectEqual(@as(u32, 0x4444_4444), try bus.read(u32, base + 3));
     try bus.write(u8, base + 0x8000, 0x57);
     try std.testing.expectEqual(@as(u8, 0x57), try bus.read(u8, base));
 }
