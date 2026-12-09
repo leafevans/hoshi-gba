@@ -1,6 +1,7 @@
 //! ARM7TDMI interpreter supporting ARM and Thumb instruction sets, banked modes,
 //! and GBA hardware alignment/shifter edge cases.
 const std = @import("std");
+const arm_mul = @import("arm_mul.zig");
 const bus_mod = @import("bus.zig");
 const bios_mod = @import("bios.zig");
 const Bus = bus_mod.Bus;
@@ -680,10 +681,18 @@ pub const Cpu = struct {
         const rm: u4 = @truncate(word);
         if (rd == 15) return error.UnsupportedInstruction;
 
-        var res = self.armReg(rm, 8) *% self.armReg(rs, 8);
-        if (accumulate) res +%= self.armReg(rn, 8);
-        self.regs[rd] = res;
-        if (set_flags) self.setNz(res);
+        const rm_val = self.armReg(rm, 8);
+        const rs_val = self.armReg(rs, 8);
+        const product = if (accumulate)
+            arm_mul.mla(rm_val, rs_val, self.armReg(rn, 8))
+        else
+            arm_mul.mul(rm_val, rs_val);
+        self.regs[rd] = @truncate(product.value);
+        if (set_flags) {
+            self.setNz(self.regs[rd]);
+            // Hardware leaves the shifter's carry-out in C after a multiply.
+            self.setFlag(flag_c, product.carry);
+        }
         self.regs[15] +%= 4;
         return if (accumulate) 3 else 2;
     }
@@ -700,21 +709,25 @@ pub const Cpu = struct {
 
         const m_val = self.armReg(rm, 8);
         const s_val = self.armReg(rs, 8);
-        var res: u64 = if (signed) blk: {
-            const p: i64 = @as(i64, @as(i32, @bitCast(m_val))) * @as(i64, @as(i32, @bitCast(s_val)));
-            break :blk @bitCast(p);
-        } else @as(u64, m_val) * @as(u64, s_val);
+        const acc_lo = self.regs[rd_lo];
+        const acc_hi = self.regs[rd_hi];
+        const product = if (accumulate)
+            (if (signed)
+                arm_mul.smlal(acc_lo, acc_hi, m_val, s_val)
+            else
+                arm_mul.umlal(acc_lo, acc_hi, m_val, s_val))
+        else if (signed)
+            arm_mul.smull(m_val, s_val)
+        else
+            arm_mul.umull(m_val, s_val);
 
-        if (accumulate) {
-            const acc: u64 = (@as(u64, self.regs[rd_hi]) << 32) | self.regs[rd_lo];
-            res +%= acc;
-        }
-
-        self.regs[rd_lo] = @truncate(res);
-        self.regs[rd_hi] = @truncate(res >> 32);
+        self.regs[rd_lo] = @truncate(product.value);
+        self.regs[rd_hi] = @truncate(product.value >> 32);
         if (set_flags) {
-            self.setFlag(flag_n, res >> 63 != 0);
-            self.setFlag(flag_z, res == 0);
+            self.setFlag(flag_n, product.value >> 63 != 0);
+            self.setFlag(flag_z, product.value == 0);
+            // The long multiply leaves the multiplier's carry-out in C.
+            self.setFlag(flag_c, product.carry);
         }
         self.regs[15] +%= 4;
         return if (accumulate) 4 else 3;
