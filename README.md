@@ -116,6 +116,7 @@ notes and remaining gaps live in the
 ## Docs
 
 - [Architecture](docs/architecture.md)
+- [Timing model](docs/timing-model.md)
 - [Contributing](CONTRIBUTING.md)
 - [Changelog](CHANGELOG.md)
 - [License](LICENSE)

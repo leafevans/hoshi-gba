@@ -198,6 +198,23 @@ test "HBlank DMA completes before the next guest instruction" {
     try std.testing.expectEqual(@as(u32, 0x1234_5678), emu.cpu.regs[0]);
 }
 
+test "timer reads see the cycles retired before the read" {
+    var rom: [0xc0]u8 = @splat(0);
+    // ldr r0, =0x04000100; ldr r1, =0x00800000; str r1, [r0]; nop;
+    // ldrh r2, [r0]; b .
+    const code = [_]u32{
+        0xe59f0010, 0xe59f1010, 0xe5801000, 0xe1a00000,
+        0xe1d020b0, 0xeafffffe, 0x04000100, 0x00800000,
+    };
+    for (code, 0..) |word, i| std.mem.writeInt(u32, rom[i * 4 ..][0..4], word, .little);
+    const emu = try std.testing.allocator.create(Emulator);
+    defer std.testing.allocator.destroy(emu);
+    try emu.init(&rom);
+    try emu.runFrame();
+    // The timer starts on the store and must have counted by the read.
+    try std.testing.expect(emu.cpu.regs[2] >= 2);
+}
+
 test "HBlank DMA IRQ is taken at the next guest instruction boundary" {
     const emu = try std.testing.allocator.create(Emulator);
     defer std.testing.allocator.destroy(emu);

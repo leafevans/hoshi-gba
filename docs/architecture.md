@@ -110,6 +110,9 @@ the cartridge IRQ vector at `0x08000040` when it is zero.
 
 ## Timing model
 
+See [timing-model.md](timing-model.md) for how the suite measures instruction
+costs and the remaining gaps in the cycle model.
+
 Instruction costs are charged per instruction, not per bus cycle. The memory
 controller is programmed through WAITCNT and applied per access, using the region
 tables in [`src/core/waitstates.zig`](../src/core/waitstates.zig):
