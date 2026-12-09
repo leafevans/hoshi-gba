@@ -188,7 +188,7 @@ test "HBlank DMA completes before the next guest instruction" {
     const emu = try std.testing.allocator.create(Emulator);
     defer std.testing.allocator.destroy(emu);
     try emu.init(&rom);
-    emu.video.cycle = 959;
+    emu.video.cycle = video_mod.hblank_start - 1;
     emu.cpu.regs[1] = 0x0300_0000;
     try emu.bus.write(u32, 0x0200_0000, 0x1234_5678);
     try emu.bus.write(u32, 0x0400_00d4, 0x0200_0000);
@@ -217,7 +217,7 @@ test "HBlank DMA IRQ is taken at the next guest instruction boundary" {
     try emu.bus.write(u16, 0x0400_0200, 1 << 11); // IE: DMA3
     try emu.bus.write(u16, 0x0400_0208, 1); // IME
 
-    emu.video.cycle = 959;
+    emu.video.cycle = video_mod.hblank_start - 1;
     try emu.runFrame();
 
     try std.testing.expectEqual(@as(u32, 1), emu.cpu.regs[5]);
@@ -240,7 +240,7 @@ test "A masked HBlank DMA IRQ keeps its flag and does not interrupt" {
     try emu.bus.write(u16, 0x0400_0200, 1 << 11);
     try emu.bus.write(u16, 0x0400_0208, 0); // IME off
 
-    emu.video.cycle = 959;
+    emu.video.cycle = video_mod.hblank_start - 1;
     try emu.runFrame();
 
     try std.testing.expectEqual(@as(u32, 0), emu.cpu.regs[5]);

@@ -6,7 +6,9 @@ pub const screen_width = 240;
 pub const screen_height = 160;
 pub const Frame = [screen_width * screen_height]u16;
 pub const cycles_per_line = 1232;
-const hblank_start = 960;
+/// Drawing lasts 1008 cycles (240 pixels plus the PPU's pipeline delay), then
+/// HBlank holds the remaining 224 cycles of the 1232-cycle line.
+pub const hblank_start = 1008;
 pub const lines_per_frame = 228;
 pub const cycles_per_frame = cycles_per_line * lines_per_frame;
 
@@ -475,7 +477,7 @@ test "HBlank DMA runs once per visible line and reloads its destination" {
     try bus.write(u32, 0x0400_00d8, 0x0300_0000);
     try bus.write(u32, 0x0400_00dc, 0xa260_0001);
 
-    var video: Video = .{ .cycle = 158 * cycles_per_line + 959 };
+    var video: Video = .{ .cycle = 158 * cycles_per_line + hblank_start - 1 };
     bus.vcount = 158;
     _ = video.advance(&bus, 1);
     _ = try bus.dma.runPending(&bus);
