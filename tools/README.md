@@ -51,6 +51,17 @@ The baseline table below was measured with the same navigation:
 | Timer count-up | 534/936 pass |
 | Timer IRQ | 84/90 pass |
 | I/O read | 130/130 pass |
+| Video | 0 failures |
+| Shifter | 0 failures |
+| Carry | 0 failures |
+| Multiply long | 20 failures (long-multiply C flag) |
+| Misc edge | 11 failures |
+| SIO read | 69 failures |
+| SIO timing | 4 failures |
+| Timing | 779 failures |
+
+The sections without a fixed score keep running until their counters settle, so
+they are reported as failure counts.
 
 Cartridge and save-bus wait states are modeled from WAITCNT, so ROM code now runs
 at hardware speed; the remaining timer failures are interrupt scheduling at
