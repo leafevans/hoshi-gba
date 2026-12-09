@@ -118,10 +118,43 @@ pub const Prefetcher = struct {
     /// window costs no wait.
     ready_start: u32 = 0,
     ready_end: u32 = 0,
+    /// Cartridge address up to which sequential loads have been prefetched,
+    /// used by the data-access stall below.
+    last_prefetched_pc: u32 = 0,
 
     pub fn reset(self: *Prefetcher) void {
         self.ready_start = 0;
         self.ready_end = 0;
+        self.last_prefetched_pc = 0;
+    }
+
+    /// Adjust a data access's wait while the cartridge prefetches. The
+    /// cartridge only hides sequential loads, so the access pays the
+    /// non-sequential cost minus what the buffer covered.
+    /// `seq16`/`nonseq16` are the executing code region's 16-bit wait cycles.
+    pub fn stallData(self: *Prefetcher, pc: u32, wait: u32, seq16: u32, nonseq16: u32) i32 {
+        if (!self.enabled) return @intCast(wait);
+        const dist = self.last_prefetched_pc -% pc;
+        var previous_loads: i32 = 0;
+        var max_loads: i32 = 8;
+        if (dist < 16) {
+            previous_loads = @intCast(dist >> 1);
+            max_loads -= previous_loads;
+        }
+        const s: i32 = @intCast(seq16);
+        var stall: i32 = s + 1;
+        var loads: i32 = 1;
+        const target: i32 = @intCast(wait);
+        while (stall < target and loads < max_loads) {
+            stall += s;
+            loads += 1;
+        }
+        self.last_prefetched_pc = pc +% (@as(u32, @intCast(loads + previous_loads - 1)) * 2);
+        var result = target;
+        if (stall > result) result = stall;
+        result -= @as(i32, @intCast(nonseq16)) - s;
+        result -= stall;
+        return result;
     }
 
     /// Wait cycles for fetching `bytes` at `pc`, given the region's sequential
@@ -157,6 +190,19 @@ pub const Prefetcher = struct {
         return address >> 24 >= 0x08 and address >> 24 <= 0x0d;
     }
 };
+
+test "the prefetch stall refunds the sequential part a data access covered" {
+    var prefetcher = Prefetcher{ .enabled = true };
+    // A 32-bit cartridge read at WAITCNT 0: nine wait cycles, with sequential
+    // and non-sequential 16-bit cycles of two and four.
+    try std.testing.expectEqual(@as(i32, -2), prefetcher.stallData(0x0800_0000, 9, 2, 4));
+    try std.testing.expectEqual(@as(u32, 0x0800_0006), prefetcher.last_prefetched_pc);
+}
+
+test "the prefetch stall leaves the wait alone when disabled" {
+    var prefetcher: Prefetcher = .{};
+    try std.testing.expectEqual(@as(i32, 9), prefetcher.stallData(0x0800_0000, 9, 2, 4));
+}
 
 test "prefetch serves sequential ROM fetches from the buffer" {
     var prefetcher = Prefetcher{ .enabled = true };

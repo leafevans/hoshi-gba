@@ -269,9 +269,24 @@ pub const Cpu = struct {
 
     /// Extra cycles a data access by the current instruction costs on top of
     /// its base timing: the target region's non-sequential wait plus the code
-    /// region's non-sequential/sequential difference.
+    /// region's non-sequential/sequential difference. While executing from the
+    /// cartridge with prefetch enabled, the buffer hides the sequential part.
     fn dataWait(self: *Cpu, bus: *Bus, address: u32, wide: bool) u32 {
-        return bus.waitstates.data(self.fetch_addr, address, wide);
+        const wait = bus.waitstates.data(self.fetch_addr, address, wide);
+        if (bus.waitstates.prefetch and isCartridgeRom(self.fetch_addr)) {
+            const adjusted = bus.prefetch.stallData(
+                self.fetch_addr,
+                wait,
+                bus.waitstates.seq(self.fetch_addr, false),
+                bus.waitstates.nonseq(self.fetch_addr, false),
+            );
+            return if (adjusted > 0) @intCast(adjusted) else 0;
+        }
+        return wait;
+    }
+
+    fn isCartridgeRom(address: u32) bool {
+        return address >> 24 >= 0x08 and address >> 24 <= 0x0d;
     }
 
     /// Refill cost of a branch to `target`.
