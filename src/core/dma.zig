@@ -142,3 +142,20 @@ pub const Dma = struct {
         return result;
     }
 };
+
+test "halfword transfer with fixed addresses leaves the upper half" {
+    const std = @import("std");
+    const bus_mod = @import("bus.zig");
+    var bus: bus_mod.Bus = .{ .rom = &.{} };
+    // Both addresses are fixed (control bits 5-8 select "no change"), so every
+    // halfword lands in the same slot and the upper half keeps its value.
+    try bus.write(u32, 0x0300_000c, 0xcb0e_babe);
+    try bus.write(u32, 0x0300_010c, 0xcb1e_bace);
+    try bus.write(u32, 0x0400_00b0, 0x0300_000c); // SAD
+    try bus.write(u32, 0x0400_00b4, 0x0300_010c); // DAD
+    try bus.write(u32, 0x0400_00b8, 0x8140_0004); // four halfwords
+    try std.testing.expectEqual(@as(u32, 4), bus.dma.channels[0].internal_count);
+    _ = try bus.dma.runPending(&bus);
+    try std.testing.expectEqual(@as(u16, 0xbabe), try bus.read(u16, 0x0300_010c));
+    try std.testing.expectEqual(@as(u16, 0xcb1e), try bus.read(u16, 0x0300_010e));
+}
