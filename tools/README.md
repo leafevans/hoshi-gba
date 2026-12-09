@@ -21,7 +21,9 @@ guest fault, which reports the frame, guest PC, instruction, and address. Reachi
 the frame limit only proves no fault was reported; it does not prove the ROM
 reached its menu or passed a case.
 
-`--trace-timer` prints the timer and interrupt state when it changes, and
+`--bios <image> <rom> <out> <keys...>` loads a local BIOS image for suite runs;
+BIOS images are never committed. `--trace-timer` prints the timer and interrupt
+state when it changes, and
 `--trace-pc` prints the PC after each frame. Both take the same key sequence as
 the frame dump and are the quickest way to localise a hang or a timing mismatch.
 
@@ -41,6 +43,10 @@ per suite, A to start, then 300 idle frames:
 | I/O read | 130/130 pass |
 
 The remaining failures are timer accuracy and unimplemented I/O, not startup.
+The memory score has an environmental ceiling: 102 results read BIOS contents,
+so they only pass when a real BIOS image is supplied (for example with
+`--bios <gba_bios.bin>`), and 44 more bake in the data layout of the ROM the
+suite was built with. Everything else in that suite passes.
 The one memory case still failing, ROM out-of-bounds load, bakes the data layout
 of the ROM it was built with into its expected values; rebuilding the suite with
 a different toolchain moves that data and makes the case fail even when the

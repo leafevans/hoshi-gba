@@ -18,6 +18,8 @@ fn dma_control_mask(index: u2) u16 {
     return if (index == 3) 0xffe0 else 0xf7e0;
 }
 pub const Bus = struct {
+    /// Optional BIOS image (16 KiB). Empty means the region reads as open bus.
+    bios: []const u8 = &.{},
     rom: []const u8,
     ewram: [0x40000]u8 = @splat(0),
     iwram: [0x8000]u8 = @splat(0),
@@ -80,9 +82,14 @@ pub const Bus = struct {
             }
             return value;
         }
-        // No BIOS image is loaded; the BIOS and unmapped regions read as open
-        // bus instead of failing the guest.
-        if (aligned >> 24 <= 1) return 0;
+        // The BIOS and unmapped regions read as open bus when no image is
+        // loaded, and never fault the guest either way.
+        if (aligned >> 24 <= 1) {
+            if (self.bios.len != 0 and aligned + @sizeOf(T) <= self.bios.len) {
+                return std.mem.readInt(T, self.bios[aligned..][0..@sizeOf(T)], .little);
+            }
+            return 0;
+        }
         if (isSram(address)) {
             const byte = self.sram[address & 0x7fff];
             var value: T = 0;
@@ -427,6 +434,16 @@ test "BG control and scroll registers accept halfword, byte, and word writes" {
     try std.testing.expectEqual(@as(u16, 0), bus.bgvofs[1]);
     // Scrolling is write-only, so reading it returns open bus.
     try std.testing.expectEqual(@as(u16, 0), try bus.read(u16, 0x0400_0014));
+}
+
+test "a loaded BIOS image supplies the BIOS region" {
+    var bios: [0x4000]u8 = @splat(0x9a);
+    bios[0x100] = 0x12;
+    bios[0x101] = 0x34;
+    var bus: Bus = .{ .rom = &.{}, .bios = &bios };
+    try std.testing.expectEqual(@as(u16, 0x3412), try bus.read(u16, 0x0000_0100));
+    // Past the image the region still reads as open bus.
+    try std.testing.expectEqual(@as(u16, 0), try bus.read(u16, 0x0000_8000));
 }
 
 test "ROM writes are ignored and the BIOS region reads as open bus" {

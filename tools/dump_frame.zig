@@ -8,13 +8,19 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print(
             \\Usage: hoshi_dump_frame <rom.gba> <output.rgb555> <key-mask>...
             \\       hoshi_dump_frame --probe <rom.gba> <frame-count>
+            \\       hoshi_dump_frame --bios <gba_bios.bin> <rom.gba> <out.rgb555> <key-mask>...
             \\
         , .{});
         return;
     }
+    if (std.mem.eql(u8, args[1], "--bios")) {
+        // --bios <image> <rom> <output> <key-mask>...
+        if (args.len < 5) return error.InvalidArguments;
+        return dumpFrame(init, args[3], args[4], args[5..], args[2]);
+    }
     if (std.mem.eql(u8, args[1], "--sram")) {
         if (args.len < 4) return error.InvalidArguments;
-        const emu = try loadRom(init, args[2]);
+        const emu = try loadRom(init, args[2], null);
         for (args[4..], 1..) |input, number| {
             const keys = try std.fmt.parseInt(u10, input, 0);
             try runFrame(emu, number, keys);
@@ -24,7 +30,7 @@ pub fn main(init: std.process.Init) !void {
     }
     if (std.mem.eql(u8, args[1], "--trace-pc")) {
         if (args.len < 3) return error.InvalidArguments;
-        const emu = try loadRom(init, args[2]);
+        const emu = try loadRom(init, args[2], null);
         for (args[3..], 1..) |input, number| {
             emu.setKeys(try std.fmt.parseInt(u10, input, 0));
             emu.runToVBlank() catch |err| {
@@ -49,7 +55,7 @@ pub fn main(init: std.process.Init) !void {
     }
     if (std.mem.eql(u8, args[1], "--trace-timer")) {
         if (args.len < 3) return error.InvalidArguments;
-        const emu = try loadRom(init, args[2]);
+        const emu = try loadRom(init, args[2], null);
         gba.instruction_hook = traceTimer;
         for (args[3..], 1..) |input, number| {
             emu.setKeys(try std.fmt.parseInt(u10, input, 0));
@@ -64,20 +70,23 @@ pub fn main(init: std.process.Init) !void {
         if (args.len != 4) return error.InvalidArguments;
         const frames = try std.fmt.parseInt(u32, args[3], 10);
         if (frames == 0) return error.InvalidArguments;
-        const emu = try loadRom(init, args[2]);
+        const emu = try loadRom(init, args[2], null);
         for (0..frames) |i| try runFrame(emu, i + 1, 0);
         std.debug.print("completed {d} frame(s); guest pc=0x{x:0>8}; test results not evaluated\n", .{ frames, emu.cpu.regs[15] });
         return;
     }
     if (args.len < 4) return error.InvalidArguments;
-    return dumpFrame(init, args[1], args[2], args[3..]);
+    return dumpFrame(init, args[1], args[2], args[3..], null);
 }
 
-fn loadRom(init: std.process.Init, rom_path: []const u8) !*gba.Emulator {
+fn loadRom(init: std.process.Init, rom_path: []const u8, bios_path: ?[]const u8) !*gba.Emulator {
     const allocator = init.arena.allocator();
     const rom = try std.Io.Dir.cwd().readFileAlloc(init.io, rom_path, allocator, .limited(gba.max_rom_size + 1));
     const emu = try allocator.create(gba.Emulator);
     try emu.init(rom);
+    if (bios_path) |path| {
+        emu.bus.bios = try std.Io.Dir.cwd().readFileAlloc(init.io, path, allocator, .limited(0x4000 + 1));
+    }
     return emu;
 }
 
@@ -110,8 +119,14 @@ fn runFrame(emu: *gba.Emulator, number: usize, keys: u10) !void {
     };
 }
 
-fn dumpFrame(init: std.process.Init, rom_path: []const u8, output: []const u8, inputs: []const []const u8) !void {
-    const emu = try loadRom(init, rom_path);
+fn dumpFrame(
+    init: std.process.Init,
+    rom_path: []const u8,
+    output: []const u8,
+    inputs: []const []const u8,
+    bios_path: ?[]const u8,
+) !void {
+    const emu = try loadRom(init, rom_path, bios_path);
     for (inputs, 1..) |input, number| {
         try runFrame(emu, number, try std.fmt.parseInt(u10, input, 0));
     }
