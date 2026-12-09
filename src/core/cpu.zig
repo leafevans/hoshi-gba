@@ -2,6 +2,7 @@
 //! and GBA hardware alignment/shifter edge cases.
 const std = @import("std");
 const bus_mod = @import("bus.zig");
+const bios_mod = @import("bios.zig");
 const Bus = bus_mod.Bus;
 
 pub const Error = bus_mod.Error || error{UnsupportedInstruction};
@@ -945,6 +946,31 @@ pub const Cpu = struct {
         return try self.callBiosSwi(bus, comment, 2);
     }
 
+    /// SWI 0x00. This core does not execute the BIOS boot code, so the reset
+    /// clears the CPU and restarts at the cartridge entry point instead of the
+    /// BIOS reset vector.
+    fn softReset(self: *Cpu, bus: *Bus) void {
+        bus.ie = 0;
+        bus.irq_flags = 0;
+        bus.ime = 0;
+        bus.dma = .{};
+        bus.timers = .{};
+        self.regs = @splat(0);
+        self.banked_sp = @splat(0);
+        self.banked_lr = @splat(0);
+        self.banked_spsr = @splat(0);
+        self.banked_r8_r12_usr = @splat(0);
+        self.banked_r8_r12_fiq = @splat(0);
+        self.spsr = 0;
+        self.cpsr = @backingInt(Mode.system);
+        self.regs[13] = 0x0300_7f00;
+        self.regs[15] = bus_mod.rom_base;
+        self.intr_waiting = false;
+        self.irq_armed = false;
+        self.irq_latency = 0;
+        self.step_was_busy = false;
+    }
+
     fn callBiosSwi(self: *Cpu, bus: *Bus, comment: u8, insn_size: u32) Error!u32 {
         switch (comment) {
             0x05 => { // VBlankIntrWait = IntrWait(1, 1)
@@ -965,17 +991,119 @@ pub const Cpu = struct {
                 const wait: u16 = @truncate(self.regs[1]);
                 return try self.biosIntrWait(bus, discard, wait, insn_size);
             },
-            0x06 => { // Div
-                const num: i32 = @bitCast(self.regs[0]);
-                const den: i32 = @bitCast(self.regs[1]);
-                if (den == 0) return error.UnsupportedInstruction;
-                const q = @divTrunc(num, den);
-                const r = @rem(num, den);
-                self.regs[0] = @bitCast(q);
-                self.regs[1] = @bitCast(r);
-                self.regs[3] = @intCast(@abs(q));
+            0x00 => { // SoftReset
+                self.softReset(bus);
+                return 3;
+            },
+            0x01 => { // RegisterRamReset
+                try bios_mod.registerRamReset(bus, @truncate(self.regs[0]));
                 self.regs[15] +%= insn_size;
-                return 10;
+                return 3;
+            },
+            0x02, 0x03 => { // Halt / Stop
+                // Halt wakes on an enabled source even when IME is clear.
+                if (bus.ie & bus.irq_flags == 0) return 3;
+                self.regs[15] +%= insn_size;
+                return 3;
+            },
+            0x06, 0x07 => { // Div / DivArm
+                const num: i32 = if (comment == 0x07) @bitCast(self.regs[1]) else @bitCast(self.regs[0]);
+                const den: i32 = if (comment == 0x07) @bitCast(self.regs[0]) else @bitCast(self.regs[1]);
+                const result = bios_mod.div(num, den);
+                self.regs[0] = @bitCast(result.quot);
+                self.regs[1] = @bitCast(result.rem);
+                self.regs[3] = result.magnitude;
+                self.regs[15] +%= insn_size;
+                return result.cycles;
+            },
+            0x08 => { // Sqrt
+                const result = bios_mod.sqrt(self.regs[0]);
+                self.regs[0] = result.value;
+                self.regs[15] +%= insn_size;
+                return result.cycles;
+            },
+            0x09 => { // ArcTan
+                const result = bios_mod.arcTan(@bitCast(self.regs[0]));
+                self.regs[0] = @as(u32, @bitCast(@as(i32, result.value)));
+                self.regs[1] = @bitCast(result.r1);
+                self.regs[3] = @bitCast(result.r3);
+                self.regs[15] +%= insn_size;
+                return result.cycles;
+            },
+            0x0a => { // ArcTan2
+                const result = bios_mod.arcTan2(@bitCast(self.regs[0]), @bitCast(self.regs[1]));
+                self.regs[0] = result.value;
+                if (result.r1) |intermediate| self.regs[1] = @bitCast(intermediate);
+                self.regs[3] = 0x170;
+                self.regs[15] +%= insn_size;
+                return result.cycles;
+            },
+            0x0d => { // GetBiosChecksum
+                self.regs[0] = 0xbaae_187f;
+                self.regs[1] = 1;
+                self.regs[3] = 0x4000;
+                self.regs[15] +%= insn_size;
+                return 3;
+            },
+            0x0e => { // BgAffineSet
+                try bios_mod.bgAffineSet(bus, self.regs[0], self.regs[1], self.regs[2]);
+                self.regs[15] +%= insn_size;
+                return 3;
+            },
+            0x0f => { // ObjAffineSet
+                try bios_mod.objAffineSet(bus, self.regs[0], self.regs[1], self.regs[2], self.regs[3]);
+                self.regs[15] +%= insn_size;
+                return 3;
+            },
+            0x10 => { // BitUnPack
+                const cursor = try bios_mod.bitUnPack(bus, self.regs[0], self.regs[1], self.regs[2]);
+                self.regs[0] = cursor.source;
+                self.regs[1] = cursor.dest;
+                self.regs[15] +%= insn_size;
+                return 3;
+            },
+            0x11, 0x12 => { // LZ77UnCompWram / LZ77UnCompVram
+                const cursor = try bios_mod.lz77(bus, self.regs[0], self.regs[1], comment == 0x12);
+                self.regs[0] = cursor.source;
+                self.regs[1] = cursor.dest;
+                self.regs[15] +%= insn_size;
+                return 3;
+            },
+            0x13 => { // HuffUnComp
+                const cursor = try bios_mod.huffman(bus, self.regs[0], self.regs[1]);
+                self.regs[0] = cursor.source;
+                self.regs[1] = cursor.dest;
+                self.regs[15] +%= insn_size;
+                return 3;
+            },
+            0x14, 0x15 => { // RLUnCompWram / RLUnCompVram
+                const cursor = try bios_mod.rle(bus, self.regs[0], self.regs[1], comment == 0x15);
+                self.regs[0] = cursor.source;
+                self.regs[1] = cursor.dest;
+                self.regs[15] +%= insn_size;
+                return 3;
+            },
+            0x16, 0x17, 0x18 => { // Diff8bit/Diff8bitVram/Diff16bit
+                const in_width: u8 = if (comment == 0x18) 2 else 1;
+                const out_width: u8 = if (comment == 0x17) 2 else 1;
+                const cursor = try bios_mod.diffFilter(bus, self.regs[0], self.regs[1], in_width, out_width);
+                self.regs[0] = cursor.source;
+                self.regs[1] = cursor.dest;
+                self.regs[15] +%= insn_size;
+                return 3;
+            },
+            0x19 => { // SoundBias
+                self.regs[15] +%= insn_size;
+                return 3;
+            },
+            0x1a...0x1e, 0x28 => { // Sound driver entry points
+                self.regs[15] +%= insn_size;
+                return 3;
+            },
+            0x1f => { // MidiKey2Freq
+                self.regs[0] = try bios_mod.midiKey2Freq(bus, self.regs[0], self.regs[1], self.regs[2]);
+                self.regs[15] +%= insn_size;
+                return 3;
             },
             else => return error.UnsupportedInstruction,
         }

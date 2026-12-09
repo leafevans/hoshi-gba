@@ -172,12 +172,12 @@ test "Timer ROM observes overflow IF, acknowledges IRQ, and resumes mainline" {
 
 test "unsupported ARM instruction records its address and encoding" {
     var invalid: [0xc0]u8 = @splat(0);
-    invalid[0..4].* = .{ 0, 0, 0, 0xef }; // SWI #0
+    invalid[0..4].* = .{ 0, 0, 0x30, 0xef }; // SWI #0x30, not a BIOS service
     const emu = try std.testing.allocator.create(gba.Emulator);
     defer std.testing.allocator.destroy(emu);
     try emu.init(&invalid);
     try std.testing.expectError(error.UnsupportedInstruction, emu.runFrame());
-    try std.testing.expectEqual(gba.Emulator.Fault{ .pc = 0x0800_0000, .instruction = 0xef00_0000 }, emu.fault.?);
+    try std.testing.expectEqual(gba.Emulator.Fault{ .pc = 0x0800_0000, .instruction = 0xef30_0000 }, emu.fault.?);
 }
 
 test "C/Thumb Mode 3 ROM runs stack calls, moves block, and changes color" {

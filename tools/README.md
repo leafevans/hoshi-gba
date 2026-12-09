@@ -36,6 +36,7 @@ per suite, A to start, then 300 idle frames:
 
 | Suite | Result |
 | --- | --- |
+| BIOS math | 615/615 pass |
 | Memory | 1484/1552 pass |
 | DMA | 1116/1244 pass |
 | Timer count-up | 388/936 pass |
