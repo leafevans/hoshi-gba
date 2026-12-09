@@ -6,6 +6,9 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ### Added
 
+- ARM multiplies now model the ARM7TDMI's Booth multiplier and leave its carry-out in C, matching hardware; the multiply-long section passes every case (was 20 failures). Ported from the MIT-licensed reverse-engineering reference in `src/core/arm_mul.zig`.
+- HBlank starts at cycle 1008 of the 1232-cycle line (the PPU pipeline delays the flag from the end of drawing), which the misc-edge flip timings are measured against.
+- DMA transfer counts written while a channel is enabled are latched: the running transfer keeps its count and the new value applies at the reload, which the misc-edge DMA count latching case checks.
 - Serial I/O: normal 8/32-bit, multi-player, UART, GPIO, and JOY bus registers now follow their mode-dependent read masks, data registers are writable only where hardware allows it, and a normal-mode transfer completes after its bit clocks and raises the serial interrupt. The SIO read section passes every case; the four SIO timing cases differ by a constant halt-wake latency rather than transfer length.
 - Unmapped memory now reads as open bus and ignores writes instead of faulting the guest, which the misc-edge section exercises at 0x1000_0000 and above.
 - The prefetch buffer saturates its window arithmetic, so the timing section's extreme WAITCNT and program-counter values no longer overflow the core.

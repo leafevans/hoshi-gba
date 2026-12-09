@@ -100,8 +100,8 @@ calls describe, copy out, and restore the cartridge save device.
 | Video | 0 failures |
 | Shifter | 0 failures |
 | Carry | 0 failures |
-| Multiply long | 20 failures |
-| Misc edge | 11 failures |
+| Multiply long | 0 failures |
+| Misc edge | 8 failures |
 | SIO read | 0 failures |
 | SIO timing | 4 failures |
 | Timing | 779 failures |
