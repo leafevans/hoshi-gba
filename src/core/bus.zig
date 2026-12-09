@@ -58,6 +58,9 @@ pub const Bus = struct {
     ime: u16 = 0,
     dma: dma_mod.Dma = .{},
     timers: timers_mod.Timers = .{},
+    /// A timer register write lands after the store's first cycle, so one
+    /// cycle is charged before the write and the rest after it.
+    timer_write_charge: u32 = 0,
 
     /// The EEPROM owns 0x0D000000 unless a cartridge marker named another
     /// device, which is how a markerless ROM still autodetects.
@@ -264,6 +267,10 @@ pub const Bus = struct {
                     return;
                 },
                 0x0400_0100...0x0400_010e => {
+                    if (self.timer_write_charge == 0) {
+                        self.irq_flags |= self.timers.advance(1);
+                        self.timer_write_charge = 1;
+                    }
                     const idx: u2 = @truncate((aligned - 0x0400_0100) >> 2);
                     const is_control = (aligned & 2) != 0;
                     if (T == u32 and !is_control) {
@@ -378,7 +385,7 @@ pub const Bus = struct {
         self.setDisplayStatus(2, self.vcount == self.dispstat >> 8);
     }
 
-    fn ioRead(self: *const Bus, address: u32) Error!u16 {
+    fn ioRead(self: *Bus, address: u32) Error!u16 {
         return switch (address) {
             0x0400_0000 => self.dispcnt,
             0x0400_0002 => 0,

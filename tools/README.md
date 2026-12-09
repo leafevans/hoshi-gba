@@ -39,8 +39,8 @@ per suite, A to start, then 300 idle frames:
 | BIOS math | 615/615 pass |
 | Memory | 1484/1552 pass |
 | DMA | 1116/1244 pass |
-| Timer count-up | 388/936 pass |
-| Timer IRQ | 65/90 pass |
+| Timer count-up | 534/936 pass |
+| Timer IRQ | 84/90 pass |
 | I/O read | 130/130 pass |
 
 The remaining failures are timer accuracy and unimplemented I/O, not startup.

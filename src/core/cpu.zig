@@ -164,7 +164,12 @@ pub const Cpu = struct {
 
     /// Interrupt entry cost: the fitted value that reproduces the measured
     /// peripheral timing in the regression fixtures (see the suite baselines).
-    const irq_entry_cycles: u32 = 6;
+    /// Interrupt path costs fitted against the timer suites: the pipeline delay
+    /// before the exception is entered, then the BIOS prologue and epilogue the
+    /// HLE stub stands in for.
+    const irq_entry_cycles: u32 = 5;
+    const bios_entry_cycles: u32 = 17;
+    const bios_exit_cycles: u32 = 12;
     /// Instructions the pipeline holds ahead of the one executing; read-only
     /// I/O reports that slot as open bus.
     const prefetch_thumb_bytes: u32 = 4;
@@ -317,7 +322,7 @@ pub const Cpu = struct {
                 self.setFlag(flag_t, thumb);
                 self.regs[15] = handler & (if (thumb) @as(u32, 0xffff_fffe) else 0xffff_fffc);
             }
-            return 8;
+            return bios_entry_cycles;
         }
         // The BIOS dispatcher acknowledges the serviced sources on exit.
         bus.irq_flags &= ~self.bios_irq_ack;
@@ -332,7 +337,7 @@ pub const Cpu = struct {
         const ret_pc = self.regs[14] -% 4;
         self.writeCpsr(self.spsr);
         self.regs[15] = ret_pc;
-        return 8;
+        return bios_exit_cycles;
     }
 
     fn condition(self: *const Cpu, cond: u4) bool {
