@@ -65,6 +65,9 @@ pub const Dma = struct {
         internal_src: u32 = 0,
         internal_dst: u32 = 0,
         internal_count: u32 = 0,
+        /// True while internal_count is the value latched at enable time; a
+        /// count written while the channel runs only applies at the reload.
+        count_latched: bool = false,
         pending: bool = false,
 
         // DMxCNT_H: enable (15), IRQ (14), timing (12-13), 32-bit (10),
@@ -114,6 +117,11 @@ pub const Dma = struct {
         self.channels[index].count = value & mask;
     }
 
+    fn latchedCount(ch: Channel, index: u2) u32 {
+        if (ch.count != 0) return ch.count;
+        return if (index == 3) 0x1_0000 else 0x4000;
+    }
+
     pub fn writeControl(self: *Dma, index: u2, value: u16) void {
         const ch = &self.channels[index];
         const was_enabled = ch.enabled();
@@ -121,25 +129,27 @@ pub const Dma = struct {
         if (!was_enabled and ch.enabled()) {
             ch.internal_src = ch.sad;
             ch.internal_dst = ch.dad;
-            ch.internal_count = if (ch.count == 0)
-                (if (index == 3) @as(u32, 0x1_0000) else 0x4000)
-            else
-                ch.count;
+            ch.internal_count = latchedCount(ch.*, index);
+            ch.count_latched = true;
             if (ch.startTiming() == 0) {
                 ch.pending = true;
             }
         } else if (!ch.enabled()) {
             ch.pending = false;
+            ch.count_latched = false;
         }
     }
 
     pub fn triggerTiming(self: *Dma, timing: u2) void {
         for (&self.channels, 0..) |*ch, idx| {
             if (ch.enabled() and ch.startTiming() == timing) {
-                ch.internal_count = if (ch.count == 0)
-                    (if (idx == 3) @as(u32, 0x1_0000) else 0x4000)
-                else
-                    ch.count;
+                // The first transfer after enabling uses the count latched
+                // then; later transfers reload from the register, which
+                // software may have rewritten while the channel was busy.
+                if (!ch.count_latched) {
+                    ch.internal_count = latchedCount(ch.*, @intCast(idx));
+                    ch.count_latched = true;
+                }
                 ch.pending = true;
             }
         }
@@ -188,10 +198,32 @@ pub const Dma = struct {
             } else if (dst_ctrl == 3) {
                 ch.internal_dst = ch.dad;
             }
+            // The next trigger reloads the count from the register.
+            ch.count_latched = false;
         }
         return result;
     }
 };
+
+test "a count written while enabled applies at the reload" {
+    const std = @import("std");
+    const bus_mod = @import("bus.zig");
+    var bus: bus_mod.Bus = .{ .rom = &.{} };
+    for (0..32) |i| try bus.write(u16, 0x0300_0000 + @as(u32, @intCast(i)) * 2, @intCast(i));
+    try bus.write(u32, 0x0400_00d4, 0x0300_0000); // DMA3 SAD
+    try bus.write(u32, 0x0400_00d8, 0x0300_0100); // DMA3 DAD
+    try bus.write(u16, 0x0400_00dc, 2); // two units at enable time
+    try bus.write(u16, 0x0400_00de, 0x8000 | 0x0200 | 0x1000 | 0x0040); // enable, repeat, VBlank, fixed dest
+    // Software rewrites the count while the channel is on; the first transfer
+    // still uses the latched value and the reload picks up the new one.
+    try bus.write(u16, 0x0400_00dc, 4);
+    bus.dma.triggerTiming(1);
+    _ = try bus.dma.runPending(&bus);
+    try std.testing.expectEqual(@as(u16, 1), try bus.read(u16, 0x0300_0100));
+    bus.dma.triggerTiming(1);
+    _ = try bus.dma.runPending(&bus);
+    try std.testing.expectEqual(@as(u16, 5), try bus.read(u16, 0x0300_0100));
+}
 
 test "halfword transfer with fixed addresses leaves the upper half" {
     const std = @import("std");
