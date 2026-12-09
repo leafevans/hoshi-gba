@@ -162,7 +162,11 @@ paces frames, clears input when the app leaves the foreground, and draws each
 frame with `RawImage` at nearest-neighbour scaling on a 3:2 screen area.
 `lib/rom_loader.dart` supplies either the bundled ROM or a file from the system
 picker, which needs no storage permission, and `lib/save_slot.dart` names the
-per-cartridge save file.
+per-cartridge save file. The header opens `lib/settings_panel.dart`: it shows the
+current save file and size, erases it after a confirming second tap (the isolate
+clears the core's save device and writes the erased image), and mutes audio
+through a control message. Preferences live in `settings.json` beside the saves
+and are applied before the first ROM opens.
 
 Android links against bionic, which Zig cannot supply on its own, so the build
 compiles the core to a position-independent object and links it with the NDK's

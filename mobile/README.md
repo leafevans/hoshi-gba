@@ -17,6 +17,8 @@ a private ROM collection.
 | `lib/save_slot.dart` | Save file location: the app files directory from the platform channel, and the per-cartridge file name. |
 | `lib/audio_sink.dart` | Streams the core's 32768 Hz stereo samples to the platform audio channel. |
 | `lib/rom_loader.dart` | Bundled ROM plus the system file picker. |
+| `lib/app_settings.dart` | Preferences persisted next to the saves (`settings.json`). |
+| `lib/settings_panel.dart` | Settings card: sound toggle, cartridge save, and erase. |
 
 The Zig side lives in the repository root; see [`src/mobile.zig`](../src/mobile.zig)
 for the C ABI and [`docs/architecture.md`](../docs/architecture.md) for the
@@ -54,6 +56,18 @@ Run on the Android 16 x86_64 emulator with SwiftShader and a debug build:
   once a second; on hardware at 60 fps the producer keeps pace.
 - The save file appears in the app files directory (`save-<game code>.sav`,
   32 KiB for the SRAM fixture).
+- The settings card shows the stored save and its size; the sound toggle takes
+  the 32768 Hz track from active to inactive and back without a restart, and
+  "Erase save" (two taps) zeroes the file. `settings.json` keeps the choice
+  across a force-stop.
+
+## Settings and saves
+
+The header's Settings button opens an inline card. The sound toggle mutes the
+platform audio immediately and is stored in `settings.json` in the app files
+directory, so the choice survives a restart. The card also names the current
+cartridge save file and its size; "Erase save" asks for a second tap, then
+clears the core's save device and writes the erased image to the file.
 
 ## Test
 

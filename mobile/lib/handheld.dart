@@ -6,10 +6,12 @@ import 'dart:ui' as ui;
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/widgets.dart';
 
+import 'app_settings.dart';
 import 'controls.dart';
 import 'emulator_session.dart';
 import 'rom_loader.dart';
 import 'save_slot.dart';
+import 'settings_panel.dart';
 
 const _frameIntervalMicros = 16743;
 
@@ -45,6 +47,12 @@ class _HandheldState extends State<Handheld>
   bool _active = true;
   bool _busy = false;
   int _nextFrame = 0;
+  AppSettings _settings = const AppSettings();
+  String? _settingsDirectory;
+  String? _savePath;
+  int? _saveSize;
+  bool _showSettings = false;
+  bool _confirmErase = false;
 
   @override
   void initState() {
@@ -52,7 +60,62 @@ class _HandheldState extends State<Handheld>
     WidgetsBinding.instance.addObserver(this);
     _session = EmulatorSession(onError: _report);
     _ticker = createTicker(_tick)..start();
-    unawaited(_open(widget.loadRom));
+    // Settings must be loaded before the first ROM opens, or the default
+    // "audio on" would overwrite a stored "audio off" a moment later.
+    unawaited(_bootstrap());
+  }
+
+  Future<void> _bootstrap() async {
+    await _loadSettings();
+    await _open(widget.loadRom);
+  }
+
+  Future<void> _loadSettings() async {
+    final directory = await widget.findSaveDirectory();
+    final settings = await loadSettings(directory);
+    if (!mounted) return;
+    setState(() {
+      _settingsDirectory = directory;
+      _settings = settings;
+    });
+    _session.setAudio(settings.audio);
+  }
+
+  Future<void> _setAudio(bool enabled) async {
+    setState(() => _settings = _settings.copyWith(audio: enabled));
+    _session.setAudio(enabled);
+    await saveSettings(_settingsDirectory, _settings);
+  }
+
+  Future<int?> _savedSize(String? path) async {
+    if (path == null) return null;
+    try {
+      // length() throws when the file is missing, which is the "no save" case.
+      return await File(path).length();
+    } on FileSystemException {
+      return null;
+    }
+  }
+
+  /// The first tap arms the erase, the second performs it.
+  Future<void> _eraseSave() async {
+    final path = _savePath;
+    if (path == null) return;
+    if (!_confirmErase) {
+      setState(() => _confirmErase = true);
+      return;
+    }
+    try {
+      await _session.eraseSave();
+      final size = await _savedSize(path);
+      if (!mounted) return;
+      setState(() {
+        _confirmErase = false;
+        _saveSize = size;
+      });
+    } catch (error) {
+      _report(error.toString());
+    }
   }
 
   @override
@@ -89,10 +152,14 @@ class _HandheldState extends State<Handheld>
         if (file.existsSync()) storedSave = await file.readAsBytes();
       }
       await _session.open(rom, savePath: savePath, saveBytes: storedSave);
+      _session.setAudio(_settings.audio);
+      final size = await _savedSize(savePath);
       if (!mounted) return;
       setState(() {
         _error = null;
         _nextFrame = 0;
+        _savePath = savePath;
+        _saveSize = size;
       });
     } catch (error) {
       _report(error.toString());
@@ -149,9 +216,34 @@ class _HandheldState extends State<Handheld>
                           style: TextStyle(fontSize: 21),
                         ),
                       ),
-                      _OpenButton(onPressed: () => _open(widget.pickRomFile)),
+                      _HeaderButton(
+                        key: const ValueKey('Settings'),
+                        label: 'Settings',
+                        onPressed: () =>
+                            setState(() => _showSettings = !_showSettings),
+                      ),
+                      const SizedBox(width: 8),
+                      _HeaderButton(
+                        label: 'Open ROM',
+                        onPressed: () => _open(widget.pickRomFile),
+                      ),
                     ],
                   ),
+                  if (_showSettings) ...[
+                    const SizedBox(height: 12),
+                    SettingsPanel(
+                      audio: _settings.audio,
+                      onAudioChanged: _setAudio,
+                      saveName: _savePath?.split(RegExp(r'[/\\]')).last,
+                      saveSize: _saveSize,
+                      confirmingErase: _confirmErase,
+                      onErase: _eraseSave,
+                      onClose: () => setState(() {
+                        _showSettings = false;
+                        _confirmErase = false;
+                      }),
+                    ),
+                  ],
                   const SizedBox(height: 16),
                   AspectRatio(
                     aspectRatio: 1.5,
@@ -180,9 +272,14 @@ class _HandheldState extends State<Handheld>
   );
 }
 
-class _OpenButton extends StatelessWidget {
-  const _OpenButton({required this.onPressed});
+class _HeaderButton extends StatelessWidget {
+  const _HeaderButton({
+    super.key,
+    required this.label,
+    required this.onPressed,
+  });
 
+  final String label;
   final VoidCallback onPressed;
 
   @override
@@ -195,7 +292,7 @@ class _OpenButton extends StatelessWidget {
         color: const Color(0xff383a3b),
         borderRadius: BorderRadius.circular(6),
       ),
-      child: const Text('Open ROM'),
+      child: Text(label),
     ),
   );
 }

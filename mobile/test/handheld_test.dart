@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hoshi_gba/handheld.dart';
+import 'package:hoshi_gba/settings_panel.dart';
 
 Widget _app({
   Future<Uint8List?> Function()? loadRom,
@@ -13,6 +14,8 @@ Widget _app({
   builder: (context, child) => Handheld(
     loadRom: loadRom ?? (() async => null),
     pickRomFile: () async => picked == null ? null : await picked,
+    // No platform handler in tests: settings and saves stay in memory.
+    findSaveDirectory: () async => null,
   ),
 );
 
@@ -64,6 +67,8 @@ void main() {
     await tester.pumpWidget(
       _app(loadRom: () async => throw StateError('ROM is too small')),
     );
+    // Settings load first, then the ROM open fails.
+    await tester.pump();
     await tester.pump();
     expect(find.textContaining('ROM is too small'), findsOneWidget);
   });
@@ -77,6 +82,34 @@ void main() {
     await tester.pump();
     picked.complete(null);
     await tester.pumpWidget(const SizedBox.shrink());
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('settings panel toggles sound and closes', (tester) async {
+    await tester.pumpWidget(_app());
+    await tester.tap(find.byKey(const ValueKey('Settings')));
+    await tester.pump();
+    expect(find.byType(SettingsPanel), findsOneWidget);
+    expect(find.text('Sound'), findsOneWidget);
+    expect(find.text('On'), findsOneWidget);
+    expect(find.text('No save file yet'), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('Sound')));
+    await tester.pump();
+    expect(find.text('Off'), findsOneWidget);
+
+    await tester.tap(find.text('Done'));
+    await tester.pump();
+    expect(find.text('No save file yet'), findsNothing);
+  });
+
+  testWidgets('erase is inert without a stored save', (tester) async {
+    await tester.pumpWidget(_app());
+    await tester.tap(find.byKey(const ValueKey('Settings')));
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('Erase save')));
+    await tester.pump();
+    expect(find.text('Tap again to erase'), findsNothing);
     expect(tester.takeException(), isNull);
   });
 }

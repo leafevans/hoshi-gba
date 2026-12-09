@@ -22,6 +22,7 @@ class EmulatorSession {
   Isolate? _isolate;
   Completer<ui.Image>? _waiting;
   Completer<void>? _opening;
+  Completer<void>? _erasing;
   int _generation = 0;
 
   bool get isReady => _worker != null;
@@ -63,9 +64,27 @@ class EmulatorSession {
     return waiting.future;
   }
 
+  /// Turns the platform audio output on or off. A closed session ignores it.
+  void setAudio(bool enabled) {
+    _worker?.send(['audio', enabled]);
+  }
+
+  /// Clears the cartridge save in the core and writes the erased image to its
+  /// file. Completes when the isolate has done both.
+  Future<void> eraseSave() {
+    final worker = _worker;
+    if (worker == null) throw StateError('No emulator session is open');
+    final done = _erasing = Completer<void>();
+    worker.send(['eraseSave']);
+    return done.future;
+  }
+
   Future<void> close() async {
     _generation++;
     _opening = null;
+    final erasing = _erasing;
+    _erasing = null;
+    erasing?.completeError(StateError('Emulator session closed'));
     final waiting = _waiting;
     _waiting = null;
     waiting?.completeError(StateError('Emulator session closed'));
@@ -90,6 +109,9 @@ class EmulatorSession {
         _worker = worker;
         _opening?.complete();
         _opening = null;
+      case 'saveErased':
+        _erasing?.complete();
+        _erasing = null;
       case final String error:
         _opening = null;
         _fail(error);

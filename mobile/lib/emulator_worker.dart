@@ -111,6 +111,7 @@ Future<void> emulate(
     var saveBuffer = nullptr.cast<Uint8>();
     var saveLength = 0;
     var framesSinceSave = 0;
+    var audioEnabled = true;
     AudioSink? audio;
     try {
       if (source == nullptr || output == nullptr) {
@@ -136,14 +137,38 @@ Future<void> emulate(
         await audio.start();
       }
       reply.send(inbox.sendPort);
+      frames:
       await for (final message in inbox) {
-        if (message is! int) break;
+        if (message is! int) {
+          if (message is! List) break frames;
+          switch (message[0]) {
+            case 'audio':
+              audioEnabled = message[1] == true;
+              if (audio != null) {
+                if (audioEnabled) {
+                  await audio.start();
+                } else {
+                  await audio.stop();
+                }
+              }
+            case 'eraseSave':
+              if (saveLength > 0 && saveBuffer != nullptr) {
+                saveBuffer.asTypedList(saveLength).fillRange(0, saveLength, 0);
+                core.loadSave(handle, saveBuffer, saveLength);
+                await _persist(core, handle, savePath, saveBuffer, saveLength);
+              }
+              reply.send('saveErased');
+            case 'quit':
+              break frames;
+          }
+          continue;
+        }
         final status = core.runFrame(handle, message, output);
         if (status != 0) throw StateError('Core stopped: $status');
         _convertFrame(rgb, rgba);
         reply.send(TransferableTypedData.fromList([rgba]));
         final samples = core.readAudio(handle, audioBuffer, _audioCapacity);
-        if (audio != null && samples > 0) {
+        if (audioEnabled && audio != null && samples > 0) {
           final pcm = audioBuffer.asTypedList(samples);
           await audio.write(
             pcm.buffer.asUint8List(pcm.offsetInBytes, samples * 2),
