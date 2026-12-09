@@ -41,9 +41,9 @@ compose BG0-BG3 with per-background control, scroll, 4/8-bit tile data, palette
 banks, and priority ordering, and render normal and affine OBJ with 1D/2D mapping,
 rotation and scaling, and BG/OBJ priority. Affine backgrounds use the 32x32-tile
 block layout. Mode 1 reuses the text samplers and compositor, adding an affine
-BG2; Mode 3 and Mode 4 draw direct-color and 8-bit indexed bitmaps from the
-selected VRAM page; Mode 2 and Mode 5 add 8-bit indexed affine backgrounds and
-the small bitmap modes.
+BG2; Mode 2 draws two affine backgrounds; Modes 3-5 put the direct-color or
+8-bit indexed bitmap into the same layer compositor as BG2, so sprites, windows,
+and color effects apply over the bitmap and a disabled BG2 shows the backdrop.
 
 The compositor resolves the two frontmost visible layers per pixel, then applies
 alpha blending, brightening, or darkening selected by `BLDCNT`/`BLDALPHA`/`BLDY`.
@@ -51,6 +51,8 @@ Normal effects require first-target selection and window permission; a
 semi-transparent OBJ forces alpha blending with an eligible second target even when
 the window disables effects. WIN0, WIN1, and the OBJ window gate BG and OBJ
 visibility in that order, with the outside region last, sampled per scanline.
+The OBJ window is enabled by DISPCNT bit 15 alone: window-mode sprites cut the
+mask even when the OBJ layer itself is not displayed.
 Mosaic applies to backgrounds and OBJ through their respective registers. When
 every layer is transparent the backdrop color shows through.
 

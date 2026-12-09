@@ -70,32 +70,44 @@ pub const Video = struct {
         switch (bus.dispcnt & 7) {
             0, 1 => self.renderText(bus, line, pixels),
             2 => self.renderAffine(bus, line, pixels),
-            5 => {
-                const backdrop = paletteColor(bus, 0);
-                @memset(pixels, backdrop);
-                if (bus.dispcnt & 0x0400 == 0 or line >= 128) return;
-                const page: usize = if (bus.dispcnt & 0x0010 != 0) 0xa000 else 0;
-                const row = page + line * 160 * 2;
-                for (pixels[0..160], 0..) |*pixel, x| {
-                    pixel.* = readHalf(&bus.vram, @intCast(row + x * 2)) & 0x7fff;
-                }
-            },
-            3 => {
-                if (bus.dispcnt & 0x0400 == 0) return @memset(pixels, 0);
-                for (pixels, start..) |*pixel, i| {
-                    pixel.* = std.mem.readInt(u16, bus.vram[i * 2 ..][0..2], .little) & 0x7fff;
-                }
-            },
-            4 => {
-                if (bus.dispcnt & 0x0400 == 0) return @memset(pixels, 0);
-                const page: usize = if (bus.dispcnt & 0x0010 != 0) 0xa000 else 0;
-                for (pixels, bus.vram[page + start ..][0..screen_width]) |*pixel, index| {
-                    const color_offset = @as(usize, index) * 2;
-                    pixel.* = std.mem.readInt(u16, bus.palette[color_offset..][0..2], .little) & 0x7fff;
-                }
-            },
+            3, 4, 5 => self.renderBitmap(bus, line, pixels),
             else => @memset(pixels, 0),
         }
+    }
+
+    /// Modes 3-5: the bitmap is BG2, and sprites, windows, and color effects
+    /// apply on top of it like any other layer. BG2CNT still selects its
+    /// priority, but its tile and map fields are unused.
+    fn renderBitmap(self: *Video, bus: *const Bus, line: usize, pixels: []u16) void {
+        _ = self;
+        var layers: [screen_width]PixelLayers = @splat(.{ .top = backdropLayer(bus) });
+        var masks: [screen_width]u8 = @splat(0x3f);
+        applyWindows(bus, line, &layers, &masks);
+        const mode = bus.dispcnt & 7;
+        if (bus.dispcnt & 0x0400 != 0 and (mode != 5 or line < 128)) {
+            const control = bus.bgcnt[2];
+            const order: u8 = @as(u8, @truncate(control & 3)) * 5 + 1 + 2;
+            const page: usize = if (bus.dispcnt & 0x0010 != 0) 0xa000 else 0;
+            for (&layers, masks, 0..) |*pair, mask, x| {
+                if (mask & 0x04 == 0) continue;
+                const color: u16 = switch (mode) {
+                    3 => readHalf(&bus.vram, @intCast(line * screen_width * 2 + x * 2)) & 0x7fff,
+                    4 => blk: {
+                        const index = bus.vram[page + line * screen_width + x];
+                        if (index == 0) continue;
+                        break :blk paletteColor(bus, index);
+                    },
+                    5 => blk: {
+                        if (x >= 160) continue;
+                        break :blk readHalf(&bus.vram, @intCast(page + line * 160 * 2 + x * 2)) & 0x7fff;
+                    },
+                    else => unreachable,
+                };
+                pair.insert(.{ .color = color, .layer = 2, .order = order });
+            }
+        }
+        if (bus.dispcnt & 0x1000 != 0) renderObjects(false, bus, line, &layers, &masks);
+        composite(bus, pixels, layers, masks);
     }
 
     /// Mode 0/1: text backgrounds plus, in mode 1, the affine BG2.
@@ -184,7 +196,9 @@ fn composite(bus: *const Bus, pixels: []u16, layers: [screen_width]PixelLayers, 
 fn applyWindows(bus: *const Bus, line: usize, layers: *[screen_width]PixelLayers, masks: *[screen_width]u8) void {
     if (bus.dispcnt & 0xe000 == 0) return;
     @memset(masks, @truncate(bus.window_out));
-    if (bus.dispcnt & 0x9000 == 0x9000) renderObjects(true, bus, line, layers, masks);
+    // The OBJ window is gated by DISPCNT bit 15 alone; the OBJ display bit does
+    // not have to be set for window-mode sprites to cut the window.
+    if (bus.dispcnt & 0x8000 != 0) renderObjects(true, bus, line, layers, masks);
     for ([_]u1{ 1, 0 }) |window| {
         const shift: u4 = @as(u4, window) * 8;
         if (bus.dispcnt & (@as(u16, 0x2000) << window) == 0 or
@@ -503,6 +517,34 @@ test "Mode 3 VRAM writes after HBlank do not change the line already drawn" {
     try std.testing.expectEqual(@as(u16, 0x7c00), video.frame[screen_width]);
 }
 
+test "Mode 3 draws OBJ over the bitmap" {
+    var bus: Bus = .{ .rom = &.{} };
+    var video: Video = .{};
+    try bus.write(u16, 0x0500_0000, 0x7c00); // backdrop blue
+    try bus.write(u16, 0x0400_0000, 0x1403); // mode 3, BG2 and OBJ on
+    try bus.write(u16, 0x0600_0000, 0x03e0); // bitmap green at (0, 0)
+    try bus.write(u16, 0x0600_0010, 0x03e0); // and at (8, 0)
+    // OBJ palette entry 1 is red; tile 0 has one red pixel at its origin.
+    try bus.write(u16, 0x0500_0200 + 2, 0x001f);
+    try bus.write(u16, 0x0601_0000, 0x0001);
+    for (1..128) |slot| {
+        try bus.write(u16, 0x0700_0000 + @as(u32, @intCast(slot * 8)), 0x0200);
+    }
+    _ = video.advance(&bus, hblank_start);
+    try std.testing.expectEqual(@as(u16, 0x001f), video.frame[0]);
+    try std.testing.expectEqual(@as(u16, 0x03e0), video.frame[8]);
+}
+
+test "Mode 4 shows the backdrop when BG2 is disabled" {
+    var bus: Bus = .{ .rom = &.{} };
+    var video: Video = .{};
+    try bus.write(u16, 0x0500_0000, 0x7c00); // backdrop blue
+    try bus.write(u16, 0x0400_0000, 0x0004); // mode 4 with BG2 off
+    try bus.write(u16, 0x0600_0000, 0x001f);
+    _ = video.advance(&bus, hblank_start);
+    try std.testing.expectEqual(@as(u16, 0x7c00), video.frame[0]);
+}
+
 test "Mode 4 uses BG palette indices and shows a VBlank page flip on the next frame" {
     var bus: Bus = .{ .rom = &.{} };
     var video: Video = .{};
@@ -702,6 +744,28 @@ test "Mode 0 semi-transparent OBJ blends only with the visible selected backgrou
     try std.testing.expectEqual(@as(u16, 0x001f), video.frame[2 * screen_width]); // BG0 blocks blending.
     try std.testing.expectEqual(@as(u16, 0x03ff), video.frame[2 * screen_width + 1]); // Blend with backdrop, never the other OBJ.
     try std.testing.expectEqual(@as(u16, 0x001f), alphaBlend(0x001f, 0x001f, 16, 16));
+}
+
+test "OBJ window applies even when the OBJ layer is not displayed" {
+    var bus: Bus = .{ .rom = &.{} };
+    var video: Video = .{};
+    // Mode 0, BG0 on, OBJ window on, OBJ display off.
+    try bus.write(u16, 0x0400_0000, 0x8100);
+    try bus.write(u16, 0x0400_0008, 0x0101);
+    try bus.write(u16, 0x0500_0000, 0x7c00); // Backdrop
+    try bus.write(u16, 0x0500_0002, 0x03e0); // BG0 color
+    try bus.write(u16, 0x0600_0000, 0x1111);
+    // WINOUT: BG0 outside the OBJ window, nothing inside it.
+    try bus.write(u16, 0x0400_004a, 0x0001);
+    // One window-mode sprite covers the top-left 8x8 pixels.
+    for (1..128) |slot| {
+        try bus.write(u16, 0x0700_0000 + @as(u32, @intCast(slot * 8)), 0x0200);
+    }
+    try bus.write(u16, 0x0700_0000, 0x0800); // OBJ mode 2 (window)
+    try bus.write(u16, 0x0601_0000, 0x1111);
+    _ = video.advance(&bus, hblank_start);
+    try std.testing.expectEqual(@as(u16, 0x7c00), video.frame[0]);
+    try std.testing.expectEqual(@as(u16, 0x03e0), video.frame[8]);
 }
 
 test "Mode 0 OBJ window uses nonzero texels to select visibility without drawing the mask" {
