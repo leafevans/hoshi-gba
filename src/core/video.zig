@@ -196,9 +196,10 @@ fn composite(bus: *const Bus, pixels: []u16, layers: [screen_width]PixelLayers, 
 fn applyWindows(bus: *const Bus, line: usize, layers: *[screen_width]PixelLayers, masks: *[screen_width]u8) void {
     if (bus.dispcnt & 0xe000 == 0) return;
     @memset(masks, @truncate(bus.window_out));
-    // The OBJ window is gated by DISPCNT bit 15 alone; the OBJ display bit does
-    // not have to be set for window-mode sprites to cut the window.
-    if (bus.dispcnt & 0x8000 != 0) renderObjects(true, bus, line, layers, masks);
+    // Window-mode sprites come from the same sprite pass as visible sprites, so
+    // the OBJ layer must be displayed for the window to be cut (mGBA and SkyEmu
+    // both gate it on DISPCNT bit 12).
+    if (bus.dispcnt & 0x9000 == 0x9000) renderObjects(true, bus, line, layers, masks);
     for ([_]u1{ 1, 0 }) |window| {
         const shift: u4 = @as(u4, window) * 8;
         if (bus.dispcnt & (@as(u16, 0x2000) << window) == 0 or
@@ -296,23 +297,36 @@ fn renderObjects(comptime window_pass: bool, bus: *const Bus, line: usize, layer
         if (y >= area_height) continue;
         const matrix = if (affine) readObjMatrix(bus, @truncate(attr1 >> 9)) else null;
         const attr2 = readHalf(&bus.oam, offset + 4);
+        // In bitmap modes the first 512 OBJ tiles overlap the bitmap VRAM, so
+        // sprites that use them are not drawn.
+        const mode = bus.dispcnt & 7;
+        if (mode >= 3 and mode <= 5 and (attr2 & 0x03ff) < 512) continue;
         const priority: u8 = @intCast((attr2 >> 10) & 3);
         const eight_bpp = attr0 & 0x2000 != 0;
         const units: u32 = if (eight_bpp) 2 else 1;
         const tile_base: u32 = (attr2 & 0x03ff) & ~(if (linear) @as(u32, 0) else units - 1);
         const origin: u9 = @truncate(attr1);
         const mosaic_size = objMosaicSize(bus, attr0 & 0x1000 != 0);
+        // Mosaic blocks are anchored to the screen, so the sample is the first
+        // pixel of the block that contains this position, clamped into the
+        // sprite (mGBA's software renderer does the same).
+        const mosaic_x = mosaic_size[0];
+        const mosaic_y = mosaic_size[1];
         for (0..area_width) |local_x| {
             const x = origin +% @as(u9, @intCast(local_x));
             // OBJ is above BG on ties; earlier OAM entries win OBJ ties.
             if (x >= screen_width) continue;
             if (!window_pass and (masks[x] & 0x10 == 0 or priority >= obj_priority[x])) continue;
-            // Mosaic samples the top-left of the block anchored at the sprite.
-            const sample_x = local_x - local_x % mosaic_size[0];
-            const sample_y = @as(usize, y) - @as(usize, y) % mosaic_size[1];
+            // Block-start position relative to the sprite; the transform needs
+            // the unclamped value (a double-size sprite leaves the base area),
+            // while texel sampling clamps into the sprite.
+            const block_x = @as(i32, @intCast(local_x)) - @as(i32, @intCast(@as(u32, x) % mosaic_x));
+            const block_y = @as(i32, @intCast(y)) - @as(i32, @intCast(@as(u32, @intCast(line)) % mosaic_y));
+            const sample_x: usize = @intCast(std.math.clamp(block_x, 0, @as(i32, @intCast(width - 1))));
+            const sample_y: usize = @intCast(std.math.clamp(block_y, 0, @as(i32, @intCast(height - 1))));
             const px, const py = if (matrix) |m| coords: {
-                const dx = @as(i32, @intCast(sample_x)) - @as(i32, @intCast(area_width / 2));
-                const dy = @as(i32, @intCast(sample_y)) - @as(i32, @intCast(area_height / 2));
+                const dx = block_x - @as(i32, @intCast(area_width / 2));
+                const dy = block_y - @as(i32, @intCast(area_height / 2));
                 const sx = ((m[0] * dx + m[1] * dy) >> 8) + @as(i32, @intCast(width / 2));
                 const sy = ((m[2] * dx + m[3] * dy) >> 8) + @as(i32, @intCast(height / 2));
                 if (sx < 0 or sy < 0 or sx >= width or sy >= height) continue;
@@ -526,13 +540,50 @@ test "Mode 3 draws OBJ over the bitmap" {
     try bus.write(u16, 0x0600_0010, 0x03e0); // and at (8, 0)
     // OBJ palette entry 1 is red; tile 0 has one red pixel at its origin.
     try bus.write(u16, 0x0500_0200 + 2, 0x001f);
-    try bus.write(u16, 0x0601_0000, 0x0001);
+    // Bitmap modes reserve tiles 0-511 for the bitmap, so use tile 512.
+    try bus.write(u16, 0x0601_4000, 0x0001);
+    try bus.write(u16, 0x0700_0004, 512);
     for (1..128) |slot| {
         try bus.write(u16, 0x0700_0000 + @as(u32, @intCast(slot * 8)), 0x0200);
     }
     _ = video.advance(&bus, hblank_start);
     try std.testing.expectEqual(@as(u16, 0x001f), video.frame[0]);
     try std.testing.expectEqual(@as(u16, 0x03e0), video.frame[8]);
+
+    // Tile 0 lives in the bitmap's VRAM, so bitmap modes hide the sprite.
+    try bus.write(u16, 0x0700_0004, 0);
+    try bus.write(u16, 0x0600_0000 + screen_width * 2, 0x7c00);
+    _ = video.advance(&bus, cycles_per_line);
+    try std.testing.expectEqual(@as(u16, 0x7c00), video.frame[screen_width]);
+}
+
+test "OBJ mosaic blocks are anchored to the screen" {
+    var bus: Bus = .{ .rom = &.{} };
+    var video: Video = .{};
+    try bus.write(u16, 0x0400_0000, 0x1000); // mode 0, OBJ on
+    try bus.write(u16, 0x0500_0000, 0x7c00);
+    try bus.write(u16, 0x0400_004c, 0x1100); // OBJ mosaic 2x2
+    // 8bpp 8x8 sprite at (1, 1); texel index = row * 8 + column + 1.
+    for (0..8) |row| {
+        for (0..4) |pair| {
+            const low: u16 = @intCast(row * 8 + pair * 2 + 1);
+            const high: u16 = @intCast(row * 8 + pair * 2 + 2);
+            try bus.write(u16, 0x0601_0000 + @as(u32, @intCast(row * 8 + pair * 2)), (high << 8) | low);
+        }
+    }
+    for (1..65) |index| {
+        try bus.write(u16, 0x0500_0200 + @as(u32, @intCast(index * 2)), 0x001f + @as(u16, @intCast(index)));
+    }
+    try bus.write(u16, 0x0700_0000, 0x3001); // 8bpp, mosaic, y = 1
+    try bus.write(u16, 0x0700_0002, 0x0001); // x = 1
+    for (1..128) |slot| {
+        try bus.write(u16, 0x0700_0000 + @as(u32, @intCast(slot * 8)), 0x0200);
+    }
+    _ = video.advance(&bus, hblank_start);
+    _ = video.advance(&bus, cycles_per_line); // line 1
+    try std.testing.expectEqual(@as(u16, 0x001f + 2), video.frame[screen_width + 2]);
+    _ = video.advance(&bus, cycles_per_line); // line 2
+    try std.testing.expectEqual(@as(u16, 0x001f + 10), video.frame[2 * screen_width + 2]);
 }
 
 test "Mode 4 shows the backdrop when BG2 is disabled" {
@@ -746,7 +797,7 @@ test "Mode 0 semi-transparent OBJ blends only with the visible selected backgrou
     try std.testing.expectEqual(@as(u16, 0x001f), alphaBlend(0x001f, 0x001f, 16, 16));
 }
 
-test "OBJ window applies even when the OBJ layer is not displayed" {
+test "OBJ window needs the OBJ layer to be displayed" {
     var bus: Bus = .{ .rom = &.{} };
     var video: Video = .{};
     // Mode 0, BG0 on, OBJ window on, OBJ display off.
@@ -764,7 +815,8 @@ test "OBJ window applies even when the OBJ layer is not displayed" {
     try bus.write(u16, 0x0700_0000, 0x0800); // OBJ mode 2 (window)
     try bus.write(u16, 0x0601_0000, 0x1111);
     _ = video.advance(&bus, hblank_start);
-    try std.testing.expectEqual(@as(u16, 0x7c00), video.frame[0]);
+    // The hidden OBJ layer does not cut the window, so BG0 shows everywhere.
+    try std.testing.expectEqual(@as(u16, 0x03e0), video.frame[0]);
     try std.testing.expectEqual(@as(u16, 0x03e0), video.frame[8]);
 }
 

@@ -51,8 +51,10 @@ Normal effects require first-target selection and window permission; a
 semi-transparent OBJ forces alpha blending with an eligible second target even when
 the window disables effects. WIN0, WIN1, and the OBJ window gate BG and OBJ
 visibility in that order, with the outside region last, sampled per scanline.
-The OBJ window is enabled by DISPCNT bit 15 alone: window-mode sprites cut the
-mask even when the OBJ layer itself is not displayed.
+The OBJ window comes from the same sprite pass as visible sprites, so it needs
+the OBJ layer to be displayed (DISPCNT bit 12) as well as the window enable
+(bit 15); both mGBA and SkyEmu gate it that way. Window bounds wrap when X1 is
+greater than X2.
 Mosaic applies to backgrounds and OBJ through their respective registers. When
 every layer is transparent the backdrop color shows through.
 
