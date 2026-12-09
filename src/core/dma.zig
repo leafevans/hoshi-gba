@@ -41,14 +41,17 @@ pub const Dma = struct {
         }
     };
 
+    /// DMA0 sources stay below the ROM window; only DMA3 can address it as a
+    /// destination. Bit 0 is not stored on any channel.
+    const source_masks = [4]u32{ 0x07ff_fffe, 0x0fff_fffe, 0x0fff_fffe, 0x0fff_fffe };
+    const destination_masks = [4]u32{ 0x07ff_fffe, 0x07ff_fffe, 0x07ff_fffe, 0x0fff_fffe };
+
     pub fn writeSad(self: *Dma, index: u2, value: u32) void {
-        const mask: u32 = if (index == 0) 0x07ff_ffff else 0x0fff_ffff;
-        self.channels[index].sad = value & mask;
+        self.channels[index].sad = value & source_masks[index];
     }
 
     pub fn writeDad(self: *Dma, index: u2, value: u32) void {
-        const mask: u32 = if (index == 3) 0x0fff_ffff else 0x07ff_ffff;
-        self.channels[index].dad = value & mask;
+        self.channels[index].dad = value & destination_masks[index];
     }
 
     pub fn writeCount(self: *Dma, index: u2, value: u16) void {
