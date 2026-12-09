@@ -188,6 +188,7 @@ pub const Cpu = struct {
     const prefetch_arm_bytes: u32 = 8;
 
     pub fn step(self: *Cpu, bus: *Bus) Error!u32 {
+        bus.timer_phase = 0;
         const irq_ready = (self.cpsr & flag_i) == 0 and (bus.ime & 1) != 0 and (bus.ie & bus.irq_flags) != 0;
         if (!irq_ready) {
             self.irq_latency = 0;
@@ -217,6 +218,15 @@ pub const Cpu = struct {
         return cycles;
     }
 
+    /// Charge the fetch phase to the timers before the instruction executes,
+    /// so an I/O read inside the instruction sees the cycles spent fetching it
+    /// (the timing suite measures exactly this).
+    fn chargeFetch(bus: *Bus, cycles: u32) void {
+        if (cycles == 0) return;
+        bus.timer_phase = cycles;
+        bus.irq_flags |= bus.timers.advance(cycles);
+    }
+
     fn stepInstruction(self: *Cpu, bus: *Bus) Error!u32 {
         const pc = self.regs[15];
         self.fetch_addr = pc;
@@ -234,19 +244,23 @@ pub const Cpu = struct {
             // The pipeline holds the instruction two slots ahead, which is what
             // read-only I/O reports as open bus.
             bus.open_bus = bus.read(u16, pc +% prefetch_thumb_bytes) catch bus.open_bus;
+            const fetch_wait = bus.prefetch.fetchCost(pc, 2, bus.waitstates.seq(pc, false));
+            chargeFetch(bus, fetch_wait);
             const cycles = try thumb_table[half >> 6](self, bus, half);
-            return cycles + bus.prefetch.fetchCost(pc, 2, bus.waitstates.seq(pc, false));
+            return cycles + fetch_wait;
         }
         const word = try bus.read(u32, pc);
         bus.open_bus = @truncate(bus.read(u32, pc +% prefetch_arm_bytes) catch @as(u32, bus.open_bus));
         self.instruction = word;
+        const fetch_wait = bus.prefetch.fetchCost(pc, 4, bus.waitstates.seq(pc, true));
+        chargeFetch(bus, fetch_wait);
         if (!self.condition(@truncate(word >> 28))) {
             self.regs[15] = pc +% 4;
-            return 1 + bus.prefetch.fetchCost(pc, 4, bus.waitstates.seq(pc, true));
+            return 1 + fetch_wait;
         }
         const idx = (((word >> 20) & 0xff) << 4) | ((word >> 4) & 0xf);
         const cycles = try arm_table[idx](self, bus, word);
-        return cycles + bus.prefetch.fetchCost(pc, 4, bus.waitstates.seq(pc, true));
+        return cycles + fetch_wait;
     }
 
     /// Extra cycles a data access by the current instruction costs on top of

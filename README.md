@@ -104,7 +104,7 @@ calls describe, copy out, and restore the cartridge save device.
 | Misc edge | 6 failures |
 | SIO read | 0 failures |
 | SIO timing | 2 failures |
-| Timing | 779 failures |
+| Timing | 777 failures |
 
 The first six rows have a fixed result count; the rest report failures because
 those sections keep running until their own counters settle.

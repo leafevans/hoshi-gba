@@ -242,7 +242,7 @@ headless harness; `tools/run_suite.ps1` boots a section and reports its score:
 | Misc edge | 6 failures |
 | SIO read | 0 failures |
 | SIO timing | 2 failures |
-| Timing | 779 failures |
+| Timing | 777 failures |
 
 The math cases check the exact registers and flags after `ArcTan`, `ArcTan2`,
 `Sqrt`, `Div`, and `DivArm`. The memory score has an environmental ceiling: 102

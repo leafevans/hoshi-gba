@@ -51,6 +51,22 @@ test matters, not the wrapper's absolute time.
    applies `GBAMemoryStall` to data accesses; our interpreter has no pipeline
    stages, so the same wall-clock cost is attributed differently.
 
+## Status
+
+Fetch-phase accounting is in place: the fetch wait of each instruction is
+charged to the timers before the instruction executes, and the frame loop only
+charges the remainder afterwards. The calibration row improved from 0 to 5 for
+the ARM/ROM slot (hardware: 7), and the timing section moved from 779 to 777
+failures without moving the timer sections (534/936 and 84/90) or any other
+section.
+
+A first attempt at a refill rule (charge the non-sequential wait on the fetch
+following any data access) was rejected by the mGBA-calibrated fixtures: the
+`timing_probe.gba` fixture expects 469 cycles and the rule produced 473, and
+the Mode 3 fixture lost its expected pixels. The pipeline has to be modelled
+the way mGBA does it - prefetch array plus the `GBAMemoryStall` function -
+instead of a one-bit refill flag.
+
 ## Plan
 
 1. Port `GBAMemoryStall` (mGBA `src/gba/memory.c`, "Memory stall" section)

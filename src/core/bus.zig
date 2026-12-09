@@ -65,6 +65,10 @@ pub const Bus = struct {
     /// Last value the DMA engine drove onto the 16-bit bus; an unmapped DMA
     /// read repeats it, which is what the suite's open-bus cases expect.
     dma_bus: u32 = 0,
+    /// Cycles of the current instruction already charged to the timers before
+    /// its execution began (the fetch phase). The frame loop advances the rest
+    /// after the instruction retires, so intra-instruction reads see them.
+    timer_phase: u32 = 0,
     /// A timer register write lands after the store's first cycle, so one
     /// cycle is charged before the write and the rest after it.
     timer_write_charge: u32 = 0,

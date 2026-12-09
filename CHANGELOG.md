@@ -6,6 +6,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ### Added
 
+- The instruction fetch wait is charged to the timers before the instruction executes, so an I/O read inside the instruction sees the cycles spent fetching it; the timing section drops from 779 to 777 failures and the calibration row's ARM/ROM slot moves from 0 to 5 against hardware's 7.
 - Halt now charges the BIOS halt-loop exit cost when a request wakes it, instead of returning as a plain SWI. That closes most of the wake-latency gap: the misc-edge HBlank interval lands within three cycles of hardware and the serial-transfer timings come within one cycle, while the timer sections keep their scores.
 - ARM multiplies now model the ARM7TDMI's Booth multiplier and leave its carry-out in C, matching hardware; the multiply-long section passes every case (was 20 failures). Ported from the MIT-licensed reverse-engineering reference in `src/core/arm_mul.zig`.
 - HBlank starts at cycle 1008 of the 1232-cycle line (the PPU pipeline delays the flag from the end of drawing), which the misc-edge flip timings are measured against.
