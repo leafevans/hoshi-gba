@@ -9,6 +9,7 @@ import 'package:flutter/widgets.dart';
 import 'app_settings.dart';
 import 'controls.dart';
 import 'emulator_session.dart';
+import 'emulator_worker.dart' show screenHeight, screenWidth;
 import 'rom_loader.dart';
 import 'save_slot.dart';
 import 'settings_panel.dart';
@@ -246,7 +247,11 @@ class _HandheldState extends State<Handheld>
                   ],
                   const SizedBox(height: 16),
                   AspectRatio(
-                    aspectRatio: 1.5,
+                    // GB is 10:9, the GBA is 3:2; take the shape from the
+                    // frame the machine actually produced.
+                    aspectRatio: _image == null
+                        ? screenWidth / screenHeight
+                        : _image!.width / _image!.height,
                     child: ColoredBox(
                       color: const Color(0xff080909),
                       child: _error != null

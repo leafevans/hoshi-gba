@@ -24,8 +24,14 @@ class EmulatorSession {
   Completer<void>? _opening;
   Completer<void>? _erasing;
   int _generation = 0;
+  int _frameWidth = screenWidth;
+  int _frameHeight = screenHeight;
 
   bool get isReady => _worker != null;
+
+  /// Dimensions of the frames the open machine produces.
+  int get frameWidth => _frameWidth;
+  int get frameHeight => _frameHeight;
 
   /// Opens [rom]. When [savePath] is set, [saveBytes] seeds the save device and
   /// the isolate writes the save back to that file.
@@ -112,6 +118,9 @@ class EmulatorSession {
       case 'saveErased':
         _erasing?.complete();
         _erasing = null;
+      case [final int width, final int height]:
+        _frameWidth = width;
+        _frameHeight = height;
       case final String error:
         _opening = null;
         _fail(error);
@@ -126,8 +135,8 @@ class EmulatorSession {
     if (waiting == null) return;
     ui.decodeImageFromPixels(
       data.materialize().asUint8List(),
-      screenWidth,
-      screenHeight,
+      _frameWidth,
+      _frameHeight,
       ui.PixelFormat.rgba8888,
       (image) => waiting.complete(image),
     );

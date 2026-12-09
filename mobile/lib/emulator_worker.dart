@@ -10,7 +10,6 @@ import 'audio_sink.dart';
 
 const screenWidth = 240;
 const screenHeight = 160;
-const _pixels = screenWidth * screenHeight;
 
 /// Frames between save flushes; about two seconds at 60 Hz.
 const _saveInterval = 120;
@@ -37,6 +36,8 @@ typedef _SaveDataNative = Size Function(Pointer<Void>, Pointer<Uint8>, Size);
 typedef _SaveData = int Function(Pointer<Void>, Pointer<Uint8>, int);
 typedef _ReadAudioNative = Size Function(Pointer<Void>, Pointer<Int16>, Size);
 typedef _ReadAudio = int Function(Pointer<Void>, Pointer<Int16>, int);
+typedef _FrameSizeNative = Size Function(Pointer<Void>);
+typedef _FrameSize = int Function(Pointer<Void>);
 
 /// Typed calls into libhoshi_mobile.so; one instance per isolate.
 class _Core {
@@ -57,6 +58,12 @@ class _Core {
       ),
       _readAudio = library.lookupFunction<_ReadAudioNative, _ReadAudio>(
         'hoshi_read_audio',
+      ),
+      _frameWidth = library.lookupFunction<_FrameSizeNative, _FrameSize>(
+        'hoshi_frame_width',
+      ),
+      _frameHeight = library.lookupFunction<_FrameSizeNative, _FrameSize>(
+        'hoshi_frame_height',
       );
 
   final _Create _create;
@@ -66,11 +73,21 @@ class _Core {
   final _SaveSize _saveSize;
   final _SaveData _saveData;
   final _ReadAudio _readAudio;
+  final _FrameSize _frameWidth;
+  final _FrameSize _frameHeight;
 
   Pointer<Void> create(Pointer<Uint8> rom, int size) => _create(rom, size);
 
-  int runFrame(Pointer<Void> handle, int keys, Pointer<Uint16> out) =>
-      _step(handle, keys, out, _pixels);
+  int frameWidth(Pointer<Void> handle) => _frameWidth(handle);
+
+  int frameHeight(Pointer<Void> handle) => _frameHeight(handle);
+
+  int runFrame(
+    Pointer<Void> handle,
+    int keys,
+    Pointer<Uint16> out,
+    int pixels,
+  ) => _step(handle, keys, out, pixels);
 
   void destroy(Pointer<Void> handle) => _destroy(handle);
 
@@ -105,8 +122,8 @@ Future<void> emulate(
         >('free');
     final core = _Core(DynamicLibrary.open('libhoshi_mobile.so'));
     final source = alloc(rom.length).cast<Uint8>();
-    final output = alloc(_pixels * 2).cast<Uint16>();
     final audioBuffer = alloc(_audioCapacity * 2).cast<Int16>();
+    var output = nullptr.cast<Uint16>();
     var handle = nullptr.cast<Void>();
     var saveBuffer = nullptr.cast<Uint8>();
     var saveLength = 0;
@@ -120,6 +137,13 @@ Future<void> emulate(
       source.asTypedList(rom.length).setAll(0, rom);
       handle = core.create(source, rom.length);
       if (handle == nullptr) throw StateError('Could not load demo ROM');
+      // The machine owns its frame size; ask it instead of assuming 240x160.
+      final width = core.frameWidth(handle);
+      final height = core.frameHeight(handle);
+      final pixels = width * height;
+      if (width == 0 || height == 0) throw StateError('Core reported no frame');
+      output = alloc(pixels * 2).cast<Uint16>();
+      if (output == nullptr) throw StateError('Allocation failed');
       saveLength = core.saveSize(handle);
       if (saveLength > 0) {
         saveBuffer = alloc(saveLength).cast<Uint8>();
@@ -129,14 +153,16 @@ Future<void> emulate(
           core.loadSave(handle, saveBuffer, storedSave.length);
         }
       }
-      final rgb = output.asTypedList(_pixels);
-      final rgba = Uint8List(_pixels * 4);
+      final rgb = output.asTypedList(pixels);
+      final rgba = Uint8List(pixels * 4);
       if (token != null) {
         BackgroundIsolateBinaryMessenger.ensureInitialized(token);
         audio = AudioSink();
         await audio.start();
       }
       reply.send(inbox.sendPort);
+      // The session needs the dimensions before the first frame arrives.
+      reply.send([width, height]);
       frames:
       await for (final message in inbox) {
         if (message is! int) {
@@ -163,7 +189,7 @@ Future<void> emulate(
           }
           continue;
         }
-        final status = core.runFrame(handle, message, output);
+        final status = core.runFrame(handle, message, output, pixels);
         if (status != 0) throw StateError('Core stopped: $status');
         _convertFrame(rgb, rgba);
         reply.send(TransferableTypedData.fromList([rgba]));
@@ -187,7 +213,7 @@ Future<void> emulate(
       if (saveBuffer != nullptr) free(saveBuffer.cast());
       if (handle != nullptr) core.destroy(handle);
       free(source.cast());
-      free(output.cast());
+      if (output != nullptr) free(output.cast());
     }
   } catch (error) {
     reply.send(error.toString());

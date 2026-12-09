@@ -8,7 +8,8 @@ Flutter app on Android and headless tools on the desktop.
 | Path | Responsibility |
 | --- | --- |
 | `src/root.zig` | Public API surface: re-exports the guest machine and the frame type. |
-| `src/emulator.zig` | Guest machine: CPU, bus, and video wired into the frame loop, plus save and audio accessors. |
+| `src/machine.zig` | System-neutral machine wrapper: GBA today, Game Boy and Game Boy Color reserved as union members. |
+| `src/emulator.zig` | GBA guest machine: CPU, bus, and video wired into the frame loop, plus save and audio accessors. |
 | `src/core/cpu.zig` | ARM and Thumb decode and execution, banked modes, exceptions, and the HLE interrupt path. |
 | `src/core/bus.zig` | Memory map, I/O register file, open bus, and save-device routing. |
 | `src/core/video.zig` | 228-line timing, Mode 0-5 rendering, windows, mosaic, and color effects. |
@@ -21,6 +22,15 @@ Flutter app on Android and headless tools on the desktop.
 | `tests/integration.zig` | Headless ROM tests: video, input, timing, and fault reporting. |
 | `tools/` | Headless frame export, test-suite runner, and mGBA comparison. |
 | `mobile/` | Flutter Android shell: handheld UI, input, FFI worker, and audio. |
+
+### Systems
+
+`src/machine.zig` wraps the per-system core behind a tagged union. The
+`System` enum (GBA 0, GB 1, GBC 2) is part of the C ABI. Only the GBA variant
+exists today; `create` rejects the other tags so a host never receives a
+half-initialised machine. Everything a host needs (frame size, pixels, audio,
+saves) goes through the wrapper, which is why the Flutter shell and the native
+ABI do not hard-code 240x160 any more.
 
 ## Core design
 
