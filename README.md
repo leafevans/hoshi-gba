@@ -122,5 +122,6 @@ remaining gaps live in [the timing model](docs/timing-model.md).
 
 ## License
 
-HoshiGBA is released under the [Mozilla Public License 2.0](LICENSE).
-Third-party code keeps its original notice; see [THIRD_PARTY.md](THIRD_PARTY.md).
+Copyright (c) 2026 LeafEvans. HoshiGBA is released under the
+[Mozilla Public License 2.0](LICENSE). Third-party code keeps its original
+notice; see [THIRD_PARTY.md](THIRD_PARTY.md).

@@ -1,3 +1,5 @@
+// Copyright (c) 2026 LeafEvans
+//
 // This Source Code Form is subject to the terms of the Mozilla Public
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
@@ -81,6 +83,9 @@ pub const Cpu = struct {
     /// Address of the instruction being executed; data accesses add the code
     /// region's timing penalty relative to that address.
     fetch_addr: u32 = 0,
+    /// Multi-cycle instructions do not fetch ahead, so the next instruction
+    /// fetch is non-sequential instead of sequential.
+    next_fetch_nonseq: bool = false,
 
     const flag_n: u32 = 1 << 31;
     const flag_z: u32 = 1 << 30;
@@ -248,7 +253,7 @@ pub const Cpu = struct {
             // The pipeline holds the instruction two slots ahead, which is what
             // read-only I/O reports as open bus.
             bus.open_bus = bus.read(u16, pc +% prefetch_thumb_bytes) catch bus.open_bus;
-            const fetch_wait = bus.prefetch.fetchCost(pc, 2, bus.waitstates.seq(pc, false));
+            const fetch_wait = self.fetchWait(bus, pc, 2, false);
             chargeFetch(bus, fetch_wait);
             const cycles = try thumb_table[half >> 6](self, bus, half);
             return cycles + fetch_wait;
@@ -256,7 +261,7 @@ pub const Cpu = struct {
         const word = try bus.read(u32, pc);
         bus.open_bus = @truncate(bus.read(u32, pc +% prefetch_arm_bytes) catch @as(u32, bus.open_bus));
         self.instruction = word;
-        const fetch_wait = bus.prefetch.fetchCost(pc, 4, bus.waitstates.seq(pc, true));
+        const fetch_wait = self.fetchWait(bus, pc, 4, true);
         chargeFetch(bus, fetch_wait);
         if (!self.condition(@truncate(word >> 28))) {
             self.regs[15] = pc +% 4;
@@ -265,6 +270,14 @@ pub const Cpu = struct {
         const idx = (((word >> 20) & 0xff) << 4) | ((word >> 4) & 0xf);
         const cycles = try arm_table[idx](self, bus, word);
         return cycles + fetch_wait;
+    }
+
+    fn fetchWait(self: *Cpu, bus: *Bus, pc: u32, bytes: u32, wide: bool) u32 {
+        if (self.next_fetch_nonseq) {
+            self.next_fetch_nonseq = false;
+            return bus.waitstates.nonseq(pc, wide);
+        }
+        return bus.prefetch.fetchCost(pc, bytes, bus.waitstates.seq(pc, wide));
     }
 
     /// Extra cycles a data access by the current instruction costs on top of
@@ -707,6 +720,26 @@ pub const Cpu = struct {
         return 1 + shifted.extra_cycle;
     }
 
+    /// Internal cycles an ARM7TDMI multiply spends on its multiplier operand:
+    /// one per significant byte, counting sign-extension bytes as insignificant
+    /// for signed multiplies.
+    fn multiplyCycles(multiplier: u32, signed: bool) u32 {
+        const one: u32 = 1;
+        const high8 = multiplier & 0xffff_ff00;
+        const high16 = multiplier & 0xffff_0000;
+        const high24 = multiplier & 0xff00_0000;
+        if (signed) {
+            if (high8 == 0xffff_ff00 or high8 == 0) return one;
+            if (high16 == 0xffff_0000 or high16 == 0) return 2;
+            if (high24 == 0xff00_0000 or high24 == 0) return 3;
+        } else {
+            if (high8 == 0) return one;
+            if (high16 == 0) return 2;
+            if (high24 == 0) return 3;
+        }
+        return 4;
+    }
+
     fn armMul(self: *Cpu, _: *Bus, word: u32) Error!u32 {
         const accumulate = word & (1 << 21) != 0;
         const set_flags = word & (1 << 20) != 0;
@@ -729,7 +762,10 @@ pub const Cpu = struct {
             self.setFlag(flag_c, product.carry);
         }
         self.regs[15] +%= 4;
-        return if (accumulate) 3 else 2;
+        self.next_fetch_nonseq = true;
+        // 1S + (m + 1 for an accumulate) internal cycles; the fetch charge is
+        // added by the caller.
+        return 1 + multiplyCycles(rs_val, true) + @intFromBool(accumulate);
     }
 
     fn armMulLong(self: *Cpu, _: *Bus, word: u32) Error!u32 {
@@ -765,7 +801,9 @@ pub const Cpu = struct {
             self.setFlag(flag_c, product.carry);
         }
         self.regs[15] +%= 4;
-        return if (accumulate) 4 else 3;
+        self.next_fetch_nonseq = true;
+        // 1S + m internal cycles, plus one more when accumulating.
+        return 1 + multiplyCycles(s_val, signed) + if (accumulate) @as(u32, 2) else 1;
     }
 
     fn armSingleTransfer(self: *Cpu, bus: *Bus, word: u32) Error!u32 {
@@ -914,6 +952,7 @@ pub const Cpu = struct {
                 try bus.write(u32, addr, self.armReg(15, 12));
                 if (writeback) self.regs[rn] = final_base;
                 self.regs[15] +%= 4;
+                self.next_fetch_nonseq = true;
                 return 3 + wait;
             }
         }
@@ -951,6 +990,7 @@ pub const Cpu = struct {
         }
 
         self.regs[15] +%= 4;
+        self.next_fetch_nonseq = true;
         return cycles + wait;
     }
 
@@ -1359,7 +1399,9 @@ pub const Cpu = struct {
             13 => { // MUL
                 self.regs[rd] = a *% b;
                 self.setNz(self.regs[rd]);
-                cycles = 2;
+                // The destination register is the multiplier operand.
+                cycles = 1 + multiplyCycles(a, true);
+                self.next_fetch_nonseq = true;
             },
             14 => {
                 self.regs[rd] = a & ~b;
@@ -1603,6 +1645,7 @@ pub const Cpu = struct {
             } else {
                 try bus.write(u32, addr, self.regs[15] +% 6);
                 self.regs[15] +%= 2;
+                self.next_fetch_nonseq = true;
                 return 3 + self.dataWait(bus, addr, true);
             }
         }
@@ -1629,6 +1672,7 @@ pub const Cpu = struct {
             self.regs[rb] = final_base;
         }
         self.regs[15] +%= 2;
+        self.next_fetch_nonseq = true;
         return cycles + wait;
     }
 

@@ -18,13 +18,16 @@ CI runs the same steps. A pull request states the behavior change, how it was ve
 Every source file starts with the MPL-2.0 Exhibit A notice:
 
 ```zig
+// Copyright (c) 2026 LeafEvans
+//
 // This Source Code Form is subject to the terms of the Mozilla Public
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 ```
 
-PowerShell scripts use `#` comments for the same three lines. Files ported
-from another project keep their original notice as well; list them in
+New files use the author's own copyright line; do not edit existing ones.
+PowerShell scripts use `#` comments for the same lines. Files ported from
+another project keep their original notice as well; list them in
 [THIRD_PARTY.md](THIRD_PARTY.md).
 
 ## Zig
