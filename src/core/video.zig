@@ -1,4 +1,4 @@
-//! Scanline timing and bitmap rendering.
+//! Scanline timing, layer composition, and bitmap/tile rendering.
 const std = @import("std");
 const Bus = @import("bus.zig").Bus;
 
@@ -37,12 +37,18 @@ pub const Video = struct {
                 if (self.cycle == cycles_per_frame) {
                     self.cycle = 0;
                     wrapped = true;
-                    for (&bus.bg2_cursor, bus.bg2_reference) |*cursor, reference| {
-                        cursor.* = @as(i28, @bitCast(@as(u28, @truncate(reference))));
+                    for (&bus.affine_cursor, bus.affine_reference) |*cursor, reference| {
+                        cursor[0] = @as(i28, @bitCast(@as(u28, @truncate(reference[0]))));
+                        cursor[1] = @as(i28, @bitCast(@as(u28, @truncate(reference[1]))));
                     }
-                } else if (bus.dispcnt & 7 == 1) {
-                    bus.bg2_cursor[0] +%= @as(i16, @bitCast(bus.bg2_matrix[1]));
-                    bus.bg2_cursor[1] +%= @as(i16, @bitCast(bus.bg2_matrix[3]));
+                } else {
+                    const mode = bus.dispcnt & 7;
+                    // Mode 1 drives BG2; mode 2 drives both affine backgrounds.
+                    const affine_count: usize = if (mode == 2) 2 else if (mode == 1) 1 else 0;
+                    for (0..affine_count) |bg| {
+                        bus.affine_cursor[bg][0] +%= @as(i16, @bitCast(bus.affine_matrix[bg][1]));
+                        bus.affine_cursor[bg][1] +%= @as(i16, @bitCast(bus.affine_matrix[bg][3]));
+                    }
                 }
                 bus.vcount = @intCast(self.cycle / cycles_per_line);
                 bus.setDisplayStatus(1, false);
@@ -63,6 +69,17 @@ pub const Video = struct {
         }
         switch (bus.dispcnt & 7) {
             0, 1 => self.renderText(bus, line, pixels),
+            2 => self.renderAffine(bus, line, pixels),
+            5 => {
+                const backdrop = paletteColor(bus, 0);
+                @memset(pixels, backdrop);
+                if (bus.dispcnt & 0x0400 == 0 or line >= 128) return;
+                const page: usize = if (bus.dispcnt & 0x0010 != 0) 0xa000 else 0;
+                const row = page + line * 160 * 2;
+                for (pixels[0..160], 0..) |*pixel, x| {
+                    pixel.* = readHalf(&bus.vram, @intCast(row + x * 2)) & 0x7fff;
+                }
+            },
             3 => {
                 if (bus.dispcnt & 0x0400 == 0) return @memset(pixels, 0);
                 for (pixels, start..) |*pixel, i| {
@@ -81,33 +98,32 @@ pub const Video = struct {
         }
     }
 
-    /// Mode 0: tile backgrounds BG0-BG3 with scroll but no affine transform.
+    /// Mode 0/1: text backgrounds plus, in mode 1, the affine BG2.
     fn renderText(self: *Video, bus: *const Bus, line: usize, pixels: []u16) void {
         _ = self;
-        var layers: [screen_width]PixelLayers = @splat(.{ .top = .{ .color = paletteColor(bus, 0), .layer = 5, .order = 32 } });
+        var layers: [screen_width]PixelLayers = @splat(.{ .top = backdropLayer(bus) });
         var masks: [screen_width]u8 = @splat(0x3f);
-        if (bus.dispcnt & 0xe000 != 0) {
-            @memset(&masks, @truncate(bus.window_out));
-            if (bus.dispcnt & 0x9000 == 0x9000) renderObjects(true, bus, line, &layers, &masks);
-            // Apply the higher-priority rectangular windows last.
-            for ([_]u1{ 1, 0 }) |window| {
-                const shift: u4 = @as(u4, window) * 8;
-                if (bus.dispcnt & (@as(u16, 0x2000) << window) == 0 or
-                    !inWindowRange(line, bus.window_bounds[2 + @as(usize, window)])) continue;
-                for (&masks, 0..) |*mask, x| {
-                    if (inWindowRange(x, bus.window_bounds[window])) mask.* = @truncate(bus.window_in >> shift);
-                }
-            }
-        }
+        applyWindows(bus, line, &layers, &masks);
         const mode1 = bus.dispcnt & 7 == 1;
         for (0..(if (mode1) @as(usize, 2) else 4)) |bg| {
             if (bus.dispcnt & (@as(u16, 0x0100) << @intCast(bg)) == 0) continue;
             renderBackground(bus, @intCast(bg), line, &layers, &masks);
         }
-        if (mode1 and bus.dispcnt & 0x0400 != 0) renderAffineBg2(bus, &layers, &masks);
+        if (mode1 and bus.dispcnt & 0x0400 != 0) renderAffineBackground(bus, 0, line, &layers, &masks);
         if (bus.dispcnt & 0x1000 != 0) renderObjects(false, bus, line, &layers, &masks);
-        const effects = ColorEffects.init(bus);
-        for (pixels, layers, masks) |*pixel, pair, mask| pixel.* = effects.resolve(pair, mask & 0x20 != 0);
+        composite(bus, pixels, layers, masks);
+    }
+
+    /// Mode 2: affine BG2 and BG3, no text backgrounds.
+    fn renderAffine(self: *Video, bus: *const Bus, line: usize, pixels: []u16) void {
+        _ = self;
+        var layers: [screen_width]PixelLayers = @splat(.{ .top = backdropLayer(bus) });
+        var masks: [screen_width]u8 = @splat(0x3f);
+        applyWindows(bus, line, &layers, &masks);
+        if (bus.dispcnt & 0x0400 != 0) renderAffineBackground(bus, 0, line, &layers, &masks);
+        if (bus.dispcnt & 0x0800 != 0) renderAffineBackground(bus, 1, line, &layers, &masks);
+        if (bus.dispcnt & 0x1000 != 0) renderObjects(false, bus, line, &layers, &masks);
+        composite(bus, pixels, layers, masks);
     }
 
     fn renderBackground(bus: *const Bus, bg: u2, line: usize, layers: *[screen_width]PixelLayers, masks: *const [screen_width]u8) void {
@@ -122,11 +138,14 @@ pub const Video = struct {
         const blocks_per_row = map_width / 256;
         const horizontal: u32 = bus.bghofs[bg] & 0x01ff;
         const vertical: u32 = bus.bgvofs[bg] & 0x01ff;
-        const sy = (@as(u32, @intCast(line)) + vertical) % map_height;
+        const mosaic_size = bgMosaicSize(bus, control & 0x40 != 0);
+        const sample_line = line - line % mosaic_size[1];
+        const sy = (@as(u32, @intCast(sample_line)) + vertical) % map_height;
 
         for (layers, 0..) |*pair, x| {
             if (masks[x] & (@as(u8, 1) << bg) == 0) continue;
-            const sx = (@as(u32, @intCast(x)) + horizontal) % map_width;
+            const sample_x = x - x % mosaic_size[0];
+            const sx = (@as(u32, @intCast(sample_x)) + horizontal) % map_width;
             const tile_x = sx & 0xff;
             const tile_y = sy & 0xff;
             const block = sx / 256 + (sy / 256) * blocks_per_row;
@@ -151,27 +170,88 @@ pub const Video = struct {
     }
 };
 
-fn renderAffineBg2(bus: *const Bus, layers: *[screen_width]PixelLayers, masks: *const [screen_width]u8) void {
-    const control = bus.bgcnt[2];
-    const size = @as(i32, 128) << @as(u2, @truncate(control >> 14));
+fn backdropLayer(bus: *const Bus) LayerPixel {
+    return .{ .color = paletteColor(bus, 0), .layer = 5, .order = 32 };
+}
+
+fn composite(bus: *const Bus, pixels: []u16, layers: [screen_width]PixelLayers, masks: [screen_width]u8) void {
+    const effects = ColorEffects.init(bus);
+    for (pixels, layers, masks) |*pixel, pair, mask| pixel.* = effects.resolve(pair, mask & 0x20 != 0);
+}
+
+/// Window masks start from WINOUT and let the higher-priority windows override
+/// the lower ones. Inactive windows leave 0x3F, which enables every layer.
+fn applyWindows(bus: *const Bus, line: usize, layers: *[screen_width]PixelLayers, masks: *[screen_width]u8) void {
+    if (bus.dispcnt & 0xe000 == 0) return;
+    @memset(masks, @truncate(bus.window_out));
+    if (bus.dispcnt & 0x9000 == 0x9000) renderObjects(true, bus, line, layers, masks);
+    for ([_]u1{ 1, 0 }) |window| {
+        const shift: u4 = @as(u4, window) * 8;
+        if (bus.dispcnt & (@as(u16, 0x2000) << window) == 0 or
+            !inWindowRange(line, bus.window_bounds[2 + @as(usize, window)])) continue;
+        for (masks, 0..) |*mask, x| {
+            if (inWindowRange(x, bus.window_bounds[window])) mask.* = @truncate(bus.window_in >> shift);
+        }
+    }
+}
+
+fn bgMosaicSize(bus: *const Bus, enabled: bool) [2]u32 {
+    if (!enabled) return .{ 1, 1 };
+    return .{ (@as(u32, bus.mosaic) & 0xf) + 1, ((@as(u32, bus.mosaic) >> 4) & 0xf) + 1 };
+}
+
+fn objMosaicSize(bus: *const Bus, enabled: bool) [2]u32 {
+    if (!enabled) return .{ 1, 1 };
+    return .{ ((@as(u32, bus.mosaic) >> 8) & 0xf) + 1, ((@as(u32, bus.mosaic) >> 12) & 0xf) + 1 };
+}
+
+/// Mode 1/2 affine background. bg selects BG2 (0) or BG3 (1); the reference
+/// cursor is advanced once per line by PB/PD, so it already covers this line.
+fn renderAffineBackground(bus: *const Bus, bg: u1, line: usize, layers: *[screen_width]PixelLayers, masks: *const [screen_width]u8) void {
+    const control = bus.bgcnt[2 + @as(usize, bg)];
+    const size: i32 = @as(i32, 128) << @as(u2, @truncate(control >> 14));
     const wrap = control & 0x2000 != 0;
     const map = @as(usize, (control >> 8) & 31) * 0x800;
     const tiles = @as(usize, (control >> 2) & 3) * 0x4000;
-    const pa: i16 = @bitCast(bus.bg2_matrix[0]);
-    const pc: i16 = @bitCast(bus.bg2_matrix[2]);
+    const matrix = bus.affine_matrix[bg];
+    const pa: i32 = @as(i16, @bitCast(matrix[0]));
+    const pb: i32 = @as(i16, @bitCast(matrix[1]));
+    const pc: i32 = @as(i16, @bitCast(matrix[2]));
+    const pd: i32 = @as(i16, @bitCast(matrix[3]));
+    const cursor = bus.affine_cursor[bg];
+    const mosaic_size = bgMosaicSize(bus, control & 0x40 != 0);
+    const line_offset: i32 = @intCast(line % mosaic_size[1]);
+    const layer: u3 = @as(u3, 2) + @as(u3, bg);
+    const order = @as(u8, @truncate(control & 3)) * 5 + 1 + @as(u8, layer);
+    const mask_bit: u8 = @as(u8, 1) << layer;
+
     for (layers, masks, 0..) |*pair, mask, x| {
-        if (mask & 4 == 0) continue;
-        var sx = (bus.bg2_cursor[0] +% (@as(i32, @intCast(x)) * pa)) >> 8;
-        var sy = (bus.bg2_cursor[1] +% (@as(i32, @intCast(x)) * pc)) >> 8;
+        if (mask & mask_bit == 0) continue;
+        const sample_x: i32 = @intCast(x - x % mosaic_size[0]);
+        var sx = (cursor[0] +% (sample_x * pa) -% (line_offset * pb)) >> 8;
+        var sy = (cursor[1] +% (sample_x * pc) -% (line_offset * pd)) >> 8;
         if (wrap) {
             sx = @mod(sx, size);
             sy = @mod(sy, size);
         } else if (sx < 0 or sy < 0 or sx >= size or sy >= size) continue;
         const ux: usize = @intCast(sx);
         const uy: usize = @intCast(sy);
-        const tile = bus.vram[(map + (uy / 8) * @as(usize, @intCast(size >> 3)) + ux / 8) & 0xffff];
+        const tile_x: usize = ux / 8;
+        const tile_y: usize = uy / 8;
+        // Affine maps above 128x128 are stored as 2x2 (or 4x4) blocks of
+        // 32x32 tile entries, so a plain row-major walk would misplace them.
+        const tile_index: usize = if (size == 128) blk: {
+            break :blk tile_y * 16 + tile_x;
+        } else blk: {
+            const tiles_per_side: usize = @intCast(size >> 3);
+            const blocks_per_row = tiles_per_side / 32;
+            const block = (tile_y / 32) * blocks_per_row + tile_x / 32;
+            break :blk block * 1024 + (tile_y % 32) * 32 + (tile_x % 32);
+        };
+        const tile = bus.vram[(map + tile_index) & 0xffff];
         const index = bus.vram[tiles + @as(usize, tile) * 64 + (uy & 7) * 8 + (ux & 7)];
-        if (index != 0) pair.insert(.{ .color = paletteColor(bus, index), .layer = 2, .order = @as(u8, @truncate(control & 3)) * 5 + 3 });
+        if (index == 0) continue;
+        pair.insert(.{ .color = paletteColor(bus, index), .layer = layer, .order = order });
     }
 }
 
@@ -207,21 +287,25 @@ fn renderObjects(comptime window_pass: bool, bus: *const Bus, line: usize, layer
         const units: u32 = if (eight_bpp) 2 else 1;
         const tile_base: u32 = (attr2 & 0x03ff) & ~(if (linear) @as(u32, 0) else units - 1);
         const origin: u9 = @truncate(attr1);
+        const mosaic_size = objMosaicSize(bus, attr0 & 0x1000 != 0);
         for (0..area_width) |local_x| {
             const x = origin +% @as(u9, @intCast(local_x));
             // OBJ is above BG on ties; earlier OAM entries win OBJ ties.
             if (x >= screen_width) continue;
             if (!window_pass and (masks[x] & 0x10 == 0 or priority >= obj_priority[x])) continue;
+            // Mosaic samples the top-left of the block anchored at the sprite.
+            const sample_x = local_x - local_x % mosaic_size[0];
+            const sample_y = @as(usize, y) - @as(usize, y) % mosaic_size[1];
             const px, const py = if (matrix) |m| coords: {
-                const dx = @as(i32, @intCast(local_x)) - @as(i32, @intCast(area_width / 2));
-                const dy = @as(i32, y) - @as(i32, @intCast(area_height / 2));
+                const dx = @as(i32, @intCast(sample_x)) - @as(i32, @intCast(area_width / 2));
+                const dy = @as(i32, @intCast(sample_y)) - @as(i32, @intCast(area_height / 2));
                 const sx = ((m[0] * dx + m[1] * dy) >> 8) + @as(i32, @intCast(width / 2));
                 const sy = ((m[2] * dx + m[3] * dy) >> 8) + @as(i32, @intCast(height / 2));
                 if (sx < 0 or sy < 0 or sx >= width or sy >= height) continue;
                 break :coords .{ @as(u32, @intCast(sx)), @as(u32, @intCast(sy)) };
             } else .{
-                if (attr1 & 0x1000 != 0) width - 1 - @as(u32, @intCast(local_x)) else @as(u32, @intCast(local_x)),
-                if (attr1 & 0x2000 != 0) height - 1 - y else @as(u32, y),
+                if (attr1 & 0x1000 != 0) width - 1 - @as(u32, @intCast(sample_x)) else @as(u32, @intCast(sample_x)),
+                if (attr1 & 0x2000 != 0) height - 1 - @as(u32, @intCast(sample_y)) else @as(u32, @intCast(sample_y)),
             };
             const tile_x = (px / 8) * units;
             const tile = if (linear)
@@ -836,4 +920,87 @@ test "VBlank transition triggers VBlank DMA" {
     _ = video.advance(&bus, 2);
     _ = try bus.dma.runPending(&bus);
     try std.testing.expectEqual(@as(u32, 0xdead_beef), try bus.read(u32, 0x0300_0000));
+}
+test "Mode 2 composes two affine backgrounds with their own matrices" {
+    var bus: Bus = .{ .rom = &.{} };
+    var video: Video = .{};
+    try bus.write(u16, 0x0400_0000, 0x0c02); // mode 2, BG2 and BG3 on
+    try bus.write(u16, 0x0500_000a, 0x001f); // palette[5] red
+    try bus.write(u16, 0x0500_0012, 0x03e0); // palette[9] green
+    try bus.write(u16, 0x0400_000c, 0x0180); // BG2: map 1, 8bpp, priority 0
+    try bus.write(u16, 0x0400_000e, 0x0280); // BG3: map 2, 8bpp, priority 0
+    for (0..64) |i| {
+        try bus.write(u8, 0x0600_0000 + @as(u32, @intCast(i)), 5); // tile 0
+        try bus.write(u8, 0x0600_0040 + @as(u32, @intCast(i)), 9); // tile 1
+    }
+    try bus.write(u8, 0x0600_0800, 0); // BG2 map entry 0 -> tile 0
+    try bus.write(u8, 0x0600_1000, 1); // BG3 map entry 0 -> tile 1
+
+    _ = video.advance(&bus, hblank_start);
+    // Equal priority: BG2 has the lower layer, so it wins the tie.
+    try std.testing.expectEqual(@as(u16, 0x001f), video.frame[0]);
+
+    try bus.write(u16, 0x0400_000c, 0x0181); // BG2 priority 1
+    _ = video.advance(&bus, cycles_per_line);
+    try std.testing.expectEqual(@as(u16, 0x03e0), video.frame[screen_width]);
+}
+
+test "512-wide affine maps place tiles in 32x32 blocks" {
+    var bus: Bus = .{ .rom = &.{} };
+    var video: Video = .{};
+    try bus.write(u16, 0x0400_0000, 0x0402); // mode 2, BG2 only
+    try bus.write(u16, 0x0400_000c, 0x8180); // size 512, map 1, 8bpp
+    try bus.write(u16, 0x0500_000e, 0x03e0); // palette[7] green
+    try bus.write(u8, 0x0600_0040, 7); // tile 1, pixel 0
+    // The tile at map coordinate (33, 0) lives at entry 1024 + 1.
+    try bus.write(u8, 0x0600_0800 + 1025, 1);
+    // Start the reference at x = 33 tiles * 8 pixels.
+    try bus.write(u32, 0x0400_0028, 264 * 256);
+    _ = video.advance(&bus, hblank_start);
+    try std.testing.expectEqual(@as(u16, 0x03e0), video.frame[0]);
+}
+
+test "Mode 5 shows the 160x128 bitmap page with the backdrop outside" {
+    var bus: Bus = .{ .rom = &.{} };
+    var video: Video = .{};
+    try bus.write(u16, 0x0500_0000, 0x7c00); // backdrop blue
+    try bus.write(u16, 0x0400_0000, 0x0405); // mode 5, BG2 on, page 0
+    try bus.write(u16, 0x0600_0000, 0x001f);
+    try bus.write(u16, 0x0600_0000 + (10 * 160 + 20) * 2, 0x03e0);
+    _ = video.advance(&bus, hblank_start);
+    try std.testing.expectEqual(@as(u16, 0x001f), video.frame[0]);
+    try std.testing.expectEqual(@as(u16, 0x7c00), video.frame[160]);
+    _ = video.advance(&bus, 10 * cycles_per_line);
+    try std.testing.expectEqual(@as(u16, 0x03e0), video.frame[10 * screen_width + 20]);
+    _ = video.advance(&bus, 120 * cycles_per_line);
+    try std.testing.expectEqual(@as(u16, 0x7c00), video.frame[130 * screen_width]);
+
+    try bus.write(u16, 0x0600_a000, 0x7c1f); // page 1
+    try bus.write(u8, 0x0400_0000, 0x15); // select page 1
+    _ = video.advance(&bus, (lines_per_frame - 130) * cycles_per_line);
+    _ = video.advance(&bus, hblank_start);
+    try std.testing.expectEqual(@as(u16, 0x7c1f), video.frame[0]);
+}
+
+test "BG mosaic samples the top-left pixel of each block" {
+    var bus: Bus = .{ .rom = &.{} };
+    var video: Video = .{};
+    try bus.write(u16, 0x0400_0000, 0x0100); // mode 0, BG0 on
+    try bus.write(u16, 0x0400_0008, 0x01c0); // BG0: map 1, 8bpp, mosaic
+    try bus.write(u16, 0x0400_004c, 3); // 4x1 mosaic
+    // VRAM byte writes repeat the byte across the halfword, so store one
+    // halfword per pixel pair: indices run 1..8 across the tile.
+    for (0..8) |py| {
+        for (0..4) |half| {
+            const low: u16 = @intCast(2 * half + 1);
+            const high: u16 = @intCast(2 * half + 2);
+            try bus.write(u16, 0x0600_0000 + @as(u32, @intCast(py * 8 + half * 2)), (high << 8) | low);
+        }
+    }
+    try bus.write(u8, 0x0600_0800, 0); // map entry 0 -> tile 0
+    for (0..8) |i| try bus.write(u16, 0x0500_0000 + @as(u32, @intCast((i + 1) * 2)), 0x001f + @as(u16, @intCast(i)));
+    _ = video.advance(&bus, hblank_start);
+    try std.testing.expectEqual(@as(u16, 0x001f), video.frame[0]);
+    try std.testing.expectEqual(@as(u16, 0x001f), video.frame[3]);
+    try std.testing.expectEqual(@as(u16, 0x0023), video.frame[4]);
 }

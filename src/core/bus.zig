@@ -37,9 +37,11 @@ pub const Bus = struct {
     bgcnt: [4]u16 = @splat(0),
     bghofs: [4]u16 = @splat(0),
     bgvofs: [4]u16 = @splat(0),
-    bg2_matrix: [4]u16 = .{ 0x100, 0, 0, 0x100 },
-    bg2_reference: [2]u32 = @splat(0),
-    bg2_cursor: [2]i32 = @splat(0),
+    /// Affine parameters for BG2 (index 0) and BG3 (index 1).
+    affine_matrix: [2][4]u16 = .{ .{ 0x100, 0, 0, 0x100 }, .{ 0x100, 0, 0, 0x100 } },
+    affine_reference: [2][2]u32 = .{ .{ 0, 0 }, .{ 0, 0 } },
+    affine_cursor: [2][2]i32 = .{ .{ 0, 0 }, .{ 0, 0 } },
+    mosaic: u16 = 0,
     window_bounds: [4]u16 = @splat(0), // WIN0H, WIN1H, WIN0V, WIN1V
     window_in: u16 = 0,
     window_out: u16 = 0,
@@ -227,10 +229,22 @@ pub const Bus = struct {
                     }
                     return;
                 },
-                0x0400_0020...0x0400_0027 => {
-                    const i = (aligned - 0x0400_0020) / 2;
-                    self.bg2_matrix[i] = mergeHalf(self.bg2_matrix[i], T, aligned & 1, value);
-                    if (T == u32) self.bg2_matrix[i + 1] = @truncate(value >> 16);
+                0x0400_0020...0x0400_003f => {
+                    // BG2 uses 0x20-0x2F, BG3 uses 0x30-0x3F.
+                    const offset = aligned - 0x0400_0020;
+                    const group: u1 = @intCast(offset / 0x10);
+                    const within = offset % 0x10;
+                    if (within < 8) {
+                        const i = within / 2;
+                        self.affine_matrix[group][i] = mergeHalf(self.affine_matrix[group][i], T, aligned & 1, value);
+                        if (T == u32) self.affine_matrix[group][i + 1] = @truncate(value >> 16);
+                    } else {
+                        const i = (within - 8) / 4;
+                        const shift: u5 = @intCast((aligned & 3) * 8);
+                        const mask = @as(u32, std.math.maxInt(T)) << shift;
+                        self.affine_reference[group][i] = ((self.affine_reference[group][i] & ~mask) | (@as(u32, value) << shift)) & 0x0fff_ffff;
+                        self.affine_cursor[group][i] = @as(i28, @bitCast(@as(u28, @truncate(self.affine_reference[group][i]))));
+                    }
                     return;
                 },
                 0x0400_0040...0x0400_0047 => {
@@ -263,12 +277,8 @@ pub const Bus = struct {
                     }
                     return;
                 },
-                0x0400_0028...0x0400_002f => {
-                    const i = (aligned - 0x0400_0028) / 4;
-                    const shift: u5 = @intCast((aligned & 3) * 8);
-                    const mask = @as(u32, std.math.maxInt(T)) << shift;
-                    self.bg2_reference[i] = ((self.bg2_reference[i] & ~mask) | (@as(u32, value) << shift)) & 0x0fff_ffff;
-                    self.bg2_cursor[i] = @as(i28, @bitCast(@as(u28, @truncate(self.bg2_reference[i]))));
+                0x0400_004c, 0x0400_004d => {
+                    self.mosaic = mergeHalf(self.mosaic, T, aligned & 1, value);
                     return;
                 },
                 // Unimplemented I/O ignores writes, like hardware.
