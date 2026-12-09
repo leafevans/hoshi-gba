@@ -105,6 +105,13 @@ pub const Emulator = struct {
             self.total_cycles += cycles;
             const started = self.bus.timers.enabledMask() & ~enabled_before;
             self.bus.irq_flags |= self.bus.timers.advanceSkipping(cycles, started);
+            // Direct sound plays one FIFO sample per selected timer overflow.
+            if (self.bus.timers.last_overflows & 1 != 0) self.bus.sound.timerOverflow(0);
+            if (self.bus.timers.last_overflows & 2 != 0) self.bus.sound.timerOverflow(1);
+            self.bus.sound.advance(cycles);
+            // Direct sound refills its FIFO with DMA1/2 in "special" timing.
+            if (self.bus.sound.fifoNeedsRefill(0)) self.bus.dma.triggerSpecial(1);
+            if (self.bus.sound.fifoNeedsRefill(1)) self.bus.dma.triggerSpecial(2);
             const wrapped = self.video.advance(&self.bus, cycles);
             if (stalled) {
                 self.dma_stall -= cycles;
@@ -137,6 +144,12 @@ pub const Emulator = struct {
             .instruction = self.cpu.instruction,
             .address = if (err == error.UnmappedAddress) bus_mod.Bus.last_unmapped_address else null,
         };
+    }
+
+    /// Copy interleaved stereo 16-bit samples at 32768 Hz out of the mixer and
+    /// report how many were written.
+    pub fn readAudio(self: *Emulator, out: []i16) usize {
+        return self.bus.sound.readSamples(out);
     }
 
     /// Borrow the current 240x160 frame in row-major GBA RGB555 (red in bits 0-4).

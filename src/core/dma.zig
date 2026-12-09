@@ -96,6 +96,15 @@ pub const Dma = struct {
         }
     }
 
+    /// A sound-FIFO refill request for the channel whose start timing is
+    /// "special" (11b). The count reloads per burst, like the hardware does.
+    pub fn triggerSpecial(self: *Dma, index: u2) void {
+        const ch = &self.channels[index];
+        if (!ch.enabled() or ch.startTiming() != 3) return;
+        ch.internal_count = if (ch.count == 0) 0x4000 else ch.count;
+        ch.pending = true;
+    }
+
     pub const Completion = struct { irq_mask: u16 = 0, cycles: u32 = 0 };
 
     pub fn runPending(self: *Dma, bus: anytype) !u16 {

@@ -24,6 +24,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 - Android Flutter shell with a handheld UI, multi-touch controls, and a native core loaded over FFI.
 - `src/mobile.zig` C ABI plus `zig build android-core` / `android-core-x86_64`, linked against bionic with the NDK.
 - The Android shell can open a .gba file through the system picker, which replaces the running ROM without storage permissions.
+- PSG and direct-sound audio: four synthesis channels with envelopes, length counters, sweep, wave RAM, and noise, two DMA-fed direct-sound FIFOs, and a stereo 32768 Hz mixer exposed through `Emulator.readAudio` and `hoshi_read_audio`. The Android shell does not play the samples yet.
 - Mode 2 (two affine backgrounds with independent matrices and reference points), Mode 5 (160x128 direct colour with page flipping), and background/OBJ mosaic. Affine maps above 128x128 now use the hardware 32x32-tile block layout.
 - High-level BIOS services: `Div`/`DivArm`, `Sqrt`, `ArcTan`, `ArcTan2`, `BgAffineSet`, `ObjAffineSet`, `BitUnPack`, LZ77/RLE/Huffman decompression, the difference filters, `RegisterRamReset`, `Halt`/`Stop`, `MidiKey2Freq`, and the BIOS checksum. The sound-driver calls are stubs and `SoftReset` restarts at the cartridge entry point. The mGBA Test Suite BIOS math cases now pass 615 of 615.
 

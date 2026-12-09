@@ -170,7 +170,14 @@ pub const Bus = struct {
                 },
                 // The suite writes to the mGBA log even if its handshake fails.
                 sound_mod.Sound.base...sound_mod.Sound.last => {
-                    self.sound.writeHalf(address, @truncate(value));
+                    // A word write covers two registers, and the FIFO ports
+                    // consume both halves as sample bytes.
+                    if (T == u32) {
+                        self.sound.writeHalf(aligned, @truncate(value));
+                        self.sound.writeHalf(aligned + 2, @truncate(value >> 16));
+                    } else {
+                        self.sound.writeHalf(aligned, @truncate(value));
+                    }
                     return;
                 },
                 0x04ff_f600...0x04ff_f701, 0x04ff_f780, 0x04ff_f781 => return,

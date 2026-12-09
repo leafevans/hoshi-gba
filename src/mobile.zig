@@ -44,6 +44,27 @@ export fn hoshi_run_frame(session: ?*Session, keys: u16, output: ?[*]u16, capaci
     return 0;
 }
 
+/// Copy interleaved stereo 16-bit samples at 32768 Hz. Returns the number of
+/// samples written, which never exceeds `capacity`.
+export fn hoshi_read_audio(session: ?*Session, output: ?[*]i16, capacity: usize) usize {
+    const instance = session orelse return 0;
+    const samples = output orelse return 0;
+    return instance.emu.readAudio(samples[0..capacity]);
+}
+
+test "mobile ABI exposes mixed audio samples" {
+    var rom: [0xc0]u8 = @splat(0);
+    rom[0..4].* = .{ 0xfe, 0xff, 0xff, 0xea }; // b .
+    const session = hoshi_create(&rom, rom.len) orelse return error.CreateFailed;
+    defer hoshi_destroy(session);
+    var frame: gba.Frame = @splat(0);
+    try std.testing.expectEqual(@as(i32, 0), hoshi_run_frame(session, 0, &frame, frame.len));
+    var samples: [1024]i16 = undefined;
+    const count = hoshi_read_audio(session, &samples, samples.len);
+    try std.testing.expect(count > 0);
+    try std.testing.expectEqual(@as(usize, 0), hoshi_read_audio(session, null, 8));
+}
+
 test "mobile ABI owns ROM bytes and copies a complete frame" {
     var rom: [0xc0]u8 = @splat(0);
     rom[0..4].* = .{ 0xfe, 0xff, 0xff, 0xea }; // b .
