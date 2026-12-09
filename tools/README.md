@@ -7,6 +7,7 @@ Development helpers only. Nothing here ships in the Android app or runs as part 
 | --- | --- |
 | `dump_frame.zig` | Headless ROM replay: runs a ROM for a key sequence and writes the final 240x160 RGB555 frame. Built by `zig build frame-dump`. |
 | `compare_frames.ps1` | Windows: replays the same sequence through HoshiGBA and the mGBA libretro core, then diffs the frames pixel by pixel. |
+| `run_suite.ps1` | Boots one mGBA Test Suite section and prints its pass/total score. |
 | `mgba_frame.c` | The libretro frontend that `compare_frames.ps1` builds. Loads a core, feeds key masks, writes one RGB555 frame. |
 
 ## Compatibility probe
@@ -31,8 +32,16 @@ the frame dump and are the quickest way to localise a hang or a timing mismatch.
 
 The test ROM is rebuilt outside the repository and is not committed: clone the
 [mGBA Test Suite](https://github.com/mgba-emu/suite) and run `make` in the
-`devkitpro/devkitarm` image. Drive the menu with 20 idle frames, one Down press
-per suite, A to start, then 300 idle frames:
+`devkitpro/devkitarm` image. `run_suite.ps1` drives the menu (20 idle frames, one
+Down press per suite, A to start, then idle frames) and reads the section's
+result log:
+
+```powershell
+zig build frame-dump
+.\tools\run_suite.ps1 -Suite 4 -Frames 200 -Rom path\to\suite.gba
+```
+
+The baseline table below was measured with the same navigation:
 
 | Suite | Result |
 | --- | --- |

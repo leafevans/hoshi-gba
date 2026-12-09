@@ -39,6 +39,7 @@ zig fmt --check build.zig build.zig.zon src tests tools
 ```
 
 - [Fixture instructions](tests/fixtures/README.md): rebuild the original ROM or run it in mGBA for comparison.
+- [Suite runner](tools/run_suite.ps1): boot one mGBA Test Suite section and read its score.
 - [Contributing](CONTRIBUTING.md): Zig style, comments, testing, and Git conventions.
 - [Architecture](docs/architecture.md): core/host boundary and current limitations.
 - [Changelog](CHANGELOG.md): user-visible changes and release history.

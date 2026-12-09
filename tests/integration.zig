@@ -1,3 +1,5 @@
+//! Headless ROM tests: video output, input sampling, DMA and timer behavior,
+//! and fault reporting, driven through the public `hoshi_gba` API.
 const std = @import("std");
 const gba = @import("hoshi_gba");
 

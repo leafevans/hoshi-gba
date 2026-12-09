@@ -28,7 +28,7 @@ pub fn build(b: *std.Build) void {
     b.step("frame-dump", "Build the headless frame export tool").dependOn(&install_frame_dump.step);
 
     const integration = b.createModule(.{
-        .root_source_file = b.path("tests/mode3.zig"),
+        .root_source_file = b.path("tests/integration.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{.{ .name = "hoshi_gba", .module = core }},

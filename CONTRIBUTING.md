@@ -44,6 +44,7 @@ file or config paths to `zlint`, as those arguments can fail or scan zero files.
 `tools/` holds development harnesses: they are not part of the emulator and do not run in `zig build test`.
 
 - `compare_frames.ps1` diffs a headless replay against the mGBA libretro core. It needs the core as a local file; the pinned version and current results live in [docs/architecture.md](docs/architecture.md).
+- `run_suite.ps1` boots one mGBA Test Suite section and prints its pass/total score; the suite ROM is not committed.
 - C follows [`.clang-format`](.clang-format) and the checks in [`.clang-tidy`](.clang-tidy). Run `clang-format -i tools/*.c` and `clang-tidy tools/*.c`; both must stay silent, and `zig cc -std=c11 -Wall -Wextra -Wpedantic` must stay warning-free.
 - [`compile_flags.txt`](compile_flags.txt) feeds clangd the same flags, so the editor reports what the gates report. All tool configuration belongs in the repository, never in a user-wide file.
 

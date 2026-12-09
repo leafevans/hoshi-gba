@@ -56,7 +56,7 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, args[1], "--trace-timer")) {
         if (args.len < 3) return error.InvalidArguments;
         const emu = try loadRom(init, args[2], null);
-        gba.instruction_hook = traceTimer;
+        emu.hook = traceTimer;
         for (args[3..], 1..) |input, number| {
             emu.setKeys(try std.fmt.parseInt(u10, input, 0));
             emu.runToVBlank() catch |err| {
