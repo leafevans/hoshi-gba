@@ -29,9 +29,11 @@ runs `zig build android-core` and `zig build android-core-x86_64`, and packages
 both `arm64-v8a` and `x86_64` libraries. A local Android SDK with the Flutter
 NDK version, the Zig toolchain, and `flutter pub get` are required.
 
+Gradle's Kotlin daemon can stall when a sandbox blocks its sockets or named pipes;
+forcing in-process compilation avoids it and still finishes in a few minutes:
+
 ```sh
-flutter build apk --debug
-flutter build apk --debug --target-platform android-x64   # emulator
+flutter build apk --debug --target-platform android-x64 --android-project-arg=-Pkotlin.compiler.execution.strategy=in-process
 ```
 
 The NDK path comes from Gradle's `android.ndkDirectory`, so the standalone Zig
@@ -39,6 +41,19 @@ step needs it passed explicitly: `zig build android-core -Dandroid-ndk=<ndk root
 
 On networks where `download.flutter.io` is unreachable, set
 `FLUTTER_STORAGE_BASE_URL=https://storage.flutter-io.cn` before building.
+
+### Device check
+
+Run on the Android 16 x86_64 emulator with SwiftShader and a debug build:
+
+- The app starts, shows the bundled ROM, and opens a pushed `.gba` through the
+  picker; holding the on-screen Right button moves the guest block, so touch
+  input reaches the core.
+- The audio channel opens a 32768 Hz stereo `AudioTrack` and is fed every frame.
+  The emulator renders below realtime, so the track underruns and restarts about
+  once a second; on hardware at 60 fps the producer keeps pace.
+- The save file appears in the app files directory (`save-<game code>.sav`,
+  32 KiB for the SRAM fixture).
 
 ## Test
 
