@@ -34,13 +34,17 @@ per suite, A to start, then 300 idle frames:
 
 | Suite | Result |
 | --- | --- |
-| Memory | 1346/1552 pass |
+| Memory | 1362/1552 pass |
 | DMA | 898/1244 pass |
 | Timer count-up | 28/936 pass |
 | Timer IRQ | 65/90 pass |
 | I/O read | 130/130 pass |
 
 The remaining failures are timer accuracy and unimplemented I/O, not startup.
+The one memory case still failing, ROM out-of-bounds load, bakes the data layout
+of the ROM it was built with into its expected values; rebuilding the suite with
+a different toolchain moves that data and makes the case fail even when the
+mirroring is correct.
 See the [timing baseline](../docs/architecture.md#timing-baseline) for the
 current comparison numbers.
 

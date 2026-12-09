@@ -231,7 +231,14 @@ pub const Cpu = struct {
                 if (!fill) src +%= 4;
                 dst +%= 4;
             } else {
-                const value: u16 = if (fill) @truncate(src) else try bus.read(u16, src);
+                // An odd source reads the byte at that address zero-extended,
+                // which is what the hardware reports for an unaligned set.
+                const value: u16 = if (fill)
+                    @truncate(src)
+                else if (src & 1 != 0)
+                    try bus.read(u8, src)
+                else
+                    try bus.read(u16, src);
                 try bus.write(u16, dst, value);
                 if (!fill) src +%= 2;
                 dst +%= 2;
@@ -1718,6 +1725,15 @@ test "CpuSet copies and fills, CpuFastSet rounds to eight words" {
     cpu.regs[2] = (1 << 26) | 1;
     try cpu.biosCpuSet(&bus);
     try std.testing.expectEqual(@as(u32, 0x1122_3344), try bus.read(u32, 0x0200_0034));
+
+    // A 16-bit set from an odd source reports the high byte of each halfword.
+    try bus.write(u32, 0x0200_0050, 0xcafe_babe);
+    cpu.regs[0] = 0x0200_0051;
+    cpu.regs[1] = 0x0200_0060;
+    cpu.regs[2] = 2;
+    try cpu.biosCpuSet(&bus);
+    try std.testing.expectEqual(@as(u16, 0x00ba), try bus.read(u16, 0x0200_0060));
+    try std.testing.expectEqual(@as(u16, 0x00ca), try bus.read(u16, 0x0200_0062));
 
     try bus.write(u32, 0x0200_0040, 0x1111_2222);
     cpu.regs[0] = 0x0200_0040;
