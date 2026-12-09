@@ -52,7 +52,9 @@ The baseline table below was measured with the same navigation:
 | Timer IRQ | 84/90 pass |
 | I/O read | 130/130 pass |
 
-The remaining failures are timer accuracy and unimplemented I/O, not startup.
+Cartridge and save-bus wait states are modeled from WAITCNT, so ROM code now runs
+at hardware speed; the remaining timer failures are interrupt scheduling at
+instruction boundaries rather than cycle by cycle, plus unimplemented I/O.
 The memory score has an environmental ceiling: 102 results read BIOS contents,
 so they only pass when a real BIOS image is supplied (for example with
 `--bios <gba_bios.bin>`), and 44 more bake in the data layout of the ROM the

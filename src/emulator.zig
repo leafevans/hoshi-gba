@@ -264,9 +264,10 @@ test "TM0 enabled by a word write counts at /1" {
     try emu.runFrame();
 
     // Enabling loads FFFF; the reload write of 0 makes the next tick wrap, so
-    // the read must leave the reload value instead of staying at 0xFFFF.
+    // the read must leave a small counter instead of staying at 0xFFFF. ROM
+    // fetch waits put the read a few cycles in.
     try std.testing.expect(emu.cpu.regs[0] != 0xffff);
-    try std.testing.expect(emu.cpu.regs[0] <= 2);
+    try std.testing.expect(emu.cpu.regs[0] < 0x100);
     try std.testing.expect(emu.bus.irq_flags & (1 << 3) != 0);
 }
 

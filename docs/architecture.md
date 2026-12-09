@@ -96,8 +96,16 @@ the cartridge IRQ vector at `0x08000040` when it is zero.
 
 ## Timing model
 
-Instruction costs are charged per instruction, not per bus cycle:
+Instruction costs are charged per instruction, not per bus cycle. The memory
+controller is programmed through WAITCNT and applied per access, using the region
+tables in [`src/core/waitstates.zig`](../src/core/waitstates.zig):
 
+- An instruction fetch pays the code region's sequential wait.
+- A load or store pays the target region's non-sequential wait plus the code
+  region's non-sequential/sequential difference.
+- LDM/STM and PUSH/POP pay one non-sequential cycle, sequential cycles for the
+  remaining registers, and the code penalty once.
+- A branch pays the refill cost of the target region.
 - A timer register write lands after the store's first cycle, so one cycle is
   charged before the write and the rest after it; a channel enabled by that write
   starts counting on the next instruction.
@@ -107,9 +115,12 @@ Instruction costs are charged per instruction, not per bus cycle:
 - A timed DMA transfer from EWRAM to IWRAM stalls the CPU while timers and video
   keep advancing; the transfer itself is atomic rather than beat by beat.
 
-Instruction fetch and CPU bus wait states are not modeled, so code running from
-ROM is faster than hardware and the remaining timer cases miss by a few cycles.
-See the [timing baseline](#timing-baseline) for the measured gap.
+The prefetch buffer is not modeled: the WAITCNT prefetch bit is stored, but a
+fetch is always charged as a full access, so code in ROM is slightly slower than
+hardware when prefetch would have overlapped the fetch with the instruction. The
+remaining timer cases miss by a few cycles because interrupts are scheduled at
+instruction boundaries rather than cycle by cycle. See the
+[timing baseline](#timing-baseline) for the measured gap.
 
 ### Timing baseline
 
@@ -119,15 +130,19 @@ sample 2 encode the results:
 
 | Measurement | HoshiGBA before | HoshiGBA now | mGBA |
 | --- | ---: | ---: | ---: |
-| First TM0 read after enabling `/1` | 2 | 2 | 7 |
-| TM0 delta, DMA disabled (16 or 64 words) | 5 | 5 | 19 |
-| TM0 delta, DMA enabled (16 words) | 5 | 119 | 133 |
-| TM0 delta, DMA enabled (64 words) | 5 | 455 | 469 |
+| First TM0 read after enabling `/1` | 2 | 0 | 7 |
+| TM0 delta, DMA disabled (16 or 64 words) | 5 | 19 | 19 |
+| TM0 delta, DMA enabled (16 words) | 119 | 133 | 133 |
+| TM0 delta, DMA enabled (64 words) | 455 | 469 | 469 |
 
-Subtracting the disabled control gives an added DMA stall of 114 or 450 cycles in
-both emulators. This matches two setup cycles plus six cycles per 32-bit EWRAM
-read and one per IWRAM write. The IRQ fixture verifies callback delivery and
-return, not interrupt latency.
+Three of the four measurements now match mGBA exactly: with cartridge wait states
+modeled, the surrounding instruction cycles grow from 5 to 19, which is the whole
+gap the probe showed before. The first counter read still differs because the
+instruction that enables the timer skips the rest of its own cycles; the timer-IRQ
+suite requires that behavior. Subtracting the disabled control gives an added DMA
+stall of 114 or 450 cycles in both emulators, matching two setup cycles plus six
+cycles per 32-bit EWRAM read and one per IWRAM write. The IRQ fixture verifies
+callback delivery and return, not interrupt latency.
 
 ## Mobile shell
 
@@ -224,8 +239,9 @@ known but not yet aligned with hardware.
 
 ## Known limitations
 
-- No cycle-accurate fetch, prefetch, or CPU bus wait states, so ROM code runs
-  faster than hardware and timer cases miss by a few cycles.
+- No prefetch buffer or per-cycle interrupt scheduling; fetches are charged per
+  access and interrupts land on instruction boundaries, so a few timer cases
+  still miss by a cycle or two.
 - The HLE BIOS covers the documented software interrupts, not the boot code or
   the sound driver's playback engine.
 - No RTC save type, no EEPROM settle timing, and FLASH busy polling reports ready

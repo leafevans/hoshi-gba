@@ -24,6 +24,16 @@ fn expectBlock(frame: *const gba.Frame, x: usize, y: usize) !void {
     }
 }
 
+/// Tick until the block at (x, y) shows `color`, so a fixture is not tied to
+/// how many instructions it needs to finish its startup work.
+fn tickUntilBlock(emu: *gba.Emulator, x: usize, y: usize, color: u16, limit: usize) !void {
+    for (0..limit) |_| {
+        try tick(emu);
+        const pixel = emu.framebuffer()[y * gba.screen_width + x];
+        if (pixel == color) return;
+    }
+}
+
 fn tick(emu: *gba.Emulator) !void {
     emu.runFrame() catch |err| {
         if (emu.fault) |fault| std.debug.print("guest fault at {x}: {?x} ({s})\n", .{ fault.pc, fault.instruction, @errorName(err) });
@@ -158,8 +168,9 @@ test "Immediately following CPU read includes the DMA3 RAM stall in TM0" {
     defer std.testing.allocator.destroy(emu);
     try emu.init(@embedFile("fixtures/timing_probe.gba"));
     try emu.runToVBlank();
-    // 5 surrounding instruction cycles, 2 setup cycles, 7 cycles per word.
-    try std.testing.expectEqual(@as(u16, 5 + 2 + 64 * 7), emu.framebuffer()[1]);
+    // 19 surrounding instruction cycles (ROM fetch waits included), 2 setup
+    // cycles, and 7 cycles per word. This matches mGBA's measured 469.
+    try std.testing.expectEqual(@as(u16, 19 + 2 + 64 * 7), emu.framebuffer()[1]);
 }
 
 test "Timer ROM observes overflow IF, acknowledges IRQ, and resumes mainline" {
@@ -188,8 +199,9 @@ test "C/Thumb Mode 3 ROM runs stack calls, moves block, and changes color" {
     defer allocator.destroy(emu);
 
     try emu.init(thumb_rom);
-    try tick(emu);
-    try tick(emu);
+    // The C runtime clears VRAM at startup; with cartridge wait states that
+    // takes a few frames, so wait for the block instead of counting frames.
+    try tickUntilBlock(emu, 40, 60, 0x03e0, 16);
     try expectColoredBlock(emu.framebuffer(), 40, 60, 0x03e0);
 
     emu.setKeys((1 << 4) | (1 << 0)); // Right + A

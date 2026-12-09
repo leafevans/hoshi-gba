@@ -4,6 +4,7 @@ const dma_mod = @import("dma.zig");
 const timers_mod = @import("timers.zig");
 const sound_mod = @import("sound.zig");
 const save_mod = @import("save.zig");
+const waitstates_mod = @import("waitstates.zig");
 
 pub const rom_base: u32 = 0x0800_0000;
 pub const Error = error{ UnmappedAddress, ReadOnly };
@@ -58,6 +59,7 @@ pub const Bus = struct {
     ime: u16 = 0,
     dma: dma_mod.Dma = .{},
     timers: timers_mod.Timers = .{},
+    waitstates: waitstates_mod.Waitstates = .{},
     /// A timer register write lands after the store's first cycle, so one
     /// cycle is charged before the write and the rest after it.
     timer_write_charge: u32 = 0,
@@ -238,6 +240,10 @@ pub const Bus = struct {
                 0x0400_0202 => {
                     const clear: u16 = if (T == u8) value else @truncate(value);
                     self.irq_flags &= ~clear;
+                    return;
+                },
+                0x0400_0204 => {
+                    self.waitstates.adjust(@truncate(value));
                     return;
                 },
                 0x0400_0208 => {
@@ -425,6 +431,7 @@ pub const Bus = struct {
             0x0400_0134 => self.rcnt,
             0x0400_0200 => self.ie,
             0x0400_0202 => self.irq_flags,
+            0x0400_0204 => self.waitstates.raw,
             0x0400_0208 => self.ime,
             0x0400_020a => 0,
             sound_mod.Sound.base...sound_mod.Sound.last => self.sound.readHalf(address, self.open_bus),
@@ -623,6 +630,19 @@ test "cartridge SRAM mirrors an erased 32 KiB byte bus" {
     try std.testing.expectEqual(@as(u32, 0xaaaa_aaaa), try bus.read(u32, base + 3));
     try bus.write(u8, base + 0x8000, 0x57);
     try std.testing.expectEqual(@as(u8, 0x57), try bus.read(u8, base));
+}
+
+test "WAITCNT reprograms the ROM window and reads back" {
+    const rom: [0xc0]u8 = @splat(0);
+    var bus: Bus = .{ .rom = &rom };
+    // WS0 first access = 3 wait states, second access = 2.
+    try bus.write(u16, 0x0400_0204, 0x000c);
+    try std.testing.expectEqual(@as(u16, 0x000c), try bus.read(u16, 0x0400_0204));
+    try std.testing.expectEqual(@as(u32, 8), bus.waitstates.nonseq(0x0800_0000, false));
+    try std.testing.expectEqual(@as(u32, 2), bus.waitstates.seq(0x0800_0000, false));
+    // 32-bit timing derives from the 16-bit values.
+    try std.testing.expectEqual(@as(u32, 11), bus.waitstates.nonseq(0x0800_0000, true));
+    try std.testing.expectEqual(@as(u32, 5), bus.waitstates.seq(0x0800_0000, true));
 }
 
 test "RCNT accepts the suite startup write and masks reserved bits" {

@@ -67,6 +67,9 @@ pub const Cpu = struct {
     /// True when the previous step retired no guest instruction (an interrupt
     /// entry or the BIOS stub), so a still-pending request is entered at once.
     step_was_busy: bool = false,
+    /// Address of the instruction being executed; data accesses add the code
+    /// region's timing penalty relative to that address.
+    fetch_addr: u32 = 0,
 
     const flag_n: u32 = 1 << 31;
     const flag_z: u32 = 1 << 30;
@@ -214,23 +217,47 @@ pub const Cpu = struct {
         }
         self.instruction = null;
         self.step_was_busy = false;
+        self.fetch_addr = pc;
         if (self.isThumb()) {
             const half = try bus.read(u16, pc);
             self.instruction = half;
             // The pipeline holds the instruction two slots ahead, which is what
             // read-only I/O reports as open bus.
             bus.open_bus = bus.read(u16, pc +% prefetch_thumb_bytes) catch bus.open_bus;
-            return try thumb_table[half >> 6](self, bus, half);
+            const cycles = try thumb_table[half >> 6](self, bus, half);
+            return cycles + bus.waitstates.seq(pc, false);
         }
         const word = try bus.read(u32, pc);
         bus.open_bus = @truncate(bus.read(u32, pc +% prefetch_arm_bytes) catch @as(u32, bus.open_bus));
         self.instruction = word;
         if (!self.condition(@truncate(word >> 28))) {
             self.regs[15] = pc +% 4;
-            return 1;
+            return 1 + bus.waitstates.seq(pc, true);
         }
         const idx = (((word >> 20) & 0xff) << 4) | ((word >> 4) & 0xf);
-        return try arm_table[idx](self, bus, word);
+        const cycles = try arm_table[idx](self, bus, word);
+        return cycles + bus.waitstates.seq(pc, true);
+    }
+
+    /// Extra cycles a data access by the current instruction costs on top of
+    /// its base timing: the target region's non-sequential wait plus the code
+    /// region's non-sequential/sequential difference.
+    fn dataWait(self: *Cpu, bus: *Bus, address: u32, wide: bool) u32 {
+        return bus.waitstates.data(self.fetch_addr, address, wide);
+    }
+
+    /// Refill cost of a branch to `target`.
+    fn branchWait(_: *Cpu, bus: *Bus, target: u32, wide: bool) u32 {
+        return bus.waitstates.branch(target, wide);
+    }
+
+    /// Extra cycles for an LDM/STM-style burst: the first transfer is
+    /// non-sequential and the rest are sequential, plus the code penalty once.
+    fn burstWait(self: *Cpu, bus: *Bus, address: u32, count: u32) u32 {
+        if (count == 0) return 0;
+        const waits = bus.waitstates;
+        return waits.nonseq(address, true) + (count - 1) * waits.seq(address, true) +
+            (waits.nonseq(self.fetch_addr, true) - waits.seq(self.fetch_addr, true));
     }
 
     /// BIOS IntrWait/VBlankIntrWait. The handler acknowledges sources by setting
@@ -443,22 +470,22 @@ pub const Cpu = struct {
         return error.UnsupportedInstruction;
     }
 
-    fn armBx(self: *Cpu, _: *Bus, word: u32) Error!u32 {
+    fn armBx(self: *Cpu, bus: *Bus, word: u32) Error!u32 {
         if (word & 0x0fff_fff0 != 0x012f_ff10) return error.UnsupportedInstruction;
         const rm: u4 = @truncate(word);
         const dest = self.armReg(rm, 8);
         const thumb = dest & 1 != 0;
         self.setFlag(flag_t, thumb);
         self.regs[15] = dest & (if (thumb) @as(u32, 0xffff_fffe) else 0xffff_fffc);
-        return 3;
+        return 3 + self.branchWait(bus, self.regs[15], !thumb);
     }
 
-    fn armBranch(self: *Cpu, _: *Bus, word: u32) Error!u32 {
+    fn armBranch(self: *Cpu, bus: *Bus, word: u32) Error!u32 {
         const pc = self.regs[15];
         const offset: i24 = @bitCast(@as(u24, @truncate(word)));
         if (word & (1 << 24) != 0) self.regs[14] = pc +% 4;
         self.regs[15] = pc +% 8 +% @as(u32, @bitCast(@as(i32, offset) * 4));
-        return 3;
+        return 3 + self.branchWait(bus, self.regs[15], true);
     }
 
     fn armMrs(self: *Cpu, _: *Bus, word: u32) Error!u32 {
@@ -712,6 +739,8 @@ pub const Cpu = struct {
         const base = self.armReg(rn, 8);
         const adjusted = if (up) base +% offset else base -% offset;
         const addr = if (pre) adjusted else base;
+        const wide = !byte_mode;
+        const wait = self.dataWait(bus, addr, wide);
 
         if (load) {
             const val: u32 = if (byte_mode)
@@ -725,7 +754,7 @@ pub const Cpu = struct {
             self.regs[rd] = val;
             if (rd == 15) {
                 self.regs[15] &= 0xffff_fffc;
-                return 5;
+                return 5 + wait + self.branchWait(bus, self.regs[15], true);
             }
         } else {
             const stored = self.armReg(rd, 12);
@@ -738,7 +767,7 @@ pub const Cpu = struct {
         }
 
         self.regs[15] +%= 4;
-        return if (load) 3 else 2;
+        return (if (load) @as(u32, 3) else 2) + wait;
     }
 
     fn armHalfTransfer(self: *Cpu, bus: *Bus, word: u32) Error!u32 {
@@ -759,6 +788,7 @@ pub const Cpu = struct {
         const base = self.armReg(rn, 8);
         const adjusted = if (up) base +% offset else base -% offset;
         const addr = if (pre) adjusted else base;
+        const wait = self.dataWait(bus, addr, false);
 
         if (load) {
             const val: u32 = switch (sh) {
@@ -777,7 +807,7 @@ pub const Cpu = struct {
             self.regs[rd] = val;
             if (rd == 15) {
                 self.regs[15] &= 0xffff_fffc;
-                return 5;
+                return 5 + wait + self.branchWait(bus, self.regs[15], true);
             }
         } else {
             if (sh != 1) return error.UnsupportedInstruction;
@@ -786,7 +816,7 @@ pub const Cpu = struct {
         }
 
         self.regs[15] +%= 4;
-        return if (load) 3 else 2;
+        return (if (load) @as(u32, 3) else 2) + wait;
     }
 
     fn armBlockTransfer(self: *Cpu, bus: *Bus, word: u32) Error!u32 {
@@ -819,16 +849,17 @@ pub const Cpu = struct {
         };
 
         var cycles: u32 = 1;
+        const wait = self.burstWait(bus, addr, count);
         if (empty) {
             if (load) {
                 self.regs[15] = try bus.read(u32, addr) & 0xffff_fffc;
                 if (writeback) self.regs[rn] = final_base;
-                return 5;
+                return 5 + wait + self.branchWait(bus, self.regs[15], true);
             } else {
                 try bus.write(u32, addr, self.armReg(15, 12));
                 if (writeback) self.regs[rn] = final_base;
                 self.regs[15] +%= 4;
-                return 3;
+                return 3 + wait;
             }
         }
 
@@ -860,11 +891,12 @@ pub const Cpu = struct {
                 self.writeCpsr(self.spsr);
             }
             if (self.isThumb()) self.regs[15] &= 0xffff_fffe else self.regs[15] &= 0xffff_fffc;
-            return cycles + 2;
+            const thumb = self.isThumb();
+            return cycles + 2 + wait + self.branchWait(bus, self.regs[15], !thumb);
         }
 
         self.regs[15] +%= 4;
-        return cycles;
+        return cycles + wait;
     }
 
     fn armSwp(self: *Cpu, bus: *Bus, word: u32) Error!u32 {
@@ -888,7 +920,7 @@ pub const Cpu = struct {
             self.regs[rd] = old;
         }
         self.regs[15] +%= 4;
-        return 4;
+        return 4 + 2 * self.dataWait(bus, addr, !byte_mode);
     }
 
     // --- Thumb Decoder Table (1024 entries) ---
@@ -1284,7 +1316,7 @@ pub const Cpu = struct {
         return cycles;
     }
 
-    fn thumbHiRegBx(self: *Cpu, _: *Bus, op: u16) Error!u32 {
+    fn thumbHiRegBx(self: *Cpu, bus: *Bus, op: u16) Error!u32 {
         const kind: u2 = @truncate(op >> 8);
         const h1 = (op >> 7) & 1;
         const h2 = (op >> 6) & 1;
@@ -1299,7 +1331,7 @@ pub const Cpu = struct {
                 self.regs[rd] = rd_val +% rs_val;
                 if (rd == 15) {
                     self.regs[15] &= 0xffff_fffe;
-                    return 3;
+                    return 3 + self.branchWait(bus, self.regs[15], false);
                 }
             },
             1 => self.setSubFlags(rd_val, rs_val, rd_val -% rs_val), // CMP
@@ -1307,14 +1339,14 @@ pub const Cpu = struct {
                 self.regs[rd] = rs_val;
                 if (rd == 15) {
                     self.regs[15] &= 0xffff_fffe;
-                    return 3;
+                    return 3 + self.branchWait(bus, self.regs[15], false);
                 }
             },
             3 => { // BX
                 const thumb = rs_val & 1 != 0;
                 self.setFlag(flag_t, thumb);
                 self.regs[15] = rs_val & (if (thumb) @as(u32, 0xffff_fffe) else 0xffff_fffc);
-                return 3;
+                return 3 + self.branchWait(bus, self.regs[15], !thumb);
             },
         }
         self.regs[15] +%= 2;
@@ -1325,9 +1357,10 @@ pub const Cpu = struct {
         const rd: u3 = @truncate(op >> 8);
         const offset: u32 = @as(u32, op & 0xff) * 4;
         const pc_aligned = (self.regs[15] +% 4) & 0xffff_fffc;
-        self.regs[rd] = try bus.read(u32, pc_aligned +% offset);
+        const addr = pc_aligned +% offset;
+        self.regs[rd] = try bus.read(u32, addr);
         self.regs[15] +%= 2;
-        return 3;
+        return 3 + self.dataWait(bus, addr, true);
     }
 
     fn thumbLoadStoreReg(self: *Cpu, bus: *Bus, op: u16) Error!u32 {
@@ -1337,6 +1370,7 @@ pub const Cpu = struct {
         const rb: u3 = @truncate(op >> 3);
         const rd: u3 = @truncate(op);
         const addr = self.regs[rb] +% self.regs[ro];
+        const wait = self.dataWait(bus, addr, !byte_mode);
 
         if (load) {
             self.regs[rd] = if (byte_mode)
@@ -1349,7 +1383,7 @@ pub const Cpu = struct {
             if (byte_mode) try bus.write(u8, addr, @truncate(self.regs[rd])) else try bus.write(u32, addr, self.regs[rd]);
         }
         self.regs[15] +%= 2;
-        return if (load) 3 else 2;
+        return (if (load) @as(u32, 3) else 2) + wait;
     }
 
     fn thumbLoadStoreRegExt(self: *Cpu, bus: *Bus, op: u16) Error!u32 {
@@ -1358,6 +1392,7 @@ pub const Cpu = struct {
         const rb: u3 = @truncate(op >> 3);
         const rd: u3 = @truncate(op);
         const addr = self.regs[rb] +% self.regs[ro];
+        const wait = self.dataWait(bus, addr, false);
 
         switch (kind) {
             0 => try bus.write(u16, addr, @truncate(self.regs[rd])), // STRH
@@ -1372,7 +1407,7 @@ pub const Cpu = struct {
                 @bitCast(@as(i32, @as(i16, @bitCast(try bus.read(u16, addr))))),
         }
         self.regs[15] +%= 2;
-        return if (kind == 0) 2 else 3;
+        return (if (kind == 0) @as(u32, 2) else 3) + wait;
     }
 
     fn thumbLoadStoreImm(self: *Cpu, bus: *Bus, op: u16) Error!u32 {
@@ -1382,6 +1417,7 @@ pub const Cpu = struct {
         const rb: u3 = @truncate(op >> 3);
         const rd: u3 = @truncate(op);
         const addr = self.regs[rb] +% (if (byte_mode) imm5 else imm5 * 4);
+        const wait = self.dataWait(bus, addr, !byte_mode);
 
         if (load) {
             self.regs[rd] = if (byte_mode)
@@ -1394,7 +1430,7 @@ pub const Cpu = struct {
             if (byte_mode) try bus.write(u8, addr, @truncate(self.regs[rd])) else try bus.write(u32, addr, self.regs[rd]);
         }
         self.regs[15] +%= 2;
-        return if (load) 3 else 2;
+        return (if (load) @as(u32, 3) else 2) + wait;
     }
 
     fn thumbLoadStoreHalfImm(self: *Cpu, bus: *Bus, op: u16) Error!u32 {
@@ -1403,6 +1439,7 @@ pub const Cpu = struct {
         const rb: u3 = @truncate(op >> 3);
         const rd: u3 = @truncate(op);
         const addr = self.regs[rb] +% (imm5 * 2);
+        const wait = self.dataWait(bus, addr, false);
 
         if (load) {
             const raw: u32 = try bus.read(u16, addr);
@@ -1411,13 +1448,14 @@ pub const Cpu = struct {
             try bus.write(u16, addr, @truncate(self.regs[rd]));
         }
         self.regs[15] +%= 2;
-        return if (load) 3 else 2;
+        return (if (load) @as(u32, 3) else 2) + wait;
     }
 
     fn thumbLoadStoreSp(self: *Cpu, bus: *Bus, op: u16) Error!u32 {
         const load = op & (1 << 11) != 0;
         const rd: u3 = @truncate(op >> 8);
         const addr = self.regs[13] +% (@as(u32, op & 0xff) * 4);
+        const wait = self.dataWait(bus, addr, true);
 
         if (load) {
             const raw = try bus.read(u32, addr);
@@ -1426,7 +1464,7 @@ pub const Cpu = struct {
             try bus.write(u32, addr, self.regs[rd]);
         }
         self.regs[15] +%= 2;
-        return if (load) 3 else 2;
+        return (if (load) @as(u32, 3) else 2) + wait;
     }
 
     fn thumbLoadAddr(self: *Cpu, _: *Bus, op: u16) Error!u32 {
@@ -1451,6 +1489,9 @@ pub const Cpu = struct {
         const pc_lr = op & (1 << 8) != 0;
         const rlist: u8 = @truncate(op);
         var cycles: u32 = 1;
+        const total: u32 = @popCount(rlist) + @intFromBool(pc_lr);
+        const burst_start = if (load) self.regs[13] else self.regs[13] -% (total * 4);
+        const wait = self.burstWait(bus, burst_start, total);
 
         if (load) {
             var addr = self.regs[13];
@@ -1466,7 +1507,7 @@ pub const Cpu = struct {
                 self.regs[15] = try bus.read(u32, addr) & 0xffff_fffe;
                 addr +%= 4;
                 self.regs[13] = addr;
-                return cycles + 3;
+                return cycles + 3 + wait + self.branchWait(bus, self.regs[15], false);
             }
             self.regs[13] = addr;
         } else {
@@ -1487,7 +1528,7 @@ pub const Cpu = struct {
             }
         }
         self.regs[15] +%= 2;
-        return cycles;
+        return cycles + wait;
     }
 
     fn thumbMultiLoadStore(self: *Cpu, bus: *Bus, op: u16) Error!u32 {
@@ -1500,16 +1541,17 @@ pub const Cpu = struct {
             self.regs[rb] = addr +% 0x40;
             if (load) {
                 self.regs[15] = try bus.read(u32, addr) & 0xffff_fffe;
-                return 5;
+                return 5 + self.dataWait(bus, addr, true) + self.branchWait(bus, self.regs[15], false);
             } else {
                 try bus.write(u32, addr, self.regs[15] +% 6);
                 self.regs[15] +%= 2;
-                return 3;
+                return 3 + self.dataWait(bus, addr, true);
             }
         }
 
         var addr = self.regs[rb];
         const final_base = addr +% (@as(u32, @popCount(rlist)) * 4);
+        const wait = self.burstWait(bus, addr, @popCount(rlist));
         const first_reg: u3 = @intCast(@ctz(rlist));
         var cycles: u32 = 1;
         var i: u4 = 0;
@@ -1529,10 +1571,10 @@ pub const Cpu = struct {
             self.regs[rb] = final_base;
         }
         self.regs[15] +%= 2;
-        return cycles;
+        return cycles + wait;
     }
 
-    fn thumbBranchCond(self: *Cpu, _: *Bus, op: u16) Error!u32 {
+    fn thumbBranchCond(self: *Cpu, bus: *Bus, op: u16) Error!u32 {
         const cond: u4 = @truncate(op >> 8);
         if (!self.condition(cond)) {
             self.regs[15] +%= 2;
@@ -1540,13 +1582,13 @@ pub const Cpu = struct {
         }
         const imm: i8 = @bitCast(@as(u8, @truncate(op)));
         self.regs[15] = self.regs[15] +% 4 +% @as(u32, @bitCast(@as(i32, imm) * 2));
-        return 3;
+        return 3 + self.branchWait(bus, self.regs[15], false);
     }
 
-    fn thumbBranchUncond(self: *Cpu, _: *Bus, op: u16) Error!u32 {
+    fn thumbBranchUncond(self: *Cpu, bus: *Bus, op: u16) Error!u32 {
         const imm: i11 = @bitCast(@as(u11, @truncate(op)));
         self.regs[15] = self.regs[15] +% 4 +% @as(u32, @bitCast(@as(i32, imm) * 2));
-        return 3;
+        return 3 + self.branchWait(bus, self.regs[15], false);
     }
 
     fn thumbBlPrefix(self: *Cpu, _: *Bus, op: u16) Error!u32 {
@@ -1556,12 +1598,12 @@ pub const Cpu = struct {
         return 1;
     }
 
-    fn thumbBlSuffix(self: *Cpu, _: *Bus, op: u16) Error!u32 {
+    fn thumbBlSuffix(self: *Cpu, bus: *Bus, op: u16) Error!u32 {
         const next_pc = self.regs[15] +% 2;
         const offset: u32 = @as(u32, op & 0x7ff) << 1;
         self.regs[15] = self.regs[14] +% offset;
         self.regs[14] = next_pc | 1;
-        return 3;
+        return 3 + self.branchWait(bus, self.regs[15], false);
     }
 };
 
