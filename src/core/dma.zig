@@ -119,12 +119,16 @@ pub const Dma = struct {
 
             var i: u32 = 0;
             while (i < ch.internal_count) : (i += 1) {
+                // Transfers ignore the low address bits of the selected width.
+                const lane_mask = step_bytes - 1;
+                const src = ch.internal_src & ~lane_mask;
+                const dst = ch.internal_dst & ~lane_mask;
                 if (ch.is32Bit()) {
-                    const val = try bus.read(u32, ch.internal_src);
-                    try bus.write(u32, ch.internal_dst, val);
+                    const val = try bus.read(u32, src);
+                    try bus.write(u32, dst, val);
                 } else {
-                    const val = try bus.read(u16, ch.internal_src);
-                    try bus.write(u16, ch.internal_dst, val);
+                    const val = try bus.read(u16, src);
+                    try bus.write(u16, dst, val);
                 }
 
                 ch.internal_src = switch (src_ctrl) {
