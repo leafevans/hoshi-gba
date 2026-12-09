@@ -27,6 +27,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ### Changed
 
+- `IntrWait` and `VBlankIntrWait` follow the BIOS halt loop: the discard happens on entry, the call returns only after the interrupt handler acknowledges the source, and the wait re-enables `IME` like the BIOS does. An interrupt still pending after the BIOS stub is entered immediately, so back-to-back timer interrupts no longer resume the mainline between entries. Timer count-up improves from 28 to 388 of 936 cases and DMA from 928 to 1116 of 1244; timer IRQ stays at 65 of 90.
 - Frames now draw each visible line at its HBlank instead of capturing VRAM once at the frame boundary.
 - The desktop SDL3 frontend was removed; the product targets Android.
 

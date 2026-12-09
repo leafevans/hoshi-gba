@@ -60,6 +60,12 @@ pub const Cpu = struct {
     /// sets REG_IF.
     irq_latency: u32 = 0,
     irq_armed: bool = false,
+    /// The BIOS halt loop keeps the SWI instruction resident; the entry-time
+    /// flag discard happens once, not on every poll.
+    intr_waiting: bool = false,
+    /// True when the previous step retired no guest instruction (an interrupt
+    /// entry or the BIOS stub), so a still-pending request is entered at once.
+    step_was_busy: bool = false,
 
     const flag_n: u32 = 1 << 31;
     const flag_z: u32 = 1 << 30;
@@ -157,7 +163,7 @@ pub const Cpu = struct {
 
     /// Interrupt entry cost: the fitted value that reproduces the measured
     /// peripheral timing in the regression fixtures (see the suite baselines).
-    const irq_entry_cycles: u32 = 9;
+    const irq_entry_cycles: u32 = 6;
     /// Instructions the pipeline holds ahead of the one executing; read-only
     /// I/O reports that slot as open bus.
     const prefetch_thumb_bytes: u32 = 4;
@@ -178,11 +184,15 @@ pub const Cpu = struct {
             const bios_if = try bus.read(u16, 0x0300_7ff8);
             try bus.write(u16, 0x0300_7ff8, bios_if | self.bios_irq_ack);
             self.raiseIrq();
+            self.step_was_busy = true;
             return 3;
         }
         if (irq_ready and !self.irq_armed) {
             self.irq_armed = true;
-            self.irq_latency = irq_entry_cycles;
+            // A request still pending when the previous step retired no guest
+            // instruction (the BIOS handler tail) is entered at once; a request
+            // raised by a retiring instruction first drains the pipeline.
+            self.irq_latency = if (self.step_was_busy) 0 else irq_entry_cycles;
         }
         const cycles = try self.stepInstruction(bus);
         if (self.irq_latency > 0) self.irq_latency -|= cycles;
@@ -193,9 +203,11 @@ pub const Cpu = struct {
         const pc = self.regs[15];
         if (!self.isThumb() and (pc == 0x0000_0018 or pc == 0x0000_0020)) {
             self.instruction = null;
+            self.step_was_busy = true;
             return try self.stepBiosIrqStub(bus, pc);
         }
         self.instruction = null;
+        self.step_was_busy = false;
         if (self.isThumb()) {
             const half = try bus.read(u16, pc);
             self.instruction = half;
@@ -213,6 +225,29 @@ pub const Cpu = struct {
         }
         const idx = (((word >> 20) & 0xff) << 4) | ((word >> 4) & 0xf);
         return try arm_table[idx](self, bus, word);
+    }
+
+    /// BIOS IntrWait/VBlankIntrWait. The handler acknowledges sources by setting
+    /// bits in the BIOS flag word at 0x0300_7FF8; the call only returns once the
+    /// requested bits appear there. While waiting, the CPU is in the BIOS halt
+    /// loop, which re-enables IME before testing the flags (hle-bios.s).
+    fn biosIntrWait(self: *Cpu, bus: *Bus, discard: bool, mask: u16, insn_size: u32) Error!u32 {
+        var flag = try bus.read(u16, 0x0300_7ff8);
+        if (!self.intr_waiting) {
+            if (discard) {
+                flag &= ~mask;
+                try bus.write(u16, 0x0300_7ff8, flag);
+            }
+            self.intr_waiting = true;
+        }
+        bus.ime = 1;
+        // No acknowledged source yet: stay halted. The instruction re-executes
+        // after the interrupt entry that acknowledges the request.
+        if (flag & mask == 0) return 3;
+        self.intr_waiting = false;
+        try bus.write(u16, 0x0300_7ff8, flag & ~mask);
+        self.regs[15] +%= insn_size;
+        return 3;
     }
 
     /// BIOS CpuSet: copy or fill control[0..20] units, 16- or 32-bit.
@@ -912,16 +947,8 @@ pub const Cpu = struct {
 
     fn callBiosSwi(self: *Cpu, bus: *Bus, comment: u8, insn_size: u32) Error!u32 {
         switch (comment) {
-            0x05 => { // VBlankIntrWait
-                const bios_if = try bus.read(u16, 0x0300_7ff8);
-                // The wait ends on a raised VBlank request, like Halt: the
-                // handler is not required to run, so IME is irrelevant here.
-                const pending = bus.ie & bus.irq_flags & 1 != 0;
-                if (bios_if & 1 != 0 or pending) {
-                    try bus.write(u16, 0x0300_7ff8, bios_if & ~@as(u16, 1));
-                    self.regs[15] +%= insn_size;
-                }
-                return 3;
+            0x05 => { // VBlankIntrWait = IntrWait(1, 1)
+                return try self.biosIntrWait(bus, true, 1, insn_size);
             },
             0x0b => { // CpuSet
                 try self.biosCpuSet(bus);
@@ -936,16 +963,7 @@ pub const Cpu = struct {
             0x04 => { // IntrWait
                 const discard = self.regs[0] & 1 != 0;
                 const wait: u16 = @truncate(self.regs[1]);
-                var bios_if = try bus.read(u16, 0x0300_7ff8);
-                if (discard) bios_if = 0;
-                bios_if |= wait;
-                try bus.write(u16, 0x0300_7ff8, bios_if);
-                const matched = (bios_if & bus.ie & wait) | (bus.ie & bus.irq_flags & wait);
-                if (matched != 0) {
-                    try bus.write(u16, 0x0300_7ff8, bios_if & ~matched);
-                    self.regs[15] +%= insn_size;
-                }
-                return 3;
+                return try self.biosIntrWait(bus, discard, wait, insn_size);
             },
             0x06 => { // Div
                 const num: i32 = @bitCast(self.regs[0]);
@@ -1755,10 +1773,30 @@ test "IntrWait (0x04) waits for an acknowledged IRQ source" {
     _ = try cpu.step(&bus); // Not raised yet: stay on the SWI
     try std.testing.expectEqual(bus_mod.rom_base, cpu.regs[15]);
 
-    try bus.write(u16, 0x0400_0200, 1 << 3); // IE
-    try bus.write(u16, 0x0400_0202, 1 << 3); // IF
     try bus.write(u16, 0x0300_7ff8, 1 << 3); // BIOS handler acknowledged
     _ = try cpu.step(&bus); // Now returns and clears the matched BIOS flag
+    try std.testing.expectEqual(bus_mod.rom_base + 2, cpu.regs[15]);
+    try std.testing.expectEqual(@as(u16, 0), try bus.read(u16, 0x0300_7ff8));
+}
+
+test "IntrWait discards the stale acknowledgement once and enables IME" {
+    // Thumb: swi #4 (0xdf04)
+    const rom = [_]u8{ 0x04, 0xdf };
+    var bus: Bus = .{ .rom = &rom };
+    var cpu = Cpu.init();
+    cpu.setFlag(Cpu.flag_t, true);
+    cpu.regs[0] = 1; // discard
+    cpu.regs[1] = 1 << 3; // TIMER0
+    try bus.write(u16, 0x0300_7ff8, 1 << 3); // acknowledged before the call
+
+    _ = try cpu.step(&bus); // clears the stale bit and stays halted on the SWI
+    try std.testing.expectEqual(bus_mod.rom_base, cpu.regs[15]);
+    try std.testing.expectEqual(@as(u16, 0), try bus.read(u16, 0x0300_7ff8));
+    try std.testing.expectEqual(@as(u16, 1), bus.ime); // the BIOS halt loop enables it
+
+    // The discard happens on entry only, so the next acknowledgement returns.
+    try bus.write(u16, 0x0300_7ff8, 1 << 3);
+    _ = try cpu.step(&bus);
     try std.testing.expectEqual(bus_mod.rom_base + 2, cpu.regs[15]);
     try std.testing.expectEqual(@as(u16, 0), try bus.read(u16, 0x0300_7ff8));
 }
