@@ -1,3 +1,7 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 //! Serial I/O: the normal (8/32-bit), multi-player, UART, GPIO, and JOY bus
 //! register behavior, plus normal-mode transfer timing.
 const std = @import("std");

@@ -1,3 +1,7 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 //! Public API of the hoshi-gba core: the guest machine and the frame it draws.
 const emulator_mod = @import("emulator.zig");
 const machine_mod = @import("machine.zig");

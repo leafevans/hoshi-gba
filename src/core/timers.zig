@@ -1,3 +1,7 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 //! GBA hardware timers (TM0-TM3) with prescalers, cascade mode, and IRQ generation.
 const std = @import("std");
 const irq_mod = @import("irq.zig");

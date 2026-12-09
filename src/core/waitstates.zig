@@ -1,3 +1,7 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 //! Cartridge and memory wait states, derived from WAITCNT (0x0400_0204).
 //!
 //! Each table entry is the number of wait cycles for one access to an address

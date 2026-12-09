@@ -1,3 +1,7 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 # Compares HoshiGBA's headless frame output with the mGBA libretro core.
 # The pinned reference version and the expected results are in docs/architecture.md.
 param(

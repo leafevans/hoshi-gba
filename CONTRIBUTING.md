@@ -13,6 +13,20 @@ cd mobile && dart format lib test && flutter analyze && flutter test
 
 CI runs the same steps. A pull request states the behavior change, how it was verified, and what still does not work. Add an `[Unreleased]` [changelog](CHANGELOG.md) entry for user-visible changes; refactors and internal tests do not need one.
 
+## License headers
+
+Every source file starts with the MPL-2.0 Exhibit A notice:
+
+```zig
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+```
+
+PowerShell scripts use `#` comments for the same three lines. Files ported
+from another project keep their original notice as well; list them in
+[THIRD_PARTY.md](THIRD_PARTY.md).
+
 ## Zig
 
 For optional static analysis, install [ZLint v0.10.0](https://github.com/DonIsaac/zlint/releases/tag/v0.10.0)

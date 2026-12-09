@@ -1,3 +1,7 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 // Headless libretro frontend: runs a ROM and writes the last video frame as
 // little-endian RGB555, matching the layout HoshiGBA's frame dump uses.
 // Built by tools/compare_frames.ps1; not part of the emulator or its tests.

@@ -1,3 +1,7 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 //! GBA sound: the PSG register file, the four synthesis channels,
 //! direct-sound FIFOs, and the mixer. The mixer produces interleaved stereo
 //! 16-bit samples at 32768 Hz, one every 512 guest cycles.

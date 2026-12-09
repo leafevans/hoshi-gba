@@ -1,3 +1,7 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 //! System-neutral machine wrapper. The GBA core is the only variant today;
 //! Game Boy and Game Boy Color slot in as new union members without changing
 //! the host ABI or the Flutter shell.

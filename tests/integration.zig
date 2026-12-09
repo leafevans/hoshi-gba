@@ -1,3 +1,7 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 //! Headless ROM tests: video output, input sampling, DMA and timer behavior,
 //! and fault reporting, driven through the public `hoshi_gba` API.
 const std = @import("std");

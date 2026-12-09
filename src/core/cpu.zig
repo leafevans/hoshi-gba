@@ -1,3 +1,7 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 //! ARM7TDMI interpreter supporting ARM and Thumb instruction sets, banked modes,
 //! and GBA hardware alignment/shifter edge cases.
 const std = @import("std");

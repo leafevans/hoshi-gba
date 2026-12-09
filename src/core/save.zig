@@ -1,3 +1,7 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 //! Game Pak save hardware: SRAM, EEPROM, and FLASH. The cartridge markers pick
 //! the type at load time, and each device keeps the protocol the games drive:
 //! byte access for SRAM, the bit-serial EEPROM requests, and the FLASH command
