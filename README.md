@@ -101,9 +101,9 @@ calls describe, copy out, and restore the cartridge save device.
 | Shifter | 0 failures |
 | Carry | 0 failures |
 | Multiply long | 0 failures |
-| Misc edge | 8 failures |
+| Misc edge | 6 failures |
 | SIO read | 0 failures |
-| SIO timing | 4 failures |
+| SIO timing | 2 failures |
 | Timing | 779 failures |
 
 The first six rows have a fixed result count; the rest report failures because

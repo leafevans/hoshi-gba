@@ -178,6 +178,8 @@ pub const Cpu = struct {
     /// before the exception is entered, then the BIOS prologue and epilogue the
     /// HLE stub stands in for.
     const irq_entry_cycles: u32 = 5;
+    /// Halt exit: BIOS halt loop unwinds through the BIOS return path.
+    const halt_exit_cycles: u32 = 32;
     const bios_entry_cycles: u32 = 17;
     const bios_exit_cycles: u32 = 12;
     /// Instructions the pipeline holds ahead of the one executing; read-only
@@ -1057,9 +1059,12 @@ pub const Cpu = struct {
                 return self.retire(insn_size);
             },
             0x02, 0x03 => { // Halt / Stop
-                // Halt wakes on an enabled source even when IME is clear.
+                // Halt wakes on an enabled source even when IME is clear. The
+                // BIOS halt loop notices the request and unwinds its BIOS
+                // frame before returning; that exit is much slower than an
+                // ordinary SWI epilogue.
                 if (bus.ie & bus.irq_flags == 0) return 3;
-                return self.retire(insn_size);
+                return self.retireCycles(insn_size, halt_exit_cycles);
             },
             0x04 => { // IntrWait
                 const discard = self.regs[0] & 1 != 0;
@@ -1962,6 +1967,27 @@ test "IntrWait (0x04) waits for an acknowledged IRQ source" {
     _ = try cpu.step(&bus); // Now returns and clears the matched BIOS flag
     try std.testing.expectEqual(bus_mod.rom_base + 2, cpu.regs[15]);
     try std.testing.expectEqual(@as(u16, 0), try bus.read(u16, bios_flag_word));
+}
+
+test "Halt wakes after the BIOS halt exit latency" {
+    // Thumb: swi #2 (0xdf02)
+    const rom = [_]u8{ 0x02, 0xdf };
+    var bus: Bus = .{ .rom = &rom };
+    var cpu = Cpu.init();
+    cpu.setFlag(Cpu.flag_t, true);
+
+    // No enabled source: the SWI stays in place and the CPU keeps polling.
+    _ = try cpu.step(&bus);
+    try std.testing.expectEqual(bus_mod.rom_base, cpu.regs[15]);
+
+    // A request with IME clear only wakes the halt, but unwinding the BIOS
+    // frame costs far more than an ordinary SWI.
+    bus.ie = 1;
+    bus.irq_flags = 1;
+    const cycles = try cpu.step(&bus);
+    try std.testing.expectEqual(bus_mod.rom_base + 2, cpu.regs[15]);
+    // The ROM fetch adds its sequential wait on top of the BIOS exit cost.
+    try std.testing.expect(cycles >= Cpu.halt_exit_cycles);
 }
 
 test "IntrWait discards the stale acknowledgement once and enables IME" {

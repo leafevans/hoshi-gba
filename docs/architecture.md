@@ -236,9 +236,9 @@ headless harness; `tools/run_suite.ps1` boots a section and reports its score:
 | Shifter | 0 failures |
 | Carry | 0 failures |
 | Multiply long | 0 failures |
-| Misc edge | 8 failures |
+| Misc edge | 6 failures |
 | SIO read | 0 failures |
-| SIO timing | 4 failures |
+| SIO timing | 2 failures |
 | Timing | 779 failures |
 
 The math cases check the exact registers and flags after `ArcTan`, `ArcTan2`,

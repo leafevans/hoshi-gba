@@ -55,9 +55,9 @@ The baseline table below was measured with the same navigation:
 | Shifter | 0 failures |
 | Carry | 0 failures |
 | Multiply long | 0 failures |
-| Misc edge | 8 failures |
+| Misc edge | 6 failures |
 | SIO read | 0 failures |
-| SIO timing | 4 failures |
+| SIO timing | 2 failures |
 | Timing | 779 failures |
 
 The sections without a fixed score keep running until their counters settle, so
