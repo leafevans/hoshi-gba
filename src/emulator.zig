@@ -87,6 +87,8 @@ pub const Emulator = struct {
             if (self.bus.timers.last_overflows & 1 != 0) self.bus.sound.timerOverflow(0);
             if (self.bus.timers.last_overflows & 2 != 0) self.bus.sound.timerOverflow(1);
             self.bus.sound.advance(cycles);
+            self.bus.sio.advance(cycles);
+            if (self.bus.sio.takeIrq()) self.bus.irq_flags |= 0x0080;
             // Direct sound refills its FIFO with DMA1/2 in "special" timing.
             if (self.bus.sound.fifoNeedsRefill(0)) self.bus.dma.triggerSpecial(1);
             if (self.bus.sound.fifoNeedsRefill(1)) self.bus.dma.triggerSpecial(2);

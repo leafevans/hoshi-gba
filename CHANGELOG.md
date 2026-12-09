@@ -6,6 +6,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ### Added
 
+- Serial I/O: normal 8/32-bit, multi-player, UART, GPIO, and JOY bus registers now follow their mode-dependent read masks, data registers are writable only where hardware allows it, and a normal-mode transfer completes after its bit clocks and raises the serial interrupt. The SIO read section passes every case; the four SIO timing cases differ by a constant halt-wake latency rather than transfer length.
 - Unmapped memory now reads as open bus and ignores writes instead of faulting the guest, which the misc-edge section exercises at 0x1000_0000 and above.
 - The prefetch buffer saturates its window arithmetic, so the timing section's extreme WAITCNT and program-counter values no longer overflow the core.
 - System-neutral core interface: `Machine`/`System` in `src/machine.zig`, `hoshi_create_system`, and `hoshi_frame_width`/`hoshi_frame_height` let hosts size their buffers from the machine. The Android shell now reads the frame dimensions instead of assuming 240x160; GB (1) and GBC (2) are reserved and rejected until their cores exist.

@@ -102,7 +102,7 @@ calls describe, copy out, and restore the cartridge save device.
 | Carry | 0 failures |
 | Multiply long | 20 failures |
 | Misc edge | 11 failures |
-| SIO read | 69 failures |
+| SIO read | 0 failures |
 | SIO timing | 4 failures |
 | Timing | 779 failures |
 

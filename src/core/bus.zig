@@ -2,6 +2,7 @@
 const std = @import("std");
 const dma_mod = @import("dma.zig");
 const timers_mod = @import("timers.zig");
+const sio_mod = @import("sio.zig");
 const sound_mod = @import("sound.zig");
 const save_mod = @import("save.zig");
 const waitstates_mod = @import("waitstates.zig");
@@ -53,7 +54,7 @@ pub const Bus = struct {
     sound: sound_mod.Sound = .{},
     vcount: u16 = 0,
     keys: u10 = 0,
-    rcnt: u16 = 0x8000,
+    sio: sio_mod.Sio = .{},
     ie: u16 = 0,
     irq_flags: u16 = 0,
     ime: u16 = 0,
@@ -197,6 +198,12 @@ pub const Bus = struct {
         // range are ignored by hardware; the suite uses them to check that.
         if (aligned >> 24 <= 1) return;
         if (aligned >> 24 == 4) {
+            const sio_register = (aligned >= 0x0400_0120 and aligned <= 0x0400_012a) or
+                (aligned >= 0x0400_0134 and aligned <= 0x0400_015a);
+            if (sio_register) {
+                self.writeSio(T, aligned, value);
+                return;
+            }
             switch (aligned) {
                 0x0400_0000 => {
                     if (T == u8) self.dispcnt = (self.dispcnt & 0xff00) | value else self.dispcnt = @truncate(value);
@@ -235,11 +242,6 @@ pub const Bus = struct {
                     } else {
                         self.bghofs[idx] = mergeHalf(self.bghofs[idx], T, aligned & 1, value) & 0x01ff;
                     }
-                    return;
-                },
-                0x0400_0134, 0x0400_0135 => {
-                    // Serial mode and GPIO latch only; no external link or pin events.
-                    self.rcnt = mergeHalf(self.rcnt, T, aligned & 1, value) & 0xc1ff;
                     return;
                 },
                 // The suite writes to the mGBA log even if its handshake fails.
@@ -460,7 +462,7 @@ pub const Bus = struct {
             0x0400_0052 => self.blend_alpha,
             0x0400_0130 => @as(u16, ~self.keys),
             0x0400_0132 => 0,
-            0x0400_0134 => self.rcnt,
+            0x0400_0120...0x0400_012a, 0x0400_0134...0x0400_015a => self.sio.readHalf(address),
             0x0400_0200 => self.ie,
             0x0400_0202 => self.irq_flags,
             0x0400_0204 => self.waitstates.raw,
@@ -469,10 +471,31 @@ pub const Bus = struct {
             sound_mod.Sound.base...sound_mod.Sound.last => self.sound.readHalf(address, self.open_bus),
             0x04ff_f780, 0x04ff_fa00...0x04ff_fa06 => 0, // Emulator debug ports absent.
             // These holes read as zero instead of open bus.
-            0x0400_0136, 0x0400_0142, 0x0400_015a, 0x0400_0206, 0x0400_0302 => 0,
+            0x0400_0206, 0x0400_0302 => 0,
             // Unimplemented I/O reads as open bus, like hardware.
             else => self.open_bus,
         };
+    }
+
+    fn writeSio(self: *Bus, comptime T: type, aligned: u32, value: anytype) void {
+        switch (T) {
+            u32 => {
+                self.sio.writeHalf(aligned, @truncate(value));
+                self.sio.writeHalf(aligned + 2, @truncate(value >> 16));
+            },
+            u16 => self.sio.writeHalf(aligned, @truncate(value)),
+            u8 => {
+                // Merge into the stored register, not the masked read view.
+                const half = aligned & ~@as(u32, 1);
+                const current = self.sio.storedHalf(half);
+                const merged = if (half == aligned)
+                    (current & 0xff00) | @as(u16, @truncate(value))
+                else
+                    (current & 0x00ff) | (@as(u16, @truncate(value)) << 8);
+                self.sio.writeHalf(half, merged);
+            },
+            else => unreachable,
+        }
     }
 
     /// Read with no memory behind the address: hardware repeats what the
@@ -709,14 +732,17 @@ test "WAITCNT reprograms the ROM window and reads back" {
 test "RCNT accepts the suite startup write and masks reserved bits" {
     var bus: Bus = .{ .rom = &.{} };
     const address = 0x0400_0134;
-    try std.testing.expectEqual(@as(u16, 0x8000), try bus.read(u16, address));
+    // GPIO mode (bit 15) reads the low nine bits as ones.
+    try std.testing.expectEqual(@as(u16, 0x81ff), try bus.read(u16, address));
+    // Normal 8-bit mode clears the reserved bits 1 and 3.
     try bus.write(u16, address, 0);
-    try std.testing.expectEqual(@as(u16, 0), try bus.read(u16, address));
+    try std.testing.expectEqual(@as(u16, 0x01f5), try bus.read(u16, address));
+    // JOY bus mode (bit 14) clears bits 0 and 1 instead.
     try bus.write(u16, address, 0xffff);
-    try std.testing.expectEqual(@as(u16, 0xc1ff), try bus.read(u16, address));
+    try std.testing.expectEqual(@as(u16, 0xc1fc), try bus.read(u16, address));
     try bus.write(u8, address + 1, 0x80);
     try bus.write(u8, address, 0x12);
-    try std.testing.expectEqual(@as(u16, 0x8012), try bus.read(u16, address));
+    try std.testing.expectEqual(@as(u16, 0x81ff), try bus.read(u16, address));
 }
 
 test "KEYINPUT reports pressed buttons as zero bits" {

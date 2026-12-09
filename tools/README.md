@@ -56,7 +56,7 @@ The baseline table below was measured with the same navigation:
 | Carry | 0 failures |
 | Multiply long | 20 failures (long-multiply C flag) |
 | Misc edge | 11 failures |
-| SIO read | 69 failures |
+| SIO read | 0 failures |
 | SIO timing | 4 failures |
 | Timing | 779 failures |
 
