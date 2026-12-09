@@ -15,6 +15,7 @@ a private ROM collection.
 | `lib/emulator_session.dart` | Emulator isolate lifecycle: open, step, close. |
 | `lib/emulator_worker.dart` | The isolate itself: FFI calls into `libhoshi_mobile.so`. |
 | `lib/save_slot.dart` | Save file location: the app files directory from the platform channel, and the per-cartridge file name. |
+| `lib/audio_sink.dart` | Streams the core's 32768 Hz stereo samples to the platform audio channel. |
 | `lib/rom_loader.dart` | Bundled ROM plus the system file picker. |
 
 The Zig side lives in the repository root; see [`src/mobile.zig`](../src/mobile.zig)
@@ -47,4 +48,5 @@ flutter test
 ```
 
 Widget tests inject their own ROM sources, so they need neither the native library
-nor the file picker.
+nor the file picker. Audio and save persistence go through platform channels, and a
+missing handler just disables that feature.

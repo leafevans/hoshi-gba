@@ -3,12 +3,20 @@ import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data';
 
+// services.dart re-exports dart:ui's Size, which would shadow the FFI size type.
+import 'package:flutter/services.dart' hide Size;
+
+import 'audio_sink.dart';
+
 const screenWidth = 240;
 const screenHeight = 160;
 const _pixels = screenWidth * screenHeight;
 
 /// Frames between save flushes; about two seconds at 60 Hz.
 const _saveInterval = 120;
+
+/// Interleaved stereo samples the mixer can hand over in one frame.
+const _audioCapacity = 4096;
 
 typedef _CreateNative = Pointer<Void> Function(Pointer<Uint8>, Size);
 typedef _Create = Pointer<Void> Function(Pointer<Uint8>, int);
@@ -27,6 +35,8 @@ typedef _SaveSizeNative = Size Function(Pointer<Void>);
 typedef _SaveSize = int Function(Pointer<Void>);
 typedef _SaveDataNative = Size Function(Pointer<Void>, Pointer<Uint8>, Size);
 typedef _SaveData = int Function(Pointer<Void>, Pointer<Uint8>, int);
+typedef _ReadAudioNative = Size Function(Pointer<Void>, Pointer<Int16>, Size);
+typedef _ReadAudio = int Function(Pointer<Void>, Pointer<Int16>, int);
 
 /// Typed calls into libhoshi_mobile.so; one instance per isolate.
 class _Core {
@@ -44,6 +54,9 @@ class _Core {
       ),
       _saveData = library.lookupFunction<_SaveDataNative, _SaveData>(
         'hoshi_save_data',
+      ),
+      _readAudio = library.lookupFunction<_ReadAudioNative, _ReadAudio>(
+        'hoshi_read_audio',
       );
 
   final _Create _create;
@@ -52,6 +65,7 @@ class _Core {
   final _LoadSave _loadSave;
   final _SaveSize _saveSize;
   final _SaveData _saveData;
+  final _ReadAudio _readAudio;
 
   Pointer<Void> create(Pointer<Uint8> rom, int size) => _create(rom, size);
 
@@ -67,10 +81,15 @@ class _Core {
 
   int saveData(Pointer<Void> handle, Pointer<Uint8> out, int capacity) =>
       _saveData(handle, out, capacity);
+
+  int readAudio(Pointer<Void> handle, Pointer<Int16> out, int capacity) =>
+      _readAudio(handle, out, capacity);
 }
 
-Future<void> emulate((SendPort, Uint8List, String?, Uint8List?) args) async {
-  final (reply, rom, savePath, storedSave) = args;
+Future<void> emulate(
+  (SendPort, Uint8List, String?, Uint8List?, RootIsolateToken?) args,
+) async {
+  final (reply, rom, savePath, storedSave, token) = args;
   final inbox = ReceivePort();
   try {
     final libc = DynamicLibrary.open('libc.so');
@@ -87,10 +106,12 @@ Future<void> emulate((SendPort, Uint8List, String?, Uint8List?) args) async {
     final core = _Core(DynamicLibrary.open('libhoshi_mobile.so'));
     final source = alloc(rom.length).cast<Uint8>();
     final output = alloc(_pixels * 2).cast<Uint16>();
+    final audioBuffer = alloc(_audioCapacity * 2).cast<Int16>();
     var handle = nullptr.cast<Void>();
     var saveBuffer = nullptr.cast<Uint8>();
     var saveLength = 0;
     var framesSinceSave = 0;
+    AudioSink? audio;
     try {
       if (source == nullptr || output == nullptr) {
         throw StateError('Allocation failed');
@@ -109,6 +130,11 @@ Future<void> emulate((SendPort, Uint8List, String?, Uint8List?) args) async {
       }
       final rgb = output.asTypedList(_pixels);
       final rgba = Uint8List(_pixels * 4);
+      if (token != null) {
+        BackgroundIsolateBinaryMessenger.ensureInitialized(token);
+        audio = AudioSink();
+        await audio.start();
+      }
       reply.send(inbox.sendPort);
       await for (final message in inbox) {
         if (message is! int) break;
@@ -116,6 +142,13 @@ Future<void> emulate((SendPort, Uint8List, String?, Uint8List?) args) async {
         if (status != 0) throw StateError('Core stopped: $status');
         _convertFrame(rgb, rgba);
         reply.send(TransferableTypedData.fromList([rgba]));
+        final samples = core.readAudio(handle, audioBuffer, _audioCapacity);
+        if (audio != null && samples > 0) {
+          final pcm = audioBuffer.asTypedList(samples);
+          await audio.write(
+            pcm.buffer.asUint8List(pcm.offsetInBytes, samples * 2),
+          );
+        }
         framesSinceSave++;
         if (framesSinceSave >= _saveInterval) {
           framesSinceSave = 0;
@@ -123,7 +156,9 @@ Future<void> emulate((SendPort, Uint8List, String?, Uint8List?) args) async {
         }
       }
     } finally {
+      await audio?.stop();
       await _persist(core, handle, savePath, saveBuffer, saveLength);
+      if (audioBuffer != nullptr) free(audioBuffer.cast());
       if (saveBuffer != nullptr) free(saveBuffer.cast());
       if (handle != nullptr) core.destroy(handle);
       free(source.cast());

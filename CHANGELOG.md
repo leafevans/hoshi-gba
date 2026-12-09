@@ -24,6 +24,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 - Android Flutter shell with a handheld UI, multi-touch controls, and a native core loaded over FFI.
 - `src/mobile.zig` C ABI plus `zig build android-core` / `android-core-x86_64`, linked against bionic with the NDK.
 - The Android shell can open a .gba file through the system picker, which replaces the running ROM without storage permissions.
+- Android audio output: the shell streams the core's 32768 Hz stereo samples to a streaming `AudioTrack` over a platform channel, writing one frame of audio per step; a short bounded queue drops stale chunks instead of building latency.
 - Cartridge saves: SRAM, EEPROM (512 B and 8 KiB), and FLASH (64 KiB and 128 KiB) with marker-based autodetection, the EEPROM bit-serial DMA protocol, and the FLASH unlock/ID/erase/program/bank-switch state machine. `Emulator.saveBytes`/`loadSave` and the `hoshi_save_*`/`hoshi_load_save` C ABI hand the bytes to the host, and the Android shell keeps one save file per cartridge game code.
 - PSG and direct-sound audio: four synthesis channels with envelopes, length counters, sweep, wave RAM, and noise, two DMA-fed direct-sound FIFOs, and a stereo 32768 Hz mixer exposed through `Emulator.readAudio` and `hoshi_read_audio`. The Android shell does not play the samples yet.
 - Mode 2 (two affine backgrounds with independent matrices and reference points), Mode 5 (160x128 direct colour with page flipping), and background/OBJ mosaic. Affine maps above 128x128 now use the hardware 32x32-tile block layout.

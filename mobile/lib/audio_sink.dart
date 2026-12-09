@@ -1,0 +1,49 @@
+import 'package:flutter/services.dart';
+
+/// Streams interleaved 16-bit samples to the platform audio output. Every call
+/// is best-effort: a missing plugin or a platform failure silences audio
+/// instead of stopping the emulator.
+class AudioSink {
+  AudioSink({MethodChannel? channel})
+    : _channel = channel ?? const MethodChannel('hoshi_gba/audio');
+
+  final MethodChannel _channel;
+  bool _started = false;
+
+  Future<void> start({int sampleRate = 32768, int channels = 2}) async {
+    try {
+      await _channel.invokeMethod<void>('start', {
+        'sampleRate': sampleRate,
+        'channels': channels,
+      });
+      _started = true;
+    } on MissingPluginException {
+      _started = false;
+    } on PlatformException {
+      _started = false;
+    }
+  }
+
+  Future<void> write(Uint8List pcm) async {
+    if (!_started || pcm.isEmpty) return;
+    try {
+      await _channel.invokeMethod<void>('write', pcm);
+    } on MissingPluginException {
+      _started = false;
+    } on PlatformException {
+      _started = false;
+    }
+  }
+
+  Future<void> stop() async {
+    if (!_started) return;
+    _started = false;
+    try {
+      await _channel.invokeMethod<void>('stop');
+    } on MissingPluginException {
+      // Already gone.
+    } on PlatformException {
+      // Already gone.
+    }
+  }
+}

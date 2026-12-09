@@ -41,6 +41,7 @@ class EmulatorSession {
       rom,
       savePath,
       saveBytes,
+      ui.RootIsolateToken.instance,
     ));
     if (generation != _generation) {
       isolate.kill(priority: Isolate.immediate);
