@@ -20,6 +20,8 @@ pub const Emulator = struct {
     video: video_mod.Video,
     fault: ?Fault,
     dma_stall: u32,
+    /// Guest cycles retired so far; used by the tracing tools.
+    total_cycles: u64,
     dma_irq: u16,
 
     pub const Fault = struct { pc: u32, instruction: ?u32, address: ?u32 = null };
@@ -62,6 +64,7 @@ pub const Emulator = struct {
         self.cpu = .init();
         self.video.cycle = 0;
         self.dma_stall = 0;
+        self.total_cycles = 0;
         self.dma_irq = 0;
         @memset(&self.video.frame, 0x7fff);
         self.fault = null;
@@ -98,6 +101,7 @@ pub const Emulator = struct {
                     self.noteFault(pc, err);
                     return err;
                 };
+            self.total_cycles += cycles;
             const started = self.bus.timers.enabledMask() & ~enabled_before;
             self.bus.irq_flags |= self.bus.timers.advanceSkipping(cycles, started);
             const wrapped = self.video.advance(&self.bus, cycles);

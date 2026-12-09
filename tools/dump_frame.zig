@@ -98,8 +98,8 @@ fn traceTimer(emu: *const gba.Emulator) void {
     if (ch.control == last_control and ch.counter == last_counter) return;
     last_control = ch.control;
     last_counter = ch.counter;
-    std.debug.print("pc={x:0>8} tm0={x}/{x} if={x} ie={x}\n", .{
-        emu.cpu.regs[15], ch.control, ch.counter, emu.bus.irq_flags, emu.bus.ie,
+    std.debug.print("cyc={d} pc={x:0>8} tm0={x}/{x} if={x} ie={x}\n", .{
+        emu.total_cycles, emu.cpu.regs[15], ch.control, ch.counter, emu.bus.irq_flags, emu.bus.ie,
     });
 }
 
