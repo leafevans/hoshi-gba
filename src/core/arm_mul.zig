@@ -7,11 +7,11 @@
 //! The ARM7TDMI multiplies with a radix-4 Booth multiplier: four 8-bit
 //! iterations feed carry-save adders, and the C flag ends up holding the
 //! carry-out of the barrel shifter that rotates the partial products. That
-//! makes the flag deterministic but implementation-specific, which the mGBA
-//! Test Suite checks; this module reproduces it.
+//! makes the flag deterministic but implementation-specific, which the test
+//! suite checks; this module reproduces it.
 //!
 //! Ported from the reverse-engineering in
-//! https://bmchtech.github.io/post/multiply/ (reference C implementation:
+//! https://bmchtech.github.io/post/multiply/ (C source:
 //! https://github.com/zaydlang/multiplication-algorithm, MIT).
 const std = @import("std");
 

@@ -6,8 +6,8 @@ Development helpers only. Nothing here ships in the Android app or runs as part 
 | File | Purpose |
 | --- | --- |
 | `dump_frame.zig` | Headless ROM replay: runs a ROM for a key sequence and writes the final 240x160 RGB555 frame. Built by `zig build frame-dump`. |
-| `compare_frames.ps1` | Windows: replays the same sequence through HoshiGBA and the mGBA libretro core, then diffs the frames pixel by pixel. Needs a locally built `mgba_libretro.dll`; the core is not committed. |
-| `run_suite.ps1` | Boots one mGBA Test Suite section and prints its pass/total score. |
+| `compare_frames.ps1` | Windows: replays the same sequence through HoshiGBA and a libretro core, then diffs the frames pixel by pixel. Needs a locally built `mgba_libretro.dll`; the core is not committed. |
+| `run_suite.ps1` | Boots one test-suite section and prints its pass/total score. |
 | `mgba_frame.c` | The libretro frontend that `compare_frames.ps1` builds. Loads a core, feeds key masks, writes one RGB555 frame. |
 
 ## Compatibility probe
@@ -31,8 +31,8 @@ the frame dump and are the quickest way to localise a hang or a timing mismatch.
 ## Suite baselines
 
 The test ROM is rebuilt outside the repository and is not committed: clone the
-[mGBA Test Suite](https://github.com/mgba-emu/suite) and run `make` in the
-`devkitpro/devkitarm` image. `run_suite.ps1` drives the menu (20 idle frames, one
+public [GBA test suite](https://github.com/mgba-emu/suite) and run `make` in
+the `devkitpro/devkitarm` image. `run_suite.ps1` drives the menu (20 idle frames, one
 Down press per suite, A to start, then idle frames) and reads the section's
 result log:
 
@@ -74,8 +74,7 @@ The one memory case still failing, ROM out-of-bounds load, bakes the data layout
 of the ROM it was built with into its expected values; rebuilding the suite with
 a different toolchain moves that data and makes the case fail even when the
 mirroring is correct.
-See the [timing baseline](../docs/architecture.md#timing-baseline) for the
-current comparison numbers.
+See the [timing model](../docs/timing-model.md) for the current numbers.
 
 C sources follow [`.clang-format`](../.clang-format) and [`.clang-tidy`](../.clang-tidy);
 PowerShell follows the PSScriptAnalyzer formatter. Exact commands are in

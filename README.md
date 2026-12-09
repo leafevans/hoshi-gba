@@ -13,7 +13,7 @@ ROM on first launch, a system file picker for other `.gba` files, touch
 controls, a settings card for sound and save management, and a background
 isolate that owns the native core.
 
-Correctness is measured against the mGBA Test Suite and deterministic fixtures
+Correctness is measured with a public GBA test suite and deterministic fixtures
 (see [validation](#validation)); commercial ROM compatibility is not claimed.
 
 ## Quick start
@@ -29,8 +29,8 @@ zig build frame-dump
 ```
 
 `zig build frame-dump` renders one deterministic frame of the built-in fixture
-into `zig-out/`. [`tools/run_suite.ps1`](tools/run_suite.ps1) boots one mGBA
-Test Suite section and prints its score; see [tools/README.md](tools/README.md).
+into `zig-out/`. [`tools/run_suite.ps1`](tools/run_suite.ps1) boots one
+test-suite section and prints its score; see [tools/README.md](tools/README.md).
 
 ### Android
 
@@ -83,7 +83,7 @@ calls describe, copy out, and restore the cartridge save device.
 | `src/machine.zig` | System-neutral `Machine`/`System` used by hosts. |
 | `src/mobile.zig` | C ABI for the Android shell. |
 | `mobile/` | Flutter handheld shell. |
-| `tools/` | Frame dump and mGBA Test Suite runner. |
+| `tools/` | Frame dump and test-suite runner. |
 | `tests/` | Deterministic fixtures and integration tests. |
 | `docs/` | Architecture, timing baselines, and host boundary notes. |
 
@@ -109,9 +109,8 @@ calls describe, copy out, and restore the cartridge save device.
 The first six rows have a fixed result count; the rest report failures because
 those sections keep running until their own counters settle.
 
-Scores are measured with the mGBA Test Suite on the fixture ROM; the timing
-notes and remaining gaps live in the
-[architecture notes](docs/architecture.md#timing-baseline).
+Scores are measured with the public GBA test suite; the timing notes and
+remaining gaps live in [the timing model](docs/timing-model.md).
 
 ## Docs
 
@@ -123,6 +122,5 @@ notes and remaining gaps live in the
 
 ## License
 
-HoshiGBA is released under the [Mozilla Public License 2.0](LICENSE). Code
-ported from permissively licensed references keeps its original notice; see
-[THIRD_PARTY.md](THIRD_PARTY.md).
+HoshiGBA is released under the [Mozilla Public License 2.0](LICENSE).
+Third-party code keeps its original notice; see [THIRD_PARTY.md](THIRD_PARTY.md).

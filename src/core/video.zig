@@ -203,8 +203,7 @@ fn applyWindows(bus: *const Bus, line: usize, layers: *[screen_width]PixelLayers
     if (bus.dispcnt & 0xe000 == 0) return;
     @memset(masks, @truncate(bus.window_out));
     // Window-mode sprites come from the same sprite pass as visible sprites, so
-    // the OBJ layer must be displayed for the window to be cut (mGBA and SkyEmu
-    // both gate it on DISPCNT bit 12).
+    // the OBJ layer must be displayed for the window to be cut (DISPCNT bit 12).
     if (bus.dispcnt & 0x9000 == 0x9000) renderObjects(true, bus, line, layers, masks);
     for ([_]u1{ 1, 0 }) |window| {
         const shift: u4 = @as(u4, window) * 8;
@@ -315,7 +314,7 @@ fn renderObjects(comptime window_pass: bool, bus: *const Bus, line: usize, layer
         const mosaic_size = objMosaicSize(bus, attr0 & 0x1000 != 0);
         // Mosaic blocks are anchored to the screen, so the sample is the first
         // pixel of the block that contains this position, clamped into the
-        // sprite (mGBA's software renderer does the same).
+        // sprite.
         const mosaic_x = mosaic_size[0];
         const mosaic_y = mosaic_size[1];
         for (0..area_width) |local_x| {

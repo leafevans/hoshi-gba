@@ -250,7 +250,7 @@ pub const Bus = struct {
                     }
                     return;
                 },
-                // The suite writes to the mGBA log even if its handshake fails.
+                // The suite writes to the debug log even if its handshake fails.
                 sound_mod.Sound.base...sound_mod.Sound.last => {
                     // A word write covers two registers, and the FIFO ports
                     // consume both halves as sample bytes.
@@ -671,7 +671,7 @@ test "unimplemented I/O reads as open bus and ignores writes" {
     try std.testing.expectEqual(@as(u16, 0), try bus.read(u16, 0x0400_0084));
 }
 
-test "the mGBA debug handshake reports an absent port" {
+test "the debug handshake reports an absent port" {
     var bus: Bus = .{ .rom = &.{} };
     try bus.write(u16, 0x04ff_f780, 0xc0de);
     try std.testing.expectEqual(@as(u16, 0), try bus.read(u16, 0x04ff_f780));

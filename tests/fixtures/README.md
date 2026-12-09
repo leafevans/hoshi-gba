@@ -3,8 +3,8 @@
 [mode3.s](<mode3.s>) is the original ARM7TDMI assembly source.
 [mode3.gba](<mode3.gba>) is the checked-in, 572-byte ROM image.
 No commercial ROM, firmware, logo, or assets are included. The logo field is
-zero-filled; mGBA can boot this fixture using its built-in BIOS. Do not expect
-it to boot through an original GBA BIOS, which checks the Nintendo logo.
+zero-filled, so the fixture boots in an emulator that does not enforce the
+Nintendo logo check; an original GBA BIOS rejects it.
 
 ## Rebuild
 
@@ -22,7 +22,7 @@ linker or address fixups. The expected ROM SHA-256 is
 
 ## Run
 
-Open the ROM in mGBA without an external BIOS (or run
+Open the ROM in an emulator without an external BIOS (for example
 `mgba-sdl tests/fixtures/mode3.gba`). It shows a red 16-by-16 block on a black
 240-by-160 screen. Its initial top-left position is (112, 72). The D-pad
 moves the block by one pixel per axis per frame, clamped to the screen;
@@ -65,4 +65,4 @@ zig objcopy -O binary -j .text .zig-cache/timing_probe.o tests/fixtures/timing_p
 .\tools\compare_frames.ps1 -MgbaDll .zig-cache/mgba/mgba_libretro.dll -Rom tests/fixtures/timing_probe.gba -Keys 0,0 -SampleFrames 2
 ```
 
-Expected ROM SHA-256: `07ff1bd878ac7a1b863c5e24afa46123cb347ff8185860c9caf76c4b7c61462b`. To reproduce the controls, build with `-DDMA_WORDS=16` or `-DDMA_WORDS=64` and `-DDMA_ENABLED=0` or `-DDMA_ENABLED=1`, using distinct output paths. For each emulator, subtract the second pixel of the disabled run from the second pixel of the enabled run at the same length. The full-frame comparison still reports differences from surrounding instruction timing; see the [timing baseline](<../../docs/architecture.md#timing-baseline>) for the measured values.
+Expected ROM SHA-256: `07ff1bd878ac7a1b863c5e24afa46123cb347ff8185860c9caf76c4b7c61462b`. To reproduce the controls, build with `-DDMA_WORDS=16` or `-DDMA_WORDS=64` and `-DDMA_ENABLED=0` or `-DDMA_ENABLED=1`, using distinct output paths. For each emulator, subtract the second pixel of the disabled run from the second pixel of the enabled run at the same length. The full-frame comparison still reports differences from surrounding instruction timing; see the [timing model](<../../docs/timing-model.md>) for the measured values.

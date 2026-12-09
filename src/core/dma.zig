@@ -41,7 +41,7 @@ fn transferUnit(bus: anytype, ch: *Dma.Channel, src_ctrl: u2, dst_ctrl: u2, rema
         if (!open_bus) bus.dma_bus = @as(u32, value) | (@as(u32, value) << 16);
     }
     // The cartridge bus always streams forward: the GBA ignores the source
-    // control bits for ROM sources, which the mGBA Test Suite checks.
+    // control bits for ROM sources, which the test suite checks.
     const rom_source = src >> 24 >= 0x08 and src >> 24 <= 0x0d;
     ch.internal_src = if (rom_source)
         ch.internal_src +% step_bytes
