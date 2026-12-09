@@ -60,6 +60,7 @@ pub const Bus = struct {
     dma: dma_mod.Dma = .{},
     timers: timers_mod.Timers = .{},
     waitstates: waitstates_mod.Waitstates = .{},
+    prefetch: waitstates_mod.Prefetcher = .{},
     /// A timer register write lands after the store's first cycle, so one
     /// cycle is charged before the write and the rest after it.
     timer_write_charge: u32 = 0,
@@ -244,6 +245,8 @@ pub const Bus = struct {
                 },
                 0x0400_0204 => {
                     self.waitstates.adjust(@truncate(value));
+                    self.prefetch.enabled = self.waitstates.prefetch;
+                    self.prefetch.reset();
                     return;
                 },
                 0x0400_0208 => {
@@ -630,6 +633,16 @@ test "cartridge SRAM mirrors an erased 32 KiB byte bus" {
     try std.testing.expectEqual(@as(u32, 0xaaaa_aaaa), try bus.read(u32, base + 3));
     try bus.write(u8, base + 0x8000, 0x57);
     try std.testing.expectEqual(@as(u8, 0x57), try bus.read(u8, base));
+}
+
+test "WAITCNT bit 14 enables the prefetch buffer" {
+    const rom: [0xc0]u8 = @splat(0);
+    var bus: Bus = .{ .rom = &rom };
+    try bus.write(u16, 0x0400_0204, 0x4000);
+    try std.testing.expect(bus.prefetch.enabled);
+    try std.testing.expect(bus.waitstates.prefetch);
+    try bus.write(u16, 0x0400_0204, 0x0000);
+    try std.testing.expect(!bus.prefetch.enabled);
 }
 
 test "WAITCNT reprograms the ROM window and reads back" {

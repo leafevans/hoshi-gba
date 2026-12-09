@@ -74,6 +74,7 @@ pub const Emulator = struct {
                     return err;
                 };
             self.total_cycles += cycles;
+            self.bus.prefetch.advance(self.cpu.regs[15], cycles, self.bus.waitstates.seq(self.cpu.regs[15], false));
             // A timer register write already charged its first cycle before the
             // write landed; the rest of the instruction ticks afterwards. A
             // newly enabled channel starts after that instruction, so its

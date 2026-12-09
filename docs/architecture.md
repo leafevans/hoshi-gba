@@ -115,12 +115,13 @@ tables in [`src/core/waitstates.zig`](../src/core/waitstates.zig):
 - A timed DMA transfer from EWRAM to IWRAM stalls the CPU while timers and video
   keep advancing; the transfer itself is atomic rather than beat by beat.
 
-The prefetch buffer is not modeled: the WAITCNT prefetch bit is stored, but a
-fetch is always charged as a full access, so code in ROM is slightly slower than
-hardware when prefetch would have overlapped the fetch with the instruction. The
-remaining timer cases miss by a few cycles because interrupts are scheduled at
-instruction boundaries rather than cycle by cycle. See the
-[timing baseline](#timing-baseline) for the measured gap.
+The cartridge prefetch buffer (WAITCNT bit 14) is modeled: while an instruction
+executes, the cartridge loads up to eight halfwords ahead, one every
+`seq16 + 1` cycles, and a fetch that lands inside that window costs no wait. The
+window is dropped when execution leaves the cartridge ROM, so a branch or a
+return into IWRAM does not reuse it. The remaining timer cases miss by a few
+cycles because interrupts are scheduled at instruction boundaries rather than
+cycle by cycle. See the [timing baseline](#timing-baseline) for the measured gap.
 
 ### Timing baseline
 
@@ -239,9 +240,8 @@ known but not yet aligned with hardware.
 
 ## Known limitations
 
-- No prefetch buffer or per-cycle interrupt scheduling; fetches are charged per
-  access and interrupts land on instruction boundaries, so a few timer cases
-  still miss by a cycle or two.
+- No per-cycle interrupt scheduling; interrupts land on instruction boundaries,
+  so a few timer cases still miss by a cycle or two.
 - The HLE BIOS covers the documented software interrupts, not the boot code or
   the sound driver's playback engine.
 - No RTC save type, no EEPROM settle timing, and FLASH busy polling reports ready

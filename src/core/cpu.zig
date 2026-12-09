@@ -210,6 +210,7 @@ pub const Cpu = struct {
 
     fn stepInstruction(self: *Cpu, bus: *Bus) Error!u32 {
         const pc = self.regs[15];
+        self.fetch_addr = pc;
         if (!self.isThumb() and (pc == 0x0000_0018 or pc == 0x0000_0020)) {
             self.instruction = null;
             self.step_was_busy = true;
@@ -225,18 +226,18 @@ pub const Cpu = struct {
             // read-only I/O reports as open bus.
             bus.open_bus = bus.read(u16, pc +% prefetch_thumb_bytes) catch bus.open_bus;
             const cycles = try thumb_table[half >> 6](self, bus, half);
-            return cycles + bus.waitstates.seq(pc, false);
+            return cycles + bus.prefetch.fetchCost(pc, 2, bus.waitstates.seq(pc, false));
         }
         const word = try bus.read(u32, pc);
         bus.open_bus = @truncate(bus.read(u32, pc +% prefetch_arm_bytes) catch @as(u32, bus.open_bus));
         self.instruction = word;
         if (!self.condition(@truncate(word >> 28))) {
             self.regs[15] = pc +% 4;
-            return 1 + bus.waitstates.seq(pc, true);
+            return 1 + bus.prefetch.fetchCost(pc, 4, bus.waitstates.seq(pc, true));
         }
         const idx = (((word >> 20) & 0xff) << 4) | ((word >> 4) & 0xf);
         const cycles = try arm_table[idx](self, bus, word);
-        return cycles + bus.waitstates.seq(pc, true);
+        return cycles + bus.prefetch.fetchCost(pc, 4, bus.waitstates.seq(pc, true));
     }
 
     /// Extra cycles a data access by the current instruction costs on top of
@@ -1606,6 +1607,28 @@ pub const Cpu = struct {
         return 3 + self.branchWait(bus, self.regs[15], false);
     }
 };
+
+test "a prefetched ROM fetch costs no wait" {
+    // movs r0, #1; movs r0, #2, executed from the mirrored ROM window.
+    var rom: [0xc0]u8 = @splat(0);
+    rom[0..4].* = .{ 0x01, 0x20, 0x02, 0x20 };
+    var bus: Bus = .{ .rom = &rom };
+    // Prefetch on, and the ROM2 window left at 8 sequential wait cycles.
+    bus.waitstates.adjust(0x4000);
+    bus.prefetch.enabled = true;
+    var cpu = Cpu.init();
+    cpu.regs[15] = 0x0c00_0000;
+    cpu.cpsr |= 1 << 5; // Thumb
+
+    // Cold buffer: the fetch pays the region's sequential wait.
+    const first = try cpu.step(&bus);
+    try std.testing.expectEqual(@as(u32, 9), first);
+    bus.prefetch.advance(cpu.regs[15], first, bus.waitstates.seq(cpu.regs[15], false));
+
+    // The cartridge prefetched the next halfword during those cycles.
+    const second = try cpu.step(&bus);
+    try std.testing.expectEqual(@as(u32, 1), second);
+}
 
 test "ARM ADD wraps and sets flags followed by a conditional MOV" {
     // adds r0, r0, #1; movne r1, #1; moveq r1, #2
