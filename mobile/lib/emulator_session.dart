@@ -26,11 +26,22 @@ class EmulatorSession {
 
   bool get isReady => _worker != null;
 
-  Future<void> open(Uint8List rom) async {
+  /// Opens [rom]. When [savePath] is set, [saveBytes] seeds the save device and
+  /// the isolate writes the save back to that file.
+  Future<void> open(
+    Uint8List rom, {
+    String? savePath,
+    Uint8List? saveBytes,
+  }) async {
     await close();
     final generation = ++_generation;
     final opening = _opening = Completer<void>();
-    final isolate = await Isolate.spawn(emulate, (_port.sendPort, rom));
+    final isolate = await Isolate.spawn(emulate, (
+      _port.sendPort,
+      rom,
+      savePath,
+      saveBytes,
+    ));
     if (generation != _generation) {
       isolate.kill(priority: Isolate.immediate);
       return;

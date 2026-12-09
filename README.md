@@ -2,7 +2,7 @@
 
 A Game Boy Advance (GBA) emulator built from scratch in Zig.
 
-**Status:** HoshiGBA targets Android. The Flutter shell runs a built-in self-authored Mode 0 ROM on a phone-sized handheld UI with touch controls, and can open another `.gba` file through the system picker. The core synthesizes PSG and direct-sound audio at 32768 Hz, but the shell does not play it yet; saves and settings are not implemented, and commercial ROM compatibility is not supported.
+**Status:** HoshiGBA targets Android. The Flutter shell runs a built-in self-authored Mode 0 ROM on a phone-sized handheld UI with touch controls, and can open another `.gba` file through the system picker. The core synthesizes PSG and direct-sound audio at 32768 Hz, but the shell does not play it yet. Saves are detected per cartridge (SRAM, EEPROM, or FLASH) and kept in the app's files directory on Android; settings are not implemented, and commercial ROM compatibility is not supported.
 
 The desktop frontend has been removed. Host-side tooling remains for core development and validation.
 
@@ -29,7 +29,7 @@ zig build android-core -Doptimize=ReleaseSafe -Dandroid-ndk=<ndk root>
 zig build android-core-x86_64 -Doptimize=ReleaseSafe -Dandroid-ndk=<ndk root>
 ```
 
-The [mobile C ABI](src/mobile.zig) exposes `hoshi_create`, `hoshi_run_frame`, `hoshi_read_audio`, and `hoshi_destroy`. Creation copies ROM bytes (returns null on failure). Each handle must be used serially and destroyed once. The caller supplies a buffer of at least 38,400 `uint16_t` elements and a ten-bit pressed-key mask in GBA KEYINPUT order. A successful frame writes row-major 240x160 RGB555 (red in bits 0-4) at VBlank. The frame call returns 0 on success, 1 for invalid arguments, or 2 for a guest execution fault, leaving the output unchanged on failure. `hoshi_read_audio` copies interleaved stereo 16-bit samples at 32768 Hz into a caller buffer and returns how many samples it wrote.
+The [mobile C ABI](src/mobile.zig) exposes `hoshi_create`, `hoshi_run_frame`, `hoshi_read_audio`, `hoshi_save_type`, `hoshi_save_size`, `hoshi_save_data`, `hoshi_load_save`, and `hoshi_destroy`. Creation copies ROM bytes (returns null on failure). Each handle must be used serially and destroyed once. The caller supplies a buffer of at least 38,400 `uint16_t` elements and a ten-bit pressed-key mask in GBA KEYINPUT order. A successful frame writes row-major 240x160 RGB555 (red in bits 0-4) at VBlank. The frame call returns 0 on success, 1 for invalid arguments, or 2 for a guest execution fault, leaving the output unchanged on failure. `hoshi_read_audio` copies interleaved stereo 16-bit samples at 32768 Hz into a caller buffer and returns how many samples it wrote. `hoshi_save_type` and `hoshi_save_size` describe the cartridge save device, `hoshi_save_data` copies its bytes out, and `hoshi_load_save` restores them.
 
 ## Development
 

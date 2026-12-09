@@ -132,7 +132,27 @@ pub const Dma = struct {
                 const lane_mask = step_bytes - 1;
                 const src = ch.internal_src & ~lane_mask;
                 const dst = ch.internal_dst & ~lane_mask;
-                if (ch.is32Bit()) {
+                // EEPROM is bit-serial: every unit is one bit, and the engine
+                // needs how many bits are left in the burst to tell address
+                // bits from data bits.
+                const eeprom = (src >> 24 == 0x0d) or (dst >> 24 == 0x0d);
+                if (eeprom) {
+                    const remaining: usize = ch.internal_count - i;
+                    const bits: usize = if (ch.is32Bit()) 2 else 1;
+                    var sub: usize = 0;
+                    while (sub < bits) : (sub += 1) {
+                        const address: u32 = if (ch.is32Bit()) @intCast(sub * 2) else 0;
+                        const value: u16 = if (src >> 24 == 0x0d)
+                            try bus.readEepromHalf()
+                        else
+                            try bus.read(u16, src + address);
+                        if (dst >> 24 == 0x0d) {
+                            try bus.writeEepromHalf(value, remaining - sub);
+                        } else {
+                            try bus.write(u16, dst + address, value);
+                        }
+                    }
+                } else if (ch.is32Bit()) {
                     const val = try bus.read(u32, src);
                     try bus.write(u32, dst, val);
                 } else {

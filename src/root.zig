@@ -1,6 +1,7 @@
 //! Platform-independent GBA core entry point.
 const std = @import("std");
 const bus_mod = @import("core/bus.zig");
+const save_mod = @import("core/save.zig");
 const cpu_mod = @import("core/cpu.zig");
 const timers_mod = @import("core/timers.zig");
 const video_mod = @import("core/video.zig");
@@ -38,7 +39,9 @@ pub const Emulator = struct {
         @memset(&self.bus.vram, 0);
         @memset(&self.bus.palette, 0);
         @memset(&self.bus.oam, 0);
-        @memset(&self.bus.sram, 0xff);
+        const detected = save_mod.Save.detect(rom);
+        self.bus.save = .{ .kind = detected orelse .sram, .marker_hit = detected != null };
+        self.bus.save.reset();
         self.bus.dispcnt = 0x0080;
         self.bus.dispstat = 0x0004;
         self.bus.bgcnt = @splat(0);
@@ -146,6 +149,26 @@ pub const Emulator = struct {
         };
     }
 
+    /// The save device the cartridge markers asked for.
+    pub fn saveType(self: *const Emulator) save_mod.Type {
+        return self.bus.save.kind;
+    }
+
+    /// The active save region (SRAM 32 KiB, EEPROM 512 B or 8 KiB, or a 64/128 KiB
+    /// FLASH). Hosts persist these bytes verbatim.
+    pub fn saveBytes(self: *Emulator) []u8 {
+        return self.bus.save.data[0..self.bus.save.regionSize()];
+    }
+
+    /// Restore a save file. Bytes beyond the region, or a longer file than the
+    /// device holds, are rejected so a mismatch cannot silently truncate.
+    pub fn loadSave(self: *Emulator, bytes: []const u8) bool {
+        const region = self.saveBytes();
+        if (bytes.len > region.len) return false;
+        @memcpy(region[0..bytes.len], bytes);
+        return true;
+    }
+
     /// Copy interleaved stereo 16-bit samples at 32768 Hz out of the mixer and
     /// report how many were written.
     pub fn readAudio(self: *Emulator, out: []i16) usize {
@@ -158,6 +181,32 @@ pub const Emulator = struct {
         return &self.video.frame;
     }
 };
+
+test "cartridge markers select the save device and saves round-trip" {
+    var rom: [0x100]u8 = @splat(0);
+    rom[0..4].* = .{ 0xfe, 0xff, 0xff, 0xea };
+    @memcpy(rom[0x40..][0..8], "SRAM_V12");
+    const emu = try std.testing.allocator.create(Emulator);
+    defer std.testing.allocator.destroy(emu);
+    try emu.init(&rom);
+    try std.testing.expectEqual(save_mod.Type.sram, emu.saveType());
+    try std.testing.expectEqual(@as(usize, 0x8000), emu.saveBytes().len);
+
+    emu.saveBytes()[7] = 0x5a;
+    var copy: [0x8000]u8 = undefined;
+    @memcpy(&copy, emu.saveBytes());
+    emu.saveBytes()[7] = 0;
+    try std.testing.expect(emu.loadSave(&copy));
+    try std.testing.expectEqual(@as(u8, 0x5a), emu.saveBytes()[7]);
+
+    var too_long: [0x8001]u8 = @splat(0);
+    try std.testing.expect(!emu.loadSave(&too_long));
+
+    @memcpy(rom[0x40..][0..8], "EEPROM_V");
+    try emu.init(&rom);
+    try std.testing.expectEqual(save_mod.Type.eeprom, emu.saveType());
+    try std.testing.expectEqual(@as(usize, 512), emu.saveBytes().len);
+}
 
 test "HBlank DMA completes before the next guest instruction" {
     var rom: [0xc0]u8 = @splat(0);

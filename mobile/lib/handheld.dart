@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
@@ -8,6 +9,7 @@ import 'package:flutter/widgets.dart';
 import 'controls.dart';
 import 'emulator_session.dart';
 import 'rom_loader.dart';
+import 'save_slot.dart';
 
 const _frameIntervalMicros = 16743;
 
@@ -17,6 +19,7 @@ class Handheld extends StatefulWidget {
     super.key,
     this.loadRom = loadBundledRom,
     this.pickRomFile = pickRom,
+    this.findSaveDirectory = appSaveDirectory,
   });
 
   /// Supplies the ROM shown on launch.
@@ -24,6 +27,9 @@ class Handheld extends StatefulWidget {
 
   /// Supplies a ROM chosen by the user; null means the user cancelled.
   final Future<Uint8List?> Function() pickRomFile;
+
+  /// Directory for save files; null disables persistence.
+  final Future<String?> Function() findSaveDirectory;
 
   @override
   State<Handheld> createState() => _HandheldState();
@@ -74,7 +80,15 @@ class _HandheldState extends State<Handheld>
     try {
       final rom = await source();
       if (rom == null) return;
-      await _session.open(rom);
+      final directory = await widget.findSaveDirectory();
+      String? savePath;
+      Uint8List? storedSave;
+      if (directory != null) {
+        savePath = '$directory/${saveFileName(rom)}';
+        final file = File(savePath);
+        if (file.existsSync()) storedSave = await file.readAsBytes();
+      }
+      await _session.open(rom, savePath: savePath, saveBytes: storedSave);
       if (!mounted) return;
       setState(() {
         _error = null;

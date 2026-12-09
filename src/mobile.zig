@@ -52,6 +52,35 @@ export fn hoshi_read_audio(session: ?*Session, output: ?[*]i16, capacity: usize)
     return instance.emu.readAudio(samples[0..capacity]);
 }
 
+/// Save device kind: 0 SRAM, 1 EEPROM, 2 FLASH64K, 3 FLASH128K.
+export fn hoshi_save_type(session: ?*Session) u32 {
+    const instance = session orelse return 0;
+    return @backingInt(instance.emu.saveType());
+}
+
+/// Size in bytes of the active save region.
+export fn hoshi_save_size(session: ?*Session) usize {
+    const instance = session orelse return 0;
+    return instance.emu.saveBytes().len;
+}
+
+/// Copy the save data out and return the number of bytes written.
+export fn hoshi_save_data(session: ?*Session, output: ?[*]u8, capacity: usize) usize {
+    const instance = session orelse return 0;
+    const bytes = output orelse return 0;
+    const region = instance.emu.saveBytes();
+    const count = @min(capacity, region.len);
+    @memcpy(bytes[0..count], region[0..count]);
+    return count;
+}
+
+/// Load a save file. Returns 0 on success or 1 when the file does not fit.
+export fn hoshi_load_save(session: ?*Session, data: ?[*]const u8, size: usize) i32 {
+    const instance = session orelse return 1;
+    const bytes = data orelse return 1;
+    return if (instance.emu.loadSave(bytes[0..size])) 0 else 1;
+}
+
 test "mobile ABI exposes mixed audio samples" {
     var rom: [0xc0]u8 = @splat(0);
     rom[0..4].* = .{ 0xfe, 0xff, 0xff, 0xea }; // b .

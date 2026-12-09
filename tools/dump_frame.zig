@@ -25,7 +25,7 @@ pub fn main(init: std.process.Init) !void {
             const keys = try std.fmt.parseInt(u10, input, 0);
             try runFrame(emu, number, keys);
         }
-        try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = args[3], .data = &emu.bus.sram });
+        try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = args[3], .data = emu.saveBytes() });
         return;
     }
     if (std.mem.eql(u8, args[1], "--trace-pc")) {

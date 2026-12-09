@@ -3,6 +3,7 @@ const std = @import("std");
 const dma_mod = @import("dma.zig");
 const timers_mod = @import("timers.zig");
 const sound_mod = @import("sound.zig");
+const save_mod = @import("save.zig");
 
 pub const rom_base: u32 = 0x0800_0000;
 pub const Error = error{ UnmappedAddress, ReadOnly };
@@ -28,7 +29,7 @@ pub const Bus = struct {
     palette: [0x400]u8 = @splat(0),
     vram: [vram_bytes]u8 = @splat(0),
     oam: [0x400]u8 = @splat(0),
-    sram: [0x8000]u8 = @splat(0xff),
+    save: save_mod.Save = .{},
     dispcnt: u16 = 0x0080,
     /// Last value the CPU prefetched; read-only I/O registers report it as open
     /// bus, like hardware.
@@ -58,11 +59,28 @@ pub const Bus = struct {
     dma: dma_mod.Dma = .{},
     timers: timers_mod.Timers = .{},
 
+    /// The EEPROM owns 0x0D000000 unless a cartridge marker named another
+    /// device, which is how a markerless ROM still autodetects.
+    fn eepromMapped(self: *const Bus) bool {
+        return self.save.kind == .eeprom or !self.save.marker_hit;
+    }
+
+    /// One bit of an EEPROM request. DMA passes how many bits are left in the
+    /// burst; a CPU access always looks like a single-bit transfer.
+    pub fn writeEepromHalf(self: *Bus, value: u16, remaining: usize) Error!void {
+        self.save.writeEeprom(value, remaining);
+    }
+
+    pub fn readEepromHalf(self: *Bus) Error!u16 {
+        return self.save.readEeprom();
+    }
+
     /// Read a value of type T (u8, u16, or u32) from the guest bus.
     /// Halfword and word reads align the address down; ARM7TDMI rotates
     /// unaligned word reads (handled by the CPU for LDR, or here if needed).
-    pub fn read(self: *const Bus, comptime T: type, address: u32) Error!T {
+    pub fn read(self: *Bus, comptime T: type, address: u32) Error!T {
         const aligned = address & ~@as(u32, @sizeOf(T) - 1);
+        if (aligned >> 24 == 0x0d and self.eepromMapped()) return @truncate(try self.readEepromHalf());
         if (aligned >= rom_base and aligned < 0x0e00_0000) {
             const offset = (aligned - rom_base) & rom_mirror_mask;
             if (offset + @sizeOf(T) <= self.rom.len) {
@@ -95,10 +113,16 @@ pub const Bus = struct {
             }
             return 0;
         }
+
         if (isSram(address)) {
             // The 8-bit save bus returns the byte selected by the address,
             // replicated across the requested width.
-            const byte = self.sram[address & 0x7fff];
+            const offset = address & 0xffff;
+            const byte = switch (self.save.kind) {
+                .sram => self.save.readSram(offset),
+                .eeprom => 0xff,
+                .flash_64k, .flash_128k => self.save.readFlash(offset),
+            };
             var value: T = 0;
             inline for (0..@sizeOf(T)) |i| value |= @as(T, byte) << (i * 8);
             return value;
@@ -111,10 +135,20 @@ pub const Bus = struct {
     /// Halfword and word writes force-align the address down.
     pub fn write(self: *Bus, comptime T: type, address: u32, value: T) Error!void {
         const aligned = address & ~@as(u32, @sizeOf(T) - 1);
+        if (aligned >> 24 == 0x0d and self.eepromMapped()) {
+            try self.writeEepromHalf(@truncate(value), 1);
+            return;
+        }
         if (isSram(address)) {
             // The 8-bit save bus writes only the byte selected by the address.
             const shift = (address & (@sizeOf(T) - 1)) * 8;
-            self.sram[address & 0x7fff] = @truncate(@as(u32, value) >> @as(u5, @intCast(shift)));
+            const byte: u8 = @truncate(@as(u32, value) >> @as(u5, @intCast(shift)));
+            const offset = address & 0xffff;
+            switch (self.save.kind) {
+                .sram => self.save.writeSram(offset, byte),
+                .eeprom => {},
+                .flash_64k, .flash_128k => self.save.writeFlash(offset, byte),
+            }
             return;
         }
         // Cartridge ROM is read-only: writes are ignored, not faults.
@@ -628,4 +662,32 @@ test "DMA3 immediate 32-bit transfer copies words, clears enable, and raises IRQ
     try std.testing.expectEqual(@as(u32, 0x1122_3344), try bus.read(u32, 0x0300_0000));
     try std.testing.expectEqual(@as(u32, 0x5566_7788), try bus.read(u32, 0x0300_0004));
     try std.testing.expectEqual(@as(u16, 0x4400), try bus.read(u16, 0x0400_00de));
+}
+
+test "EEPROM autodetects on a markerless cartridge access" {
+    var bus: Bus = .{ .rom = &.{} };
+    try std.testing.expectEqual(save_mod.Type.sram, bus.save.kind);
+    try bus.write(u16, 0x0d00_0000, 1); // the start bit promotes the part
+    try std.testing.expectEqual(save_mod.Type.eeprom, bus.save.kind);
+    // With no read request pending the bus idles high.
+    try std.testing.expectEqual(@as(u16, 1), try bus.read(u16, 0x0d00_0000));
+}
+
+test "DMA drives the EEPROM bit stream" {
+    var bus: Bus = .{ .rom = &.{} };
+    bus.save.kind = .eeprom;
+    const block = [_]u8{ 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0 };
+    // Build the write request: start, write, six address bits, 64 data bits, end.
+    var bits: [73]u16 = undefined;
+    bits[0] = 1;
+    bits[1] = 0;
+    for (0..6) |i| bits[2 + i] = 0;
+    for (0..64) |i| bits[8 + i] = (block[i / 8] >> @intCast(7 - (i % 8))) & 1;
+    bits[72] = 0;
+    for (bits, 0..) |bit, i| try bus.write(u16, 0x0200_0000 + @as(u32, @intCast(i * 2)), bit);
+    try bus.write(u32, 0x0400_00d4, 0x0200_0000);
+    try bus.write(u32, 0x0400_00d8, 0x0d00_0000);
+    try bus.write(u32, 0x0400_00dc, (@as(u32, 0x8000) << 16) | bits.len);
+    _ = try bus.dma.runPending(&bus);
+    for (block, 0..) |byte, i| try std.testing.expectEqual(byte, bus.save.data[i]);
 }
