@@ -119,4 +119,10 @@ notes and remaining gaps live in the
 - [Timing model](docs/timing-model.md)
 - [Contributing](CONTRIBUTING.md)
 - [Changelog](CHANGELOG.md)
-- [License](LICENSE)
+- [License](LICENSE): Mozilla Public License 2.0
+
+## License
+
+HoshiGBA is released under the [Mozilla Public License 2.0](LICENSE). Code
+ported from permissively licensed references keeps its original notice; see
+[THIRD_PARTY.md](THIRD_PARTY.md).

@@ -37,6 +37,7 @@ file or config paths to `zlint`, as those arguments can fail or scan zero files.
 
 - Tests live next to the code and are named after observable behavior, for example `"ARM ADD wraps at 32 bits"`.
 - Every fixed hardware bug gets a deterministic regression test wired into `zig build test`. Tests never depend on the host clock, a GUI, the network, or someone's ROM collection.
+- The project is licensed under MPL-2.0; ported third-party code keeps its original notice (see [THIRD_PARTY.md](THIRD_PARTY.md)).
 - Commit only redistributable fixtures. Keep the source and build instructions beside each ROM; never commit commercial ROMs, BIOS dumps, saves, or the external reference checkouts.
 
 ## Tools
