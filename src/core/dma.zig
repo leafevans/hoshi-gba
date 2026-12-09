@@ -25,11 +25,22 @@ fn transferUnit(bus: anytype, ch: *Dma.Channel, src_ctrl: u2, dst_ctrl: u2, rema
             }
         }
     } else if (ch.is32Bit()) {
-        try bus.write(u32, dst, try bus.read(u32, src));
+        const open_bus = bus.dmaOpenBus(u32, src);
+        const value = try bus.readDma(u32, src);
+        try bus.write(u32, dst, value);
+        if (!open_bus) bus.dma_bus = value;
     } else {
-        try bus.write(u16, dst, try bus.read(u16, src));
+        const open_bus = bus.dmaOpenBus(u16, src);
+        const value = try bus.readDma(u16, src);
+        try bus.write(u16, dst, value);
+        if (!open_bus) bus.dma_bus = @as(u32, value) | (@as(u32, value) << 16);
     }
-    ch.internal_src = switch (src_ctrl) {
+    // The cartridge bus always streams forward: the GBA ignores the source
+    // control bits for ROM sources, which the mGBA Test Suite checks.
+    const rom_source = src >> 24 >= 0x08 and src >> 24 <= 0x0d;
+    ch.internal_src = if (rom_source)
+        ch.internal_src +% step_bytes
+    else switch (src_ctrl) {
         0 => ch.internal_src +% step_bytes,
         1 => ch.internal_src -% step_bytes,
         2, 3 => ch.internal_src,
@@ -89,15 +100,10 @@ pub const Dma = struct {
     const destination_masks = [4]u32{ 0x07ff_fffe, 0x07ff_fffe, 0x07ff_fffe, 0x0fff_fffe };
 
     pub fn writeSad(self: *Dma, index: u2, value: u32) void {
-        // DMA0 cannot source from the cartridge window, and no channel can
-        // source from the BIOS or unmapped space; such writes are dropped.
-        if (value < 0x0200_0000) return;
-        if (index == 0 and value >= 0x0800_0000 and value < 0x0e00_0000) return;
         self.channels[index].sad = value & source_masks[index];
     }
 
     pub fn writeDad(self: *Dma, index: u2, value: u32) void {
-        // Only DMA3 can write into the cartridge window.
         if (index != 3 and value >= 0x0800_0000) return;
         self.channels[index].dad = value & destination_masks[index];
     }
@@ -201,4 +207,57 @@ test "halfword transfer with fixed addresses leaves the upper half" {
     _ = try bus.dma.runPending(&bus);
     try std.testing.expectEqual(@as(u16, 0xbabe), try bus.read(u16, 0x0300_010c));
     try std.testing.expectEqual(@as(u16, 0xcb1e), try bus.read(u16, 0x0300_010e));
+}
+
+test "a 32-bit DMA0 copy from EWRAM reads the whole word" {
+    const std = @import("std");
+    const bus_mod = @import("bus.zig");
+    var bus: bus_mod.Bus = .{ .rom = &.{} };
+    try bus.write(u32, 0x0200_0000, 0xfeed_face);
+    try bus.write(u32, 0x0400_00b0, 0x0200_0000);
+    try bus.write(u32, 0x0400_00b4, 0x0300_0000);
+    try bus.write(u32, 0x0400_00b8, 0x8400_0001);
+    _ = try bus.dma.runPending(&bus);
+    try std.testing.expectEqual(@as(u32, 0xfeed_face), try bus.read(u32, 0x0300_0000));
+}
+
+test "DMA address registers mask instead of dropping" {
+    const std = @import("std");
+    const bus_mod = @import("bus.zig");
+    var bus: bus_mod.Bus = .{ .rom = &.{} };
+    // DMA0 masks the cartridge window down past the BIOS into open bus.
+    try bus.write(u32, 0x0400_00b0, 0x0803_0000);
+    try std.testing.expectEqual(@as(u32, 0x0003_0000), bus.dma.channels[0].sad);
+}
+
+test "cartridge DMA sources always advance" {
+    const std = @import("std");
+    const bus_mod = @import("bus.zig");
+    const rom = [_]u8{ 0xec, 0xbe, 0xad, 0xde, 0xed, 0xbe, 0xad, 0xde };
+    var bus: bus_mod.Bus = .{ .rom = &rom };
+    // Fixed source control, 16-bit, two units: the ROM still streams forward.
+    // Channel 1, because DMA0 masks the cartridge window away.
+    try bus.write(u32, 0x0400_00bc, 0x0800_0000);
+    try bus.write(u32, 0x0400_00c0, 0x0300_0000);
+    try bus.write(u32, 0x0400_00c4, 0x8100_0002);
+    _ = try bus.dma.runPending(&bus);
+    try std.testing.expectEqual(@as(u32, 0xdead_beec), try bus.read(u32, 0x0300_0000));
+}
+
+test "an unmapped DMA read repeats the last transferred value" {
+    const std = @import("std");
+    const bus_mod = @import("bus.zig");
+    var bus: bus_mod.Bus = .{ .rom = &.{} };
+    try bus.write(u16, 0x0300_0000, 0xbabe);
+    // A 16-bit transfer leaves its halfword on the DMA bus.
+    try bus.write(u32, 0x0400_00b0, 0x0300_0000);
+    try bus.write(u32, 0x0400_00b4, 0x0300_0100);
+    try bus.write(u32, 0x0400_00b8, 0x8140_0001);
+    _ = try bus.dma.runPending(&bus);
+    // With no BIOS image, a 32-bit read from 0 returns that bus value.
+    try bus.write(u32, 0x0400_00b0, 0x0000_0000);
+    try bus.write(u32, 0x0400_00b4, 0x0300_0200);
+    try bus.write(u32, 0x0400_00b8, 0x8540_0001);
+    _ = try bus.dma.runPending(&bus);
+    try std.testing.expectEqual(@as(u32, 0xbabe_babe), try bus.read(u32, 0x0300_0200));
 }

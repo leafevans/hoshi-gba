@@ -61,6 +61,9 @@ pub const Bus = struct {
     timers: timers_mod.Timers = .{},
     waitstates: waitstates_mod.Waitstates = .{},
     prefetch: waitstates_mod.Prefetcher = .{},
+    /// Last value the DMA engine drove onto the 16-bit bus; an unmapped DMA
+    /// read repeats it, which is what the suite's open-bus cases expect.
+    dma_bus: u32 = 0,
     /// A timer register write lands after the store's first cycle, so one
     /// cycle is charged before the write and the rest after it.
     timer_write_charge: u32 = 0,
@@ -147,6 +150,30 @@ pub const Bus = struct {
         }
         const slice = try self.ramSliceConst(aligned);
         return std.mem.readInt(T, slice[0..@sizeOf(T)], .little);
+    }
+
+    /// One DMA unit read. With no BIOS image the region returns open bus, and
+    /// during a transfer that is the last value the DMA engine put on the bus,
+    /// not the CPU's prefetch slot.
+    pub fn readDma(self: *Bus, comptime T: type, address: u32) Error!T {
+        if (self.dmaOpenBus(T, address)) {
+            return switch (T) {
+                u32 => self.dma_bus,
+                u16 => @truncate(self.dma_bus),
+                u8 => @truncate(self.dma_bus),
+                else => unreachable,
+            };
+        }
+        return self.read(T, address);
+    }
+
+    /// True when a DMA read of this address finds no memory and repeats the
+    /// bus latch. Such a read does not itself change the latch.
+    pub fn dmaOpenBus(self: *const Bus, comptime T: type, address: u32) bool {
+        const aligned = address & ~@as(u32, @sizeOf(T) - 1);
+        if (aligned >> 24 > 1) return false;
+        const index: usize = aligned;
+        return self.bios.len < @sizeOf(T) or index > self.bios.len - @sizeOf(T);
     }
 
     /// Write a value of type T (u8, u16, or u32) to the guest bus.

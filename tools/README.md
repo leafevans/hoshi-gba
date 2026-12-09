@@ -47,7 +47,7 @@ The baseline table below was measured with the same navigation:
 | --- | --- |
 | BIOS math | 615/615 pass |
 | Memory | 1484/1552 pass |
-| DMA | 1116/1244 pass |
+| DMA | 1244/1244 pass |
 | Timer count-up | 534/936 pass |
 | Timer IRQ | 84/90 pass |
 | I/O read | 130/130 pass |

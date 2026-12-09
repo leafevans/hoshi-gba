@@ -118,6 +118,11 @@ tables in [`src/core/waitstates.zig`](../src/core/waitstates.zig):
   stand in for the real handler's instructions.
 - A timed DMA transfer from EWRAM to IWRAM stalls the CPU while timers and video
   keep advancing; the transfer itself is atomic rather than beat by beat.
+- DMA address registers only mask the value (DMA0 cannot reach the cartridge
+  window, so a ROM address wraps into open bus). Cartridge sources always
+  stream forward regardless of the source-control bits, and a DMA read that
+  finds no memory repeats the last value the engine transferred, which is what
+  the suite's open-bus cases measure.
 
 The cartridge prefetch buffer (WAITCNT bit 14) is modeled: while an instruction
 executes, the cartridge loads up to eight halfwords ahead, one every
@@ -215,7 +220,7 @@ headless harness; `tools/run_suite.ps1` boots a section and reports its score:
 | I/O read | 130/130 |
 | Timer count-up | 534/936 |
 | Timer IRQ | 84/90 |
-| DMA | 1116/1244 |
+| DMA | 1244/1244 |
 | Memory | 1484/1552 |
 
 The math cases check the exact registers and flags after `ArcTan`, `ArcTan2`,
