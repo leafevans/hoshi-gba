@@ -1,4 +1,46 @@
 //! GBA DMA0-DMA3 controller (immediate transfers, address control, and IRQ).
+
+/// Move one DMA unit and advance the channel pointers. EEPROM is bit-serial:
+/// every unit carries one bit (two when the transfer is 32-bit), and the
+/// engine needs the number of bits left in the burst to tell address bits from
+/// data bits.
+fn transferUnit(bus: anytype, ch: *Dma.Channel, src_ctrl: u2, dst_ctrl: u2, remaining: usize) !void {
+    const step_bytes: u32 = if (ch.is32Bit()) 4 else 2;
+    const lane_mask = step_bytes - 1;
+    const src = ch.internal_src & ~lane_mask;
+    const dst = ch.internal_dst & ~lane_mask;
+    if ((src >> 24 == 0x0d) or (dst >> 24 == 0x0d)) {
+        const bits: usize = if (ch.is32Bit()) 2 else 1;
+        var sub: usize = 0;
+        while (sub < bits) : (sub += 1) {
+            const address: u32 = if (sub == 0) 0 else 2;
+            const value: u16 = if (src >> 24 == 0x0d)
+                try bus.readEepromHalf()
+            else
+                try bus.read(u16, src + address);
+            if (dst >> 24 == 0x0d) {
+                try bus.writeEepromHalf(value, remaining - sub);
+            } else {
+                try bus.write(u16, dst + address, value);
+            }
+        }
+    } else if (ch.is32Bit()) {
+        try bus.write(u32, dst, try bus.read(u32, src));
+    } else {
+        try bus.write(u16, dst, try bus.read(u16, src));
+    }
+    ch.internal_src = switch (src_ctrl) {
+        0 => ch.internal_src +% step_bytes,
+        1 => ch.internal_src -% step_bytes,
+        2, 3 => ch.internal_src,
+    };
+    ch.internal_dst = switch (dst_ctrl) {
+        0, 3 => ch.internal_dst +% step_bytes,
+        1 => ch.internal_dst -% step_bytes,
+        2 => ch.internal_dst,
+    };
+}
+
 pub const Dma = struct {
     channels: [4]Channel = @splat(.{}),
 
@@ -128,48 +170,7 @@ pub const Dma = struct {
 
             var i: u32 = 0;
             while (i < ch.internal_count) : (i += 1) {
-                // Transfers ignore the low address bits of the selected width.
-                const lane_mask = step_bytes - 1;
-                const src = ch.internal_src & ~lane_mask;
-                const dst = ch.internal_dst & ~lane_mask;
-                // EEPROM is bit-serial: every unit is one bit, and the engine
-                // needs how many bits are left in the burst to tell address
-                // bits from data bits.
-                const eeprom = (src >> 24 == 0x0d) or (dst >> 24 == 0x0d);
-                if (eeprom) {
-                    const remaining: usize = ch.internal_count - i;
-                    const bits: usize = if (ch.is32Bit()) 2 else 1;
-                    var sub: usize = 0;
-                    while (sub < bits) : (sub += 1) {
-                        const address: u32 = if (ch.is32Bit()) @intCast(sub * 2) else 0;
-                        const value: u16 = if (src >> 24 == 0x0d)
-                            try bus.readEepromHalf()
-                        else
-                            try bus.read(u16, src + address);
-                        if (dst >> 24 == 0x0d) {
-                            try bus.writeEepromHalf(value, remaining - sub);
-                        } else {
-                            try bus.write(u16, dst + address, value);
-                        }
-                    }
-                } else if (ch.is32Bit()) {
-                    const val = try bus.read(u32, src);
-                    try bus.write(u32, dst, val);
-                } else {
-                    const val = try bus.read(u16, src);
-                    try bus.write(u16, dst, val);
-                }
-
-                ch.internal_src = switch (src_ctrl) {
-                    0 => ch.internal_src +% step_bytes,
-                    1 => ch.internal_src -% step_bytes,
-                    2, 3 => ch.internal_src,
-                };
-                ch.internal_dst = switch (dst_ctrl) {
-                    0, 3 => ch.internal_dst +% step_bytes,
-                    1 => ch.internal_dst -% step_bytes,
-                    2 => ch.internal_dst,
-                };
+                try transferUnit(bus, ch, src_ctrl, dst_ctrl, ch.internal_count - i);
             }
 
             if (ch.irqEnabled()) {

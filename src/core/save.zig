@@ -16,11 +16,21 @@ const flash_base_hi = 0x5555;
 const flash_base_lo = 0x2aaa;
 const eeprom_max = 0x2000;
 
+/// EEPROM request phases, stored in the same numeric order the protocol uses.
+const eeprom_idle: u8 = 0;
+const eeprom_pending: u8 = 1;
+const eeprom_write: u8 = 2;
+const eeprom_read_pending: u8 = 3;
+const eeprom_read: u8 = 4;
+
 /// Commands reach the FLASH only after the two write cycles below.
 const flash_command_erase = 0x80;
 const flash_command_id = 0x90;
 const flash_command_program = 0xa0;
 const flash_command_switch_bank = 0xb0;
+
+/// FLASH unlock progress: raw command phase, then the two unlock writes.
+const FlashCycle = enum { raw, unlock_high, unlock_low };
 
 pub const Save = struct {
     kind: Type = .sram,
@@ -38,8 +48,7 @@ pub const Save = struct {
     eeprom_read_address: u32 = 0,
     eeprom_read_bits: u32 = 0,
 
-    // FLASH command state: 0 raw, 1 first unlock cycle, 2 second cycle.
-    flash_state: u8 = 0,
+    flash_state: FlashCycle = .raw,
     flash_command: u8 = 0,
     flash_bank: usize = 0,
 
@@ -65,11 +74,11 @@ pub const Save = struct {
     pub fn reset(self: *Save) void {
         @memset(&self.data, 0xff);
         self.eeprom_size = 512;
-        self.eeprom_command = 0;
+        self.eeprom_command = eeprom_idle;
         self.eeprom_write_address = 0;
         self.eeprom_read_address = 0;
         self.eeprom_read_bits = 0;
-        self.flash_state = 0;
+        self.flash_state = .raw;
         self.flash_command = 0;
         self.flash_bank = 0;
     }
@@ -101,7 +110,7 @@ pub const Save = struct {
 
     pub fn writeFlash(self: *Save, offset: u32, value: u8) void {
         switch (self.flash_state) {
-            0 => switch (self.flash_command) {
+            .raw => switch (self.flash_command) {
                 flash_command_program => {
                     self.data[self.flashBankBase() + (offset & 0xffff)] = value;
                     self.flash_command = 0;
@@ -113,18 +122,18 @@ pub const Save = struct {
                 // A pending ERASE/ID command keeps its state while the
                 // software replays the unlock sequence.
                 else => {
-                    if (offset == flash_base_hi and value == 0xaa) self.flash_state = 1;
+                    if (offset == flash_base_hi and value == 0xaa) self.flash_state = .unlock_high;
                 },
             },
-            1 => {
+            .unlock_high => {
                 if (offset == flash_base_lo and value == 0x55) {
-                    self.flash_state = 2;
+                    self.flash_state = .unlock_low;
                 } else {
-                    self.flash_state = 0;
+                    self.flash_state = .raw;
                 }
             },
-            else => {
-                self.flash_state = 0;
+            .unlock_low => {
+                self.flash_state = .raw;
                 if (offset == flash_base_hi) {
                     switch (self.flash_command) {
                         0 => switch (value) {
@@ -174,20 +183,20 @@ pub const Save = struct {
         const bit: u1 = @truncate(value);
         self.promoteEeprom();
         switch (self.eeprom_command) {
-            0 => self.eeprom_command = bit, // start bit
-            1 => {
+            eeprom_idle => self.eeprom_command = bit, // start bit
+            eeprom_pending => {
                 self.eeprom_command = (self.eeprom_command << 1) | bit;
-                if (self.eeprom_command == 2) {
+                if (self.eeprom_command == eeprom_write) {
                     self.eeprom_write_address = 0;
                 } else {
                     self.eeprom_read_address = 0;
                 }
             },
-            2 => { // write request
+            eeprom_write => {
                 if (remaining > 65) {
                     self.eeprom_write_address = (self.eeprom_write_address << 1) | (@as(u32, bit) << 6);
                 } else if (remaining == 1) {
-                    self.eeprom_command = 0;
+                    self.eeprom_command = eeprom_idle;
                 } else {
                     const address = self.eeprom_write_address >> 3;
                     if (address < eeprom_max) {
@@ -196,16 +205,16 @@ pub const Save = struct {
                         if (bit == 1) self.data[address] |= mask else self.data[address] &= ~mask;
                         self.eeprom_write_address += 1;
                     } else {
-                        self.eeprom_command = 0;
+                        self.eeprom_command = eeprom_idle;
                     }
                 }
             },
-            3 => { // read request address phase
+            eeprom_read_pending => {
                 if (remaining > 1) {
                     self.eeprom_read_address = (self.eeprom_read_address << 1) | (@as(u32, bit) << 6);
                 } else {
                     self.eeprom_read_bits = 68;
-                    self.eeprom_command = 4;
+                    self.eeprom_command = eeprom_read;
                 }
             },
             else => {},
@@ -216,7 +225,7 @@ pub const Save = struct {
     /// then the command ends.
     pub fn readEeprom(self: *Save) u16 {
         self.promoteEeprom();
-        if (self.eeprom_command != 4 or self.eeprom_read_bits == 0) return 1;
+        if (self.eeprom_command != eeprom_read or self.eeprom_read_bits == 0) return 1;
         self.eeprom_read_bits -= 1;
         if (self.eeprom_read_bits >= 64) return 0;
         const step = 63 - self.eeprom_read_bits;
@@ -226,7 +235,7 @@ pub const Save = struct {
             (self.data[address] >> @intCast(7 - (step & 7))) & 1
         else
             1;
-        if (self.eeprom_read_bits == 0) self.eeprom_command = 0;
+        if (self.eeprom_read_bits == 0) self.eeprom_command = eeprom_idle;
         return result;
     }
 };

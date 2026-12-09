@@ -971,41 +971,44 @@ pub const Cpu = struct {
         self.step_was_busy = false;
     }
 
+    /// Complete a served SWI and charge the fixed BIOS epilogue cost.
+    fn retire(self: *Cpu, insn_size: u32) u32 {
+        return self.retireCycles(insn_size, 3);
+    }
+
+    fn retireCycles(self: *Cpu, insn_size: u32, cycles: u32) u32 {
+        self.regs[15] +%= insn_size;
+        return cycles;
+    }
+
+    /// Decompression services leave the advanced source and destination
+    /// pointers in r0 and r1.
+    fn retireCursor(self: *Cpu, cursor: bios_mod.Cursor, insn_size: u32) u32 {
+        self.regs[0] = cursor.source;
+        self.regs[1] = cursor.dest;
+        return self.retire(insn_size);
+    }
+
     fn callBiosSwi(self: *Cpu, bus: *Bus, comment: u8, insn_size: u32) Error!u32 {
         switch (comment) {
-            0x05 => { // VBlankIntrWait = IntrWait(1, 1)
-                return try self.biosIntrWait(bus, true, 1, insn_size);
-            },
-            0x0b => { // CpuSet
-                try self.biosCpuSet(bus);
-                self.regs[15] +%= insn_size;
-                return 3;
-            },
-            0x0c => { // CpuFastSet
-                try self.biosCpuFastSet(bus);
-                self.regs[15] +%= insn_size;
-                return 3;
-            },
-            0x04 => { // IntrWait
-                const discard = self.regs[0] & 1 != 0;
-                const wait: u16 = @truncate(self.regs[1]);
-                return try self.biosIntrWait(bus, discard, wait, insn_size);
-            },
             0x00 => { // SoftReset
                 self.softReset(bus);
                 return 3;
             },
             0x01 => { // RegisterRamReset
                 try bios_mod.registerRamReset(bus, @truncate(self.regs[0]));
-                self.regs[15] +%= insn_size;
-                return 3;
+                return self.retire(insn_size);
             },
             0x02, 0x03 => { // Halt / Stop
                 // Halt wakes on an enabled source even when IME is clear.
                 if (bus.ie & bus.irq_flags == 0) return 3;
-                self.regs[15] +%= insn_size;
-                return 3;
+                return self.retire(insn_size);
             },
+            0x04 => { // IntrWait
+                const discard = self.regs[0] & 1 != 0;
+                return try self.biosIntrWait(bus, discard, @truncate(self.regs[1]), insn_size);
+            },
+            0x05 => return try self.biosIntrWait(bus, true, 1, insn_size), // VBlankIntrWait
             0x06, 0x07 => { // Div / DivArm
                 const num: i32 = if (comment == 0x07) @bitCast(self.regs[1]) else @bitCast(self.regs[0]);
                 const den: i32 = if (comment == 0x07) @bitCast(self.regs[0]) else @bitCast(self.regs[1]);
@@ -1013,97 +1016,62 @@ pub const Cpu = struct {
                 self.regs[0] = @bitCast(result.quot);
                 self.regs[1] = @bitCast(result.rem);
                 self.regs[3] = result.magnitude;
-                self.regs[15] +%= insn_size;
-                return result.cycles;
+                return self.retireCycles(insn_size, result.cycles);
             },
             0x08 => { // Sqrt
                 const result = bios_mod.sqrt(self.regs[0]);
                 self.regs[0] = result.value;
-                self.regs[15] +%= insn_size;
-                return result.cycles;
+                return self.retireCycles(insn_size, result.cycles);
             },
             0x09 => { // ArcTan
                 const result = bios_mod.arcTan(@bitCast(self.regs[0]));
                 self.regs[0] = @as(u32, @bitCast(@as(i32, result.value)));
                 self.regs[1] = @bitCast(result.r1);
                 self.regs[3] = @bitCast(result.r3);
-                self.regs[15] +%= insn_size;
-                return result.cycles;
+                return self.retireCycles(insn_size, result.cycles);
             },
             0x0a => { // ArcTan2
                 const result = bios_mod.arcTan2(@bitCast(self.regs[0]), @bitCast(self.regs[1]));
                 self.regs[0] = result.value;
                 if (result.r1) |intermediate| self.regs[1] = @bitCast(intermediate);
                 self.regs[3] = 0x170;
-                self.regs[15] +%= insn_size;
-                return result.cycles;
+                return self.retireCycles(insn_size, result.cycles);
+            },
+            0x0b => { // CpuSet
+                try self.biosCpuSet(bus);
+                return self.retire(insn_size);
+            },
+            0x0c => { // CpuFastSet
+                try self.biosCpuFastSet(bus);
+                return self.retire(insn_size);
             },
             0x0d => { // GetBiosChecksum
                 self.regs[0] = 0xbaae_187f;
                 self.regs[1] = 1;
                 self.regs[3] = 0x4000;
-                self.regs[15] +%= insn_size;
-                return 3;
+                return self.retire(insn_size);
             },
             0x0e => { // BgAffineSet
                 try bios_mod.bgAffineSet(bus, self.regs[0], self.regs[1], self.regs[2]);
-                self.regs[15] +%= insn_size;
-                return 3;
+                return self.retire(insn_size);
             },
             0x0f => { // ObjAffineSet
                 try bios_mod.objAffineSet(bus, self.regs[0], self.regs[1], self.regs[2], self.regs[3]);
-                self.regs[15] +%= insn_size;
-                return 3;
+                return self.retire(insn_size);
             },
-            0x10 => { // BitUnPack
-                const cursor = try bios_mod.bitUnPack(bus, self.regs[0], self.regs[1], self.regs[2]);
-                self.regs[0] = cursor.source;
-                self.regs[1] = cursor.dest;
-                self.regs[15] +%= insn_size;
-                return 3;
-            },
-            0x11, 0x12 => { // LZ77UnCompWram / LZ77UnCompVram
-                const cursor = try bios_mod.lz77(bus, self.regs[0], self.regs[1], comment == 0x12);
-                self.regs[0] = cursor.source;
-                self.regs[1] = cursor.dest;
-                self.regs[15] +%= insn_size;
-                return 3;
-            },
-            0x13 => { // HuffUnComp
-                const cursor = try bios_mod.huffman(bus, self.regs[0], self.regs[1]);
-                self.regs[0] = cursor.source;
-                self.regs[1] = cursor.dest;
-                self.regs[15] +%= insn_size;
-                return 3;
-            },
-            0x14, 0x15 => { // RLUnCompWram / RLUnCompVram
-                const cursor = try bios_mod.rle(bus, self.regs[0], self.regs[1], comment == 0x15);
-                self.regs[0] = cursor.source;
-                self.regs[1] = cursor.dest;
-                self.regs[15] +%= insn_size;
-                return 3;
-            },
-            0x16, 0x17, 0x18 => { // Diff8bit/Diff8bitVram/Diff16bit
+            0x10 => return self.retireCursor(try bios_mod.bitUnPack(bus, self.regs[0], self.regs[1], self.regs[2]), insn_size),
+            0x11, 0x12 => return self.retireCursor(try bios_mod.lz77(bus, self.regs[0], self.regs[1], comment == 0x12), insn_size),
+            0x13 => return self.retireCursor(try bios_mod.huffman(bus, self.regs[0], self.regs[1]), insn_size),
+            0x14, 0x15 => return self.retireCursor(try bios_mod.rle(bus, self.regs[0], self.regs[1], comment == 0x15), insn_size),
+            0x16, 0x17, 0x18 => { // Diff8bit / Diff8bitVram / Diff16bit
                 const in_width: u8 = if (comment == 0x18) 2 else 1;
                 const out_width: u8 = if (comment == 0x17) 2 else 1;
-                const cursor = try bios_mod.diffFilter(bus, self.regs[0], self.regs[1], in_width, out_width);
-                self.regs[0] = cursor.source;
-                self.regs[1] = cursor.dest;
-                self.regs[15] +%= insn_size;
-                return 3;
+                return self.retireCursor(try bios_mod.diffFilter(bus, self.regs[0], self.regs[1], in_width, out_width), insn_size);
             },
-            0x19 => { // SoundBias
-                self.regs[15] +%= insn_size;
-                return 3;
-            },
-            0x1a...0x1e, 0x28 => { // Sound driver entry points
-                self.regs[15] +%= insn_size;
-                return 3;
-            },
+            0x19, 0x1a...0x1e, 0x28 => return self.retire(insn_size), // Sound driver stubs
             0x1f => { // MidiKey2Freq
                 self.regs[0] = try bios_mod.midiKey2Freq(bus, self.regs[0], self.regs[1], self.regs[2]);
-                self.regs[15] +%= insn_size;
-                return 3;
+                return self.retire(insn_size);
             },
             else => return error.UnsupportedInstruction,
         }

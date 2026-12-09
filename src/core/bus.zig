@@ -61,8 +61,25 @@ pub const Bus = struct {
 
     /// The EEPROM owns 0x0D000000 unless a cartridge marker named another
     /// device, which is how a markerless ROM still autodetects.
-    fn eepromMapped(self: *const Bus) bool {
-        return self.save.kind == .eeprom or !self.save.marker_hit;
+    fn routesEeprom(self: *const Bus, aligned: u32) bool {
+        return aligned >> 24 == 0x0d and (self.save.kind == .eeprom or !self.save.marker_hit);
+    }
+
+    /// Byte on the 8-bit save bus for the active device.
+    fn saveByte(self: *const Bus, offset: u32) u8 {
+        return switch (self.save.kind) {
+            .sram => self.save.readSram(offset),
+            .eeprom => 0xff,
+            .flash_64k, .flash_128k => self.save.readFlash(offset),
+        };
+    }
+
+    fn writeSaveByte(self: *Bus, offset: u32, byte: u8) void {
+        switch (self.save.kind) {
+            .sram => self.save.writeSram(offset, byte),
+            .eeprom => {},
+            .flash_64k, .flash_128k => self.save.writeFlash(offset, byte),
+        }
     }
 
     /// One bit of an EEPROM request. DMA passes how many bits are left in the
@@ -80,7 +97,7 @@ pub const Bus = struct {
     /// unaligned word reads (handled by the CPU for LDR, or here if needed).
     pub fn read(self: *Bus, comptime T: type, address: u32) Error!T {
         const aligned = address & ~@as(u32, @sizeOf(T) - 1);
-        if (aligned >> 24 == 0x0d and self.eepromMapped()) return @truncate(try self.readEepromHalf());
+        if (self.routesEeprom(aligned)) return @truncate(try self.readEepromHalf());
         if (aligned >= rom_base and aligned < 0x0e00_0000) {
             const offset = (aligned - rom_base) & rom_mirror_mask;
             if (offset + @sizeOf(T) <= self.rom.len) {
@@ -117,12 +134,7 @@ pub const Bus = struct {
         if (isSram(address)) {
             // The 8-bit save bus returns the byte selected by the address,
             // replicated across the requested width.
-            const offset = address & 0xffff;
-            const byte = switch (self.save.kind) {
-                .sram => self.save.readSram(offset),
-                .eeprom => 0xff,
-                .flash_64k, .flash_128k => self.save.readFlash(offset),
-            };
+            const byte = self.saveByte(address & 0xffff);
             var value: T = 0;
             inline for (0..@sizeOf(T)) |i| value |= @as(T, byte) << (i * 8);
             return value;
@@ -135,20 +147,14 @@ pub const Bus = struct {
     /// Halfword and word writes force-align the address down.
     pub fn write(self: *Bus, comptime T: type, address: u32, value: T) Error!void {
         const aligned = address & ~@as(u32, @sizeOf(T) - 1);
-        if (aligned >> 24 == 0x0d and self.eepromMapped()) {
+        if (self.routesEeprom(aligned)) {
             try self.writeEepromHalf(@truncate(value), 1);
             return;
         }
         if (isSram(address)) {
             // The 8-bit save bus writes only the byte selected by the address.
             const shift = (address & (@sizeOf(T) - 1)) * 8;
-            const byte: u8 = @truncate(@as(u32, value) >> @as(u5, @intCast(shift)));
-            const offset = address & 0xffff;
-            switch (self.save.kind) {
-                .sram => self.save.writeSram(offset, byte),
-                .eeprom => {},
-                .flash_64k, .flash_128k => self.save.writeFlash(offset, byte),
-            }
+            self.writeSaveByte(address & 0xffff, @truncate(@as(u32, value) >> @as(u5, @intCast(shift))));
             return;
         }
         // Cartridge ROM is read-only: writes are ignored, not faults.

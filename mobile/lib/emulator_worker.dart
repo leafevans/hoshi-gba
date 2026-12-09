@@ -10,6 +10,65 @@ const _pixels = screenWidth * screenHeight;
 /// Frames between save flushes; about two seconds at 60 Hz.
 const _saveInterval = 120;
 
+typedef _CreateNative = Pointer<Void> Function(Pointer<Uint8>, Size);
+typedef _Create = Pointer<Void> Function(Pointer<Uint8>, int);
+typedef _StepNative = Int32 Function(
+  Pointer<Void>,
+  Uint16,
+  Pointer<Uint16>,
+  Size,
+);
+typedef _Step = int Function(Pointer<Void>, int, Pointer<Uint16>, int);
+typedef _DestroyNative = Void Function(Pointer<Void>);
+typedef _Destroy = void Function(Pointer<Void>);
+typedef _LoadSaveNative = Int32 Function(Pointer<Void>, Pointer<Uint8>, Size);
+typedef _LoadSave = int Function(Pointer<Void>, Pointer<Uint8>, int);
+typedef _SaveSizeNative = Size Function(Pointer<Void>);
+typedef _SaveSize = int Function(Pointer<Void>);
+typedef _SaveDataNative = Size Function(Pointer<Void>, Pointer<Uint8>, Size);
+typedef _SaveData = int Function(Pointer<Void>, Pointer<Uint8>, int);
+
+/// Typed calls into libhoshi_mobile.so; one instance per isolate.
+class _Core {
+  _Core(DynamicLibrary library)
+    : _create = library.lookupFunction<_CreateNative, _Create>('hoshi_create'),
+      _step = library.lookupFunction<_StepNative, _Step>('hoshi_run_frame'),
+      _destroy = library.lookupFunction<_DestroyNative, _Destroy>(
+        'hoshi_destroy',
+      ),
+      _loadSave = library.lookupFunction<_LoadSaveNative, _LoadSave>(
+        'hoshi_load_save',
+      ),
+      _saveSize = library.lookupFunction<_SaveSizeNative, _SaveSize>(
+        'hoshi_save_size',
+      ),
+      _saveData = library.lookupFunction<_SaveDataNative, _SaveData>(
+        'hoshi_save_data',
+      );
+
+  final _Create _create;
+  final _Step _step;
+  final _Destroy _destroy;
+  final _LoadSave _loadSave;
+  final _SaveSize _saveSize;
+  final _SaveData _saveData;
+
+  Pointer<Void> create(Pointer<Uint8> rom, int size) => _create(rom, size);
+
+  int runFrame(Pointer<Void> handle, int keys, Pointer<Uint16> out) =>
+      _step(handle, keys, out, _pixels);
+
+  void destroy(Pointer<Void> handle) => _destroy(handle);
+
+  int loadSave(Pointer<Void> handle, Pointer<Uint8> bytes, int length) =>
+      _loadSave(handle, bytes, length);
+
+  int saveSize(Pointer<Void> handle) => _saveSize(handle);
+
+  int saveData(Pointer<Void> handle, Pointer<Uint8> out, int capacity) =>
+      _saveData(handle, out, capacity);
+}
+
 Future<void> emulate((SendPort, Uint8List, String?, Uint8List?) args) async {
   final (reply, rom, savePath, storedSave) = args;
   final inbox = ReceivePort();
@@ -25,37 +84,7 @@ Future<void> emulate((SendPort, Uint8List, String?, Uint8List?) args) async {
           Void Function(Pointer<Void>),
           void Function(Pointer<Void>)
         >('free');
-    final core = DynamicLibrary.open('libhoshi_mobile.so');
-    final create = core
-        .lookupFunction<
-          Pointer<Void> Function(Pointer<Uint8>, Size),
-          Pointer<Void> Function(Pointer<Uint8>, int)
-        >('hoshi_create');
-    final step = core
-        .lookupFunction<
-          Int32 Function(Pointer<Void>, Uint16, Pointer<Uint16>, Size),
-          int Function(Pointer<Void>, int, Pointer<Uint16>, int)
-        >('hoshi_run_frame');
-    final destroy = core
-        .lookupFunction<
-          Void Function(Pointer<Void>),
-          void Function(Pointer<Void>)
-        >('hoshi_destroy');
-    final loadSave = core
-        .lookupFunction<
-          Int32 Function(Pointer<Void>, Pointer<Uint8>, Size),
-          int Function(Pointer<Void>, Pointer<Uint8>, int)
-        >('hoshi_load_save');
-    final saveSize = core
-        .lookupFunction<
-          Size Function(Pointer<Void>),
-          int Function(Pointer<Void>)
-        >('hoshi_save_size');
-    final readSave = core
-        .lookupFunction<
-          Size Function(Pointer<Void>, Pointer<Uint8>, Size),
-          int Function(Pointer<Void>, Pointer<Uint8>, int)
-        >('hoshi_save_data');
+    final core = _Core(DynamicLibrary.open('libhoshi_mobile.so'));
     final source = alloc(rom.length).cast<Uint8>();
     final output = alloc(_pixels * 2).cast<Uint16>();
     var handle = nullptr.cast<Void>();
@@ -67,15 +96,15 @@ Future<void> emulate((SendPort, Uint8List, String?, Uint8List?) args) async {
         throw StateError('Allocation failed');
       }
       source.asTypedList(rom.length).setAll(0, rom);
-      handle = create(source, rom.length);
+      handle = core.create(source, rom.length);
       if (handle == nullptr) throw StateError('Could not load demo ROM');
-      saveLength = saveSize(handle);
+      saveLength = core.saveSize(handle);
       if (saveLength > 0) {
         saveBuffer = alloc(saveLength).cast<Uint8>();
         // An existing save file wins over the erased state the core starts with.
         if (storedSave != null && storedSave.isNotEmpty) {
           saveBuffer.asTypedList(storedSave.length).setAll(0, storedSave);
-          loadSave(handle, saveBuffer, storedSave.length);
+          core.loadSave(handle, saveBuffer, storedSave.length);
         }
       }
       final rgb = output.asTypedList(_pixels);
@@ -83,27 +112,20 @@ Future<void> emulate((SendPort, Uint8List, String?, Uint8List?) args) async {
       reply.send(inbox.sendPort);
       await for (final message in inbox) {
         if (message is! int) break;
-        final status = step(handle, message, output, _pixels);
+        final status = core.runFrame(handle, message, output);
         if (status != 0) throw StateError('Core stopped: $status');
-        for (var i = 0; i < _pixels; i++) {
-          final color = rgb[i];
-          for (var c = 0; c < 3; c++) {
-            final value = (color >> (c * 5)) & 31;
-            rgba[i * 4 + c] = (value << 3) | (value >> 2);
-          }
-          rgba[i * 4 + 3] = 255;
-        }
+        _convertFrame(rgb, rgba);
         reply.send(TransferableTypedData.fromList([rgba]));
         framesSinceSave++;
         if (framesSinceSave >= _saveInterval) {
           framesSinceSave = 0;
-          await _persist(savePath, saveBuffer, saveLength, readSave, handle);
+          await _persist(core, handle, savePath, saveBuffer, saveLength);
         }
       }
     } finally {
-      await _persist(savePath, saveBuffer, saveLength, readSave, handle);
+      await _persist(core, handle, savePath, saveBuffer, saveLength);
       if (saveBuffer != nullptr) free(saveBuffer.cast());
-      if (handle != nullptr) destroy(handle);
+      if (handle != nullptr) core.destroy(handle);
       free(source.cast());
       free(output.cast());
     }
@@ -114,17 +136,29 @@ Future<void> emulate((SendPort, Uint8List, String?, Uint8List?) args) async {
   }
 }
 
+/// RGB555 to RGBA8888 for the frame the shell decodes.
+void _convertFrame(Uint16List rgb, Uint8List rgba) {
+  for (var i = 0; i < rgb.length; i++) {
+    final color = rgb[i];
+    for (var c = 0; c < 3; c++) {
+      final value = (color >> (c * 5)) & 31;
+      rgba[i * 4 + c] = (value << 3) | (value >> 2);
+    }
+    rgba[i * 4 + 3] = 255;
+  }
+}
+
 /// Writes the current save data to its file. Failures are ignored: the next
 /// flush retries, and a missing save must never stop the game.
 Future<void> _persist(
+  _Core core,
+  Pointer<Void> handle,
   String? path,
   Pointer<Uint8> buffer,
   int length,
-  int Function(Pointer<Void>, Pointer<Uint8>, int) read,
-  Pointer<Void> handle,
 ) async {
   if (path == null || length == 0 || buffer == nullptr) return;
-  final written = read(handle, buffer, length);
+  final written = core.saveData(handle, buffer, length);
   if (written == 0) return;
   try {
     await File(path).writeAsBytes(buffer.asTypedList(written), flush: true);

@@ -31,47 +31,18 @@ pub const Emulator = struct {
     /// and must remain readable and unchanged for the life of the emulator.
     pub fn init(self: *Emulator, rom: []const u8) error{InvalidRomSize}!void {
         if (rom.len < 0xc0 or rom.len > max_rom_size) return error.InvalidRomSize;
-        // Start from the struct defaults so fields added later (open bus, sound,
-        // BIOS) are never left holding uninitialised memory.
+        // Assigning a fresh default instance resets every modelled register;
+        // only the save device needs the cartridge bytes to pick its type.
         self.bus = .{ .rom = rom };
-        @memset(&self.bus.ewram, 0);
-        @memset(&self.bus.iwram, 0);
-        @memset(&self.bus.vram, 0);
-        @memset(&self.bus.palette, 0);
-        @memset(&self.bus.oam, 0);
         const detected = save_mod.Save.detect(rom);
         self.bus.save = .{ .kind = detected orelse .sram, .marker_hit = detected != null };
-        self.bus.save.reset();
-        self.bus.dispcnt = 0x0080;
-        self.bus.dispstat = 0x0004;
-        self.bus.bgcnt = @splat(0);
-        self.bus.bghofs = @splat(0);
-        self.bus.bgvofs = @splat(0);
-        self.bus.affine_matrix = .{ .{ 0x100, 0, 0, 0x100 }, .{ 0x100, 0, 0, 0x100 } };
-        self.bus.affine_reference = .{ .{ 0, 0 }, .{ 0, 0 } };
-        self.bus.affine_cursor = .{ .{ 0, 0 }, .{ 0, 0 } };
-        self.bus.mosaic = 0;
-        self.bus.window_bounds = @splat(0);
-        self.bus.window_in = 0;
-        self.bus.window_out = 0;
-        self.bus.blend_control = 0;
-        self.bus.blend_alpha = 0;
-        self.bus.blend_y = 0;
-        self.bus.vcount = 0;
-        self.bus.keys = 0;
-        self.bus.rcnt = 0x8000;
-        self.bus.ie = 0;
-        self.bus.irq_flags = 0;
-        self.bus.ime = 0;
-        self.bus.dma = .{};
-        self.bus.timers = .{};
         self.cpu = .init();
-        self.video.cycle = 0;
+        self.video = .{};
+        @memset(&self.video.frame, 0x7fff);
+        self.fault = null;
         self.dma_stall = 0;
         self.total_cycles = 0;
         self.dma_irq = 0;
-        @memset(&self.video.frame, 0x7fff);
-        self.fault = null;
     }
 
     /// Set a pressed-button bit mask in KEYINPUT order (bit 0 = A).
