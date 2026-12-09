@@ -17,16 +17,18 @@ const base_seq32 = [16]u8{ 0, 0, 5, 0, 0, 1, 1, 0, 5, 5, 9, 9, 17, 17, 9, 9 };
 const rom_nonseq = [4]u8{ 4, 3, 2, 8 };
 const rom_seq = [6]u8{ 2, 1, 4, 1, 8, 1 };
 
+const region_rom0: usize = 0x08;
+const region_rom1: usize = 0x0a;
+const region_rom2: usize = 0x0c;
 const region_sram: usize = 0x0e;
 const region_sram_mirror: usize = 0x0f;
-const region_rom0: usize = 0x08;
 
 pub const Waitstates = struct {
     nonseq16: [16]u8 = base_nonseq16,
     seq16: [16]u8 = base_seq16,
     nonseq32: [16]u8 = base_nonseq32,
     seq32: [16]u8 = base_seq32,
-    /// Cartridge prefetch bit; the buffer itself is not modeled yet.
+    /// Cartridge prefetch bit; the buffer itself lives in Prefetcher.
     prefetch: bool = false,
     /// Last value written to WAITCNT, reported back to the guest.
     raw: u16 = 0,
@@ -45,8 +47,8 @@ pub const Waitstates = struct {
 
         self.setSave(sram);
         self.setRom(region_rom0, rom_nonseq[ws0], rom_seq[ws0seq]);
-        self.setRom(0x0a, rom_nonseq[ws1], rom_seq[2 + ws1seq]);
-        self.setRom(0x0c, rom_nonseq[ws2], rom_seq[4 + ws2seq]);
+        self.setRom(region_rom1, rom_nonseq[ws1], rom_seq[2 + ws1seq]);
+        self.setRom(region_rom2, rom_nonseq[ws2], rom_seq[4 + ws2seq]);
     }
 
     fn setSave(self: *Waitstates, sram: u16) void {

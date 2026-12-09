@@ -38,7 +38,6 @@ pub fn main(init: std.process.Init) !void {
                 if (emu.fault) |fault| {
                     std.debug.print(" pc=0x{x:0>8}", .{fault.pc});
                     if (fault.instruction) |instruction| std.debug.print(" instruction=0x{x:0>8}", .{instruction});
-                    if (fault.address) |address| std.debug.print(" address=0x{x:0>8}", .{address});
                 }
                 std.debug.print("\n", .{});
                 return err;
@@ -109,7 +108,6 @@ fn runFrame(emu: *gba.Emulator, number: usize, keys: u10) !void {
         std.debug.print("guest fault on frame {d}: {s}", .{ number, @errorName(err) });
         if (emu.fault) |fault| {
             std.debug.print(" pc=0x{x:0>8}", .{fault.pc});
-            if (fault.address) |address| std.debug.print(" address=0x{x:0>8}", .{address});
             if (fault.instruction) |instruction| {
                 std.debug.print(" instruction=0x{x:0>8}", .{instruction});
             }

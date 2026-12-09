@@ -8,7 +8,7 @@ const save_mod = @import("save.zig");
 const waitstates_mod = @import("waitstates.zig");
 
 pub const rom_base: u32 = 0x0800_0000;
-pub const Error = error{ UnmappedAddress, ReadOnly };
+pub const Error = error{UnmappedAddress};
 
 /// Cartridge ROM is mirrored across the 32 MiB window above its base.
 const rom_mirror_mask: u32 = 0x01ff_ffff;
@@ -198,9 +198,7 @@ pub const Bus = struct {
         // range are ignored by hardware; the suite uses them to check that.
         if (aligned >> 24 <= 1) return;
         if (aligned >> 24 == 4) {
-            const sio_register = (aligned >= 0x0400_0120 and aligned <= 0x0400_012a) or
-                (aligned >= 0x0400_0134 and aligned <= 0x0400_015a);
-            if (sio_register) {
+            if (sio_mod.isRegister(aligned)) {
                 self.writeSio(T, aligned, value);
                 return;
             }
@@ -462,7 +460,7 @@ pub const Bus = struct {
             0x0400_0052 => self.blend_alpha,
             0x0400_0130 => @as(u16, ~self.keys),
             0x0400_0132 => 0,
-            0x0400_0120...0x0400_012a, 0x0400_0134...0x0400_015a => self.sio.readHalf(address),
+            sio_mod.io_first...sio_mod.io_data_last, sio_mod.io_rcnt_first...sio_mod.io_last => self.sio.readHalf(address),
             0x0400_0200 => self.ie,
             0x0400_0202 => self.irq_flags,
             0x0400_0204 => self.waitstates.raw,
@@ -487,12 +485,7 @@ pub const Bus = struct {
             u8 => {
                 // Merge into the stored register, not the masked read view.
                 const half = aligned & ~@as(u32, 1);
-                const current = self.sio.storedHalf(half);
-                const merged = if (half == aligned)
-                    (current & 0xff00) | @as(u16, @truncate(value))
-                else
-                    (current & 0x00ff) | (@as(u16, @truncate(value)) << 8);
-                self.sio.writeHalf(half, merged);
+                self.sio.writeHalf(half, mergeHalf(self.sio.storedHalf(half), T, aligned & 1, value));
             },
             else => unreachable,
         }
@@ -517,9 +510,6 @@ pub const Bus = struct {
         return if (offset >= 0x18000) offset - 0x8000 else offset;
     }
 
-    /// Last address that failed to map, for fault reports. The core is single-threaded.
-    pub var last_unmapped_address: u32 = 0;
-
     fn ramSliceConst(self: *const Bus, address: u32) Error![]const u8 {
         return switch (address >> 24) {
             2 => self.ewram[address & 0x3ffff ..],
@@ -527,10 +517,7 @@ pub const Bus = struct {
             5 => self.palette[address & 0x3ff ..],
             6 => self.vram[vramOffset(address)..],
             7 => self.oam[address & 0x3ff ..],
-            else => {
-                last_unmapped_address = address;
-                return error.UnmappedAddress;
-            },
+            else => error.UnmappedAddress,
         };
     }
 
@@ -541,10 +528,7 @@ pub const Bus = struct {
             5 => self.palette[address & 0x3ff ..],
             6 => self.vram[vramOffset(address)..],
             7 => self.oam[address & 0x3ff ..],
-            else => {
-                last_unmapped_address = address;
-                return error.UnmappedAddress;
-            },
+            else => error.UnmappedAddress,
         };
     }
 };

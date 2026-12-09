@@ -1,5 +1,6 @@
 //! GBA hardware timers (TM0-TM3) with prescalers, cascade mode, and IRQ generation.
 const std = @import("std");
+const irq_mod = @import("irq.zig");
 
 pub const Timers = struct {
     channels: [4]Channel = @splat(.{}),
@@ -104,7 +105,7 @@ pub const Timers = struct {
 
             if (overflows > 0) {
                 self.last_overflows |= @as(u4, 1) << @as(u2, @intCast(idx));
-                if (ch.irqEnabled()) irq_mask |= @as(u16, 1) << @as(u4, @intCast(3 + idx));
+                if (ch.irqEnabled()) irq_mask |= irq_mod.timer(@intCast(idx));
             }
             prev_overflows = overflows;
         }

@@ -7,6 +7,12 @@ const Bus = bus_mod.Bus;
 
 pub const Error = bus_mod.Error || error{UnsupportedInstruction};
 
+/// BIOS flag word in IWRAM where acknowledged interrupt sources are recorded.
+pub const bios_flag_word: u32 = 0x0300_7ff8;
+/// Branch targets lose their low bit in Thumb state and their low two in ARM.
+const pc_align_thumb: u32 = 0xffff_fffe;
+const pc_align_arm: u32 = 0xffff_fffc;
+
 pub const Mode = enum(u5) {
     user = 0x10,
     fiq = 0x11,
@@ -190,8 +196,8 @@ pub const Cpu = struct {
             // The BIOS IRQ handler records the acknowledged sources in 0x03007FF8,
             // which is what IntrWait polls after the guest handler clears REG_IF.
             self.bios_irq_ack = bus.ie & bus.irq_flags;
-            const bios_if = try bus.read(u16, 0x0300_7ff8);
-            try bus.write(u16, 0x0300_7ff8, bios_if | self.bios_irq_ack);
+            const bios_if = try bus.read(u16, bios_flag_word);
+            try bus.write(u16, bios_flag_word, bios_if | self.bios_irq_ack);
             self.raiseIrq();
             self.step_was_busy = true;
             return 3;
@@ -266,11 +272,11 @@ pub const Cpu = struct {
     /// requested bits appear there. While waiting, the CPU is in the BIOS halt
     /// loop, which re-enables IME before testing the flags (hle-bios.s).
     fn biosIntrWait(self: *Cpu, bus: *Bus, discard: bool, mask: u16, insn_size: u32) Error!u32 {
-        var flag = try bus.read(u16, 0x0300_7ff8);
+        var flag = try bus.read(u16, bios_flag_word);
         if (!self.intr_waiting) {
             if (discard) {
                 flag &= ~mask;
-                try bus.write(u16, 0x0300_7ff8, flag);
+                try bus.write(u16, bios_flag_word, flag);
             }
             self.intr_waiting = true;
         }
@@ -279,7 +285,7 @@ pub const Cpu = struct {
         // after the interrupt entry that acknowledges the request.
         if (flag & mask == 0) return 3;
         self.intr_waiting = false;
-        try bus.write(u16, 0x0300_7ff8, flag & ~mask);
+        try bus.write(u16, bios_flag_word, flag & ~mask);
         self.regs[15] +%= insn_size;
         return 3;
     }
@@ -348,7 +354,7 @@ pub const Cpu = struct {
             } else {
                 const thumb = handler & 1 != 0;
                 self.setFlag(flag_t, thumb);
-                self.regs[15] = handler & (if (thumb) @as(u32, 0xffff_fffe) else 0xffff_fffc);
+                self.regs[15] = handler & (if (thumb) @as(u32, pc_align_thumb) else pc_align_arm);
             }
             return bios_entry_cycles;
         }
@@ -477,7 +483,7 @@ pub const Cpu = struct {
         const dest = self.armReg(rm, 8);
         const thumb = dest & 1 != 0;
         self.setFlag(flag_t, thumb);
-        self.regs[15] = dest & (if (thumb) @as(u32, 0xffff_fffe) else 0xffff_fffc);
+        self.regs[15] = dest & (if (thumb) @as(u32, pc_align_thumb) else pc_align_arm);
         return 3 + self.branchWait(bus, self.regs[15], !thumb);
     }
 
@@ -658,7 +664,7 @@ pub const Cpu = struct {
         }
 
         if (writes_result and rd == 15) {
-            if (self.isThumb()) self.regs[15] &= 0xffff_fffe else self.regs[15] &= 0xffff_fffc;
+            if (self.isThumb()) self.regs[15] &= pc_align_thumb else self.regs[15] &= pc_align_arm;
             return 3 + shifted.extra_cycle;
         }
         self.regs[15] +%= 4;
@@ -754,7 +760,7 @@ pub const Cpu = struct {
             if (!pre or writeback) self.regs[rn] = adjusted;
             self.regs[rd] = val;
             if (rd == 15) {
-                self.regs[15] &= 0xffff_fffc;
+                self.regs[15] &= pc_align_arm;
                 return 5 + wait + self.branchWait(bus, self.regs[15], true);
             }
         } else {
@@ -807,7 +813,7 @@ pub const Cpu = struct {
             if (!pre or writeback) self.regs[rn] = adjusted;
             self.regs[rd] = val;
             if (rd == 15) {
-                self.regs[15] &= 0xffff_fffc;
+                self.regs[15] &= pc_align_arm;
                 return 5 + wait + self.branchWait(bus, self.regs[15], true);
             }
         } else {
@@ -853,7 +859,7 @@ pub const Cpu = struct {
         const wait = self.burstWait(bus, addr, count);
         if (empty) {
             if (load) {
-                self.regs[15] = try bus.read(u32, addr) & 0xffff_fffc;
+                self.regs[15] = try bus.read(u32, addr) & pc_align_arm;
                 if (writeback) self.regs[rn] = final_base;
                 return 5 + wait + self.branchWait(bus, self.regs[15], true);
             } else {
@@ -891,7 +897,7 @@ pub const Cpu = struct {
             if (psr_user and saved_mode != .user and saved_mode != .system) {
                 self.writeCpsr(self.spsr);
             }
-            if (self.isThumb()) self.regs[15] &= 0xffff_fffe else self.regs[15] &= 0xffff_fffc;
+            if (self.isThumb()) self.regs[15] &= pc_align_thumb else self.regs[15] &= pc_align_arm;
             const thumb = self.isThumb();
             return cycles + 2 + wait + self.branchWait(bus, self.regs[15], !thumb);
         }
@@ -1331,7 +1337,7 @@ pub const Cpu = struct {
             0 => { // ADD
                 self.regs[rd] = rd_val +% rs_val;
                 if (rd == 15) {
-                    self.regs[15] &= 0xffff_fffe;
+                    self.regs[15] &= pc_align_thumb;
                     return 3 + self.branchWait(bus, self.regs[15], false);
                 }
             },
@@ -1339,14 +1345,14 @@ pub const Cpu = struct {
             2 => { // MOV
                 self.regs[rd] = rs_val;
                 if (rd == 15) {
-                    self.regs[15] &= 0xffff_fffe;
+                    self.regs[15] &= pc_align_thumb;
                     return 3 + self.branchWait(bus, self.regs[15], false);
                 }
             },
             3 => { // BX
                 const thumb = rs_val & 1 != 0;
                 self.setFlag(flag_t, thumb);
-                self.regs[15] = rs_val & (if (thumb) @as(u32, 0xffff_fffe) else 0xffff_fffc);
+                self.regs[15] = rs_val & (if (thumb) @as(u32, pc_align_thumb) else pc_align_arm);
                 return 3 + self.branchWait(bus, self.regs[15], !thumb);
             },
         }
@@ -1357,7 +1363,7 @@ pub const Cpu = struct {
     fn thumbLdrPc(self: *Cpu, bus: *Bus, op: u16) Error!u32 {
         const rd: u3 = @truncate(op >> 8);
         const offset: u32 = @as(u32, op & 0xff) * 4;
-        const pc_aligned = (self.regs[15] +% 4) & 0xffff_fffc;
+        const pc_aligned = (self.regs[15] +% 4) & pc_align_arm;
         const addr = pc_aligned +% offset;
         self.regs[rd] = try bus.read(u32, addr);
         self.regs[15] +%= 2;
@@ -1472,7 +1478,7 @@ pub const Cpu = struct {
         const use_sp = op & (1 << 11) != 0;
         const rd: u3 = @truncate(op >> 8);
         const imm = @as(u32, op & 0xff) * 4;
-        const base = if (use_sp) self.regs[13] else ((self.regs[15] +% 4) & 0xffff_fffc);
+        const base = if (use_sp) self.regs[13] else ((self.regs[15] +% 4) & pc_align_arm);
         self.regs[rd] = base +% imm;
         self.regs[15] +%= 2;
         return 1;
@@ -1505,7 +1511,7 @@ pub const Cpu = struct {
                 }
             }
             if (pc_lr) {
-                self.regs[15] = try bus.read(u32, addr) & 0xffff_fffe;
+                self.regs[15] = try bus.read(u32, addr) & pc_align_thumb;
                 addr +%= 4;
                 self.regs[13] = addr;
                 return cycles + 3 + wait + self.branchWait(bus, self.regs[15], false);
@@ -1541,7 +1547,7 @@ pub const Cpu = struct {
             const addr = self.regs[rb];
             self.regs[rb] = addr +% 0x40;
             if (load) {
-                self.regs[15] = try bus.read(u32, addr) & 0xffff_fffe;
+                self.regs[15] = try bus.read(u32, addr) & pc_align_thumb;
                 return 5 + self.dataWait(bus, addr, true) + self.branchWait(bus, self.regs[15], false);
             } else {
                 try bus.write(u32, addr, self.regs[15] +% 6);
@@ -1797,7 +1803,7 @@ test "ARM SMULL produces signed 64-bit product with flags" {
     cpu.regs[3] = 0x2_0000;
     _ = try cpu.step(&bus);
     try std.testing.expectEqual(@as(u32, 0), cpu.regs[0]);
-    try std.testing.expectEqual(@as(u32, 0xffff_fffe), cpu.regs[1]);
+    try std.testing.expectEqual(@as(u32, pc_align_thumb), cpu.regs[1]);
     try std.testing.expect(cpu.flagN() and !cpu.flagZ());
 }
 
@@ -1939,10 +1945,10 @@ test "IntrWait (0x04) waits for an acknowledged IRQ source" {
     _ = try cpu.step(&bus); // Not raised yet: stay on the SWI
     try std.testing.expectEqual(bus_mod.rom_base, cpu.regs[15]);
 
-    try bus.write(u16, 0x0300_7ff8, 1 << 3); // BIOS handler acknowledged
+    try bus.write(u16, bios_flag_word, 1 << 3); // BIOS handler acknowledged
     _ = try cpu.step(&bus); // Now returns and clears the matched BIOS flag
     try std.testing.expectEqual(bus_mod.rom_base + 2, cpu.regs[15]);
-    try std.testing.expectEqual(@as(u16, 0), try bus.read(u16, 0x0300_7ff8));
+    try std.testing.expectEqual(@as(u16, 0), try bus.read(u16, bios_flag_word));
 }
 
 test "IntrWait discards the stale acknowledgement once and enables IME" {
@@ -1953,18 +1959,18 @@ test "IntrWait discards the stale acknowledgement once and enables IME" {
     cpu.setFlag(Cpu.flag_t, true);
     cpu.regs[0] = 1; // discard
     cpu.regs[1] = 1 << 3; // TIMER0
-    try bus.write(u16, 0x0300_7ff8, 1 << 3); // acknowledged before the call
+    try bus.write(u16, bios_flag_word, 1 << 3); // acknowledged before the call
 
     _ = try cpu.step(&bus); // clears the stale bit and stays halted on the SWI
     try std.testing.expectEqual(bus_mod.rom_base, cpu.regs[15]);
-    try std.testing.expectEqual(@as(u16, 0), try bus.read(u16, 0x0300_7ff8));
+    try std.testing.expectEqual(@as(u16, 0), try bus.read(u16, bios_flag_word));
     try std.testing.expectEqual(@as(u16, 1), bus.ime); // the BIOS halt loop enables it
 
     // The discard happens on entry only, so the next acknowledgement returns.
-    try bus.write(u16, 0x0300_7ff8, 1 << 3);
+    try bus.write(u16, bios_flag_word, 1 << 3);
     _ = try cpu.step(&bus);
     try std.testing.expectEqual(bus_mod.rom_base + 2, cpu.regs[15]);
-    try std.testing.expectEqual(@as(u16, 0), try bus.read(u16, 0x0300_7ff8));
+    try std.testing.expectEqual(@as(u16, 0), try bus.read(u16, bios_flag_word));
 }
 
 test "ARM and Thumb SWI handle Div (0x06) and VBlankIntrWait (0x05)" {
@@ -1985,8 +1991,8 @@ test "ARM and Thumb SWI handle Div (0x06) and VBlankIntrWait (0x05)" {
     cpu.regs[15] = bus_mod.rom_base + 4;
     _ = try cpu.step(&bus); // Wait while 0x03007FF8 bit 0 is 0
     try std.testing.expectEqual(bus_mod.rom_base + 4, cpu.regs[15]);
-    try bus.write(u16, 0x0300_7ff8, 1);
+    try bus.write(u16, bios_flag_word, 1);
     _ = try cpu.step(&bus); // Advances once VBlank flag is set
     try std.testing.expectEqual(bus_mod.rom_base + 8, cpu.regs[15]);
-    try std.testing.expectEqual(@as(u16, 0), try bus.read(u16, 0x0300_7ff8));
+    try std.testing.expectEqual(@as(u16, 0), try bus.read(u16, bios_flag_word));
 }

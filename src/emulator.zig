@@ -3,6 +3,7 @@ const std = @import("std");
 const bus_mod = @import("core/bus.zig");
 const save_mod = @import("core/save.zig");
 const cpu_mod = @import("core/cpu.zig");
+const irq_mod = @import("core/irq.zig");
 const timers_mod = @import("core/timers.zig");
 const video_mod = @import("core/video.zig");
 
@@ -21,7 +22,7 @@ pub const Emulator = struct {
     /// the headless tools to dump timelines; the core never sets it.
     hook: ?*const fn (*const Emulator) void = null,
 
-    pub const Fault = struct { pc: u32, instruction: ?u32, address: ?u32 = null };
+    pub const Fault = struct { pc: u32, instruction: ?u32 };
 
     /// Start at the cartridge entry point without a BIOS. ROM bytes are borrowed
     /// and must remain readable and unchanged for the life of the emulator.
@@ -70,7 +71,7 @@ pub const Emulator = struct {
                 @min(self.dma_stall, video_mod.cycles_per_line - self.video.cycle % video_mod.cycles_per_line)
             else
                 self.cpu.step(&self.bus) catch |err| {
-                    self.noteFault(pc, err);
+                    self.noteFault(pc);
                     return err;
                 };
             self.total_cycles += cycles;
@@ -88,7 +89,7 @@ pub const Emulator = struct {
             if (self.bus.timers.last_overflows & 2 != 0) self.bus.sound.timerOverflow(1);
             self.bus.sound.advance(cycles);
             self.bus.sio.advance(cycles);
-            if (self.bus.sio.takeIrq()) self.bus.irq_flags |= 0x0080;
+            if (self.bus.sio.takeIrq()) self.bus.irq_flags |= irq_mod.serial;
             // Direct sound refills its FIFO with DMA1/2 in "special" timing.
             if (self.bus.sound.fifoNeedsRefill(0)) self.bus.dma.triggerSpecial(1);
             if (self.bus.sound.fifoNeedsRefill(1)) self.bus.dma.triggerSpecial(2);
@@ -102,7 +103,7 @@ pub const Emulator = struct {
             }
             if (self.dma_stall == 0) {
                 const completion = self.bus.dma.runPendingTimed(&self.bus) catch |err| {
-                    self.noteFault(pc, err);
+                    self.noteFault(pc);
                     return err;
                 };
                 self.dma_stall = completion.cycles;
@@ -116,14 +117,9 @@ pub const Emulator = struct {
         }
     }
 
-    /// Record where a guest fault happened, including the bus address when the
-    /// failure was an unmapped access.
-    fn noteFault(self: *Emulator, pc: u32, err: anyerror) void {
-        self.fault = .{
-            .pc = pc,
-            .instruction = self.cpu.instruction,
-            .address = if (err == error.UnmappedAddress) bus_mod.Bus.last_unmapped_address else null,
-        };
+    /// Record where a guest fault happened.
+    fn noteFault(self: *Emulator, pc: u32) void {
+        self.fault = .{ .pc = pc, .instruction = self.cpu.instruction };
     }
 
     /// The save device the cartridge markers asked for.

@@ -14,6 +14,8 @@ pub const Type = enum(u2) {
 const flash_sector = 0x1000;
 const flash_base_hi = 0x5555;
 const flash_base_lo = 0x2aaa;
+/// A dangling EEPROM read promotes the 512-byte part to the 8 KiB one.
+const eeprom_small = 512;
 const eeprom_max = 0x2000;
 
 /// EEPROM request phases, stored in the same numeric order the protocol uses.
@@ -40,7 +42,7 @@ pub const Save = struct {
     /// Backing store for every device; the active size comes from `kind`.
     data: [0x20000]u8 = @splat(0xff),
     /// 512-byte EEPROM parts grow to 8 KiB when software addresses past it.
-    eeprom_size: usize = 512,
+    eeprom_size: usize = eeprom_small,
 
     // EEPROM bit-serial request state.
     eeprom_command: u8 = 0,
@@ -73,7 +75,7 @@ pub const Save = struct {
 
     pub fn reset(self: *Save) void {
         @memset(&self.data, 0xff);
-        self.eeprom_size = 512;
+        self.eeprom_size = eeprom_small;
         self.eeprom_command = eeprom_idle;
         self.eeprom_write_address = 0;
         self.eeprom_read_address = 0;
@@ -88,7 +90,7 @@ pub const Save = struct {
     pub fn promoteEeprom(self: *Save) void {
         if (self.kind != .sram) return;
         self.kind = .eeprom;
-        self.eeprom_size = 512;
+        self.eeprom_size = eeprom_small;
         self.eeprom_command = 0;
     }
 

@@ -3,6 +3,8 @@ const std = @import("std");
 const gba = @import("root.zig");
 const machine_mod = @import("machine.zig");
 const allocator = std.heap.page_allocator;
+/// Pressed-key mask in GBA KEYINPUT order (ten buttons).
+const key_mask: u16 = 0x03ff;
 
 const Session = struct {
     machine: machine_mod.Machine,
@@ -62,7 +64,7 @@ export fn hoshi_run_frame(session: ?*Session, keys: u16, output: ?[*]u16, capaci
     const instance = session orelse return 1;
     const pixels = output orelse return 1;
     const count = instance.machine.width() * instance.machine.height();
-    if (capacity < count or keys > 0x03ff) return 1;
+    if (capacity < count or keys > key_mask) return 1;
     instance.machine.setKeys(@intCast(keys));
     instance.machine.runToVBlank() catch return 2;
     @memcpy(pixels[0..count], instance.machine.framebuffer());

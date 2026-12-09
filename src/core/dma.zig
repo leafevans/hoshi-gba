@@ -1,4 +1,5 @@
 //! GBA DMA0-DMA3 controller (immediate transfers, address control, and IRQ).
+const irq_mod = @import("irq.zig");
 
 /// Move one DMA unit and advance the channel pointers. EEPROM is bit-serial:
 /// every unit carries one bit (two when the transfer is 32-bit), and the
@@ -180,7 +181,7 @@ pub const Dma = struct {
             }
 
             if (ch.irqEnabled()) {
-                result.irq_mask |= @as(u16, 1) << @as(u4, @intCast(8 + idx));
+                result.irq_mask |= irq_mod.dma(@intCast(idx));
             }
             if (!ch.repeat() or ch.startTiming() == 0) {
                 ch.control &= ~Channel.enable_bit;

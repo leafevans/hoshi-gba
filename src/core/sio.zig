@@ -5,8 +5,44 @@ const std = @import("std");
 /// Mode selected by SIOCNT bits 12-13.
 pub const Mode = enum(u2) { normal8 = 0, normal32 = 1, multi = 2, uart = 3 };
 
+/// The register block covers these two runs of 16-bit registers.
+pub const io_first: u32 = 0x0400_0120;
+pub const io_data_last: u32 = 0x0400_012a;
+pub const io_rcnt_first: u32 = 0x0400_0134;
+pub const io_last: u32 = 0x0400_015a;
+
+const siodata32_lo: u32 = 0x0400_0120;
+const siodata32_hi: u32 = 0x0400_0122;
+const siomulti2: u32 = 0x0400_0124;
+const siomulti3: u32 = 0x0400_0126;
+const siocnt_addr: u32 = 0x0400_0128;
+const siodata8_addr: u32 = 0x0400_012a;
+const rcnt_addr: u32 = 0x0400_0134;
+const joycnt_addr: u32 = 0x0400_0140;
+
+/// SIOCNT bits that hardware reads back; the mode bits are merged in on read.
+const control_read_mask: u16 = 0x4f8f;
+const uart_read_bit: u16 = 0x20;
+const rcnt_keep_mask: u16 = 0xc000;
+const rcnt_write_mask: u16 = 0xc1ff;
+const rcnt_low_multi: u16 = 0x01ff;
+const rcnt_low_joy: u16 = 0x01fc;
+const rcnt_low_normal: u16 = 0x01f5;
+const joycnt_read: u16 = 0x0040;
+
+const start_bit: u16 = 0x80;
+const internal_clock_bit: u16 = 0x01;
+const irq_enable_bit: u16 = 0x4000;
+const baud_shift: u5 = 1;
+
 /// Cycles per bit for the four normal-mode baud settings.
 const cycles_per_bit = [4]u32{ 64, 8, 32, 2048 };
+
+/// True when the address is one of the serial registers the bus routes here.
+pub fn isRegister(address: u32) bool {
+    return (address >= io_first and address <= io_data_last) or
+        (address >= io_rcnt_first and address <= io_last);
+}
 
 pub const Sio = struct {
     siocnt: u16 = 0,
@@ -40,61 +76,61 @@ pub const Sio = struct {
     /// Stored value of a register, without the read-time masking.
     pub fn storedHalf(self: *const Sio, address: u32) u16 {
         return switch (address) {
-            0x0400_0120 => self.data_lo,
-            0x0400_0122 => self.data_hi,
-            0x0400_0128 => self.siocnt,
-            0x0400_012a => self.data8,
-            0x0400_0134 => self.rcnt,
+            siodata32_lo => self.data_lo,
+            siodata32_hi => self.data_hi,
+            siocnt_addr => self.siocnt,
+            siodata8_addr => self.data8,
+            rcnt_addr => self.rcnt,
             else => 0,
         };
     }
 
     pub fn readHalf(self: *const Sio, address: u32) u16 {
         return switch (address) {
-            0x0400_0120 => if (self.mode() == .normal32) self.data_lo else 0,
-            0x0400_0122 => if (self.mode() == .normal32) self.data_hi else 0,
-            0x0400_0124, 0x0400_0126 => 0,
-            0x0400_0128 => self.readControl(),
-            0x0400_012a => if (self.mode() == .uart) 0 else self.data8,
-            0x0400_0134 => self.readRcnt(),
-            0x0400_0140 => 0x0040,
+            siodata32_lo => if (self.mode() == .normal32) self.data_lo else 0,
+            siodata32_hi => if (self.mode() == .normal32) self.data_hi else 0,
+            siomulti2, siomulti3 => 0,
+            siocnt_addr => self.readControl(),
+            siodata8_addr => if (self.mode() == .uart) 0 else self.data8,
+            rcnt_addr => self.readRcnt(),
+            joycnt_addr => joycnt_read,
             else => 0,
         };
     }
 
     fn readControl(self: *const Sio) u16 {
-        const base: u16 = self.siocnt & 0x4f8f;
+        const base: u16 = self.siocnt & control_read_mask;
         const mode_bits: u16 = @as(u16, @backingInt(self.mode())) << 12;
-        const uart_bit: u16 = if (self.mode() == .uart) 0x20 else 0;
+        const uart_bit: u16 = if (self.mode() == .uart) uart_read_bit else 0;
         return base | mode_bits | uart_bit;
     }
 
     fn readRcnt(self: *const Sio) u16 {
-        const keep: u16 = self.rcnt & 0xc000;
+        const keep: u16 = self.rcnt & rcnt_keep_mask;
         const low: u16 = if (self.joybus())
-            0x01fc
+            rcnt_low_joy
         else if (self.gpio())
-            0x01ff
+            rcnt_low_multi
         else if (self.mode() == .normal8 or self.mode() == .normal32)
-            0x01f5
+            rcnt_low_normal
         else
-            0x01ff;
+            rcnt_low_multi;
         return keep | low;
     }
 
     pub fn writeHalf(self: *Sio, address: u32, value: u16) void {
         switch (address) {
-            0x0400_0120 => {
+            siodata32_lo => {
                 if (self.mode() == .normal32) self.data_lo = value;
             },
-            0x0400_0122 => {
+            siodata32_hi => {
                 if (self.mode() == .normal32) self.data_hi = value;
             },
-            0x0400_0128 => self.writeControl(value),
-            0x0400_012a => {
+            siocnt_addr => self.writeControl(value),
+            siodata8_addr => {
                 if (self.mode() != .uart) self.data8 = value;
             },
-            0x0400_0134 => self.rcnt = value & 0xc1ff,
+            rcnt_addr => self.rcnt = value & rcnt_write_mask,
             else => {},
         }
     }
@@ -102,12 +138,12 @@ pub const Sio = struct {
     fn writeControl(self: *Sio, value: u16) void {
         self.siocnt = value;
         const selected = self.mode();
-        const internal_clock = value & 0x01 != 0;
-        const start = value & 0x80 != 0;
+        const internal_clock = value & internal_clock_bit != 0;
+        const start = value & start_bit != 0;
         if (!start or !internal_clock) return;
         if (selected != .normal8 and selected != .normal32) return;
         const bits: u32 = if (selected == .normal32) 32 else 8;
-        const baud: u2 = @truncate((value >> 1) & 3);
+        const baud: u2 = @truncate((value >> baud_shift) & 3);
         self.remaining = bits * cycles_per_bit[baud];
     }
 
@@ -120,11 +156,11 @@ pub const Sio = struct {
             return;
         }
         self.remaining = 0;
-        self.siocnt &= ~@as(u16, 0x80);
+        self.siocnt &= ~start_bit;
         self.data8 = 0x00ff;
         self.data_lo = 0xffff;
         self.data_hi = 0xffff;
-        if (self.siocnt & 0x4000 != 0) self.irq = true;
+        if (self.siocnt & irq_enable_bit != 0) self.irq = true;
     }
 
     pub fn takeIrq(self: *Sio) bool {
@@ -136,50 +172,50 @@ pub const Sio = struct {
 
 test "normal-mode control reads keep the mode and readability mask" {
     var sio: Sio = .{};
-    sio.writeHalf(0x0400_0128, 0xcfff);
-    try std.testing.expectEqual(@as(u16, 0x4f8f), sio.readHalf(0x0400_0128));
-    sio.writeHalf(0x0400_0128, 0xdfff);
-    try std.testing.expectEqual(@as(u16, 0x5f8f), sio.readHalf(0x0400_0128));
-    sio.writeHalf(0x0400_0128, 0xefff);
-    try std.testing.expectEqual(@as(u16, 0x6f8f), sio.readHalf(0x0400_0128));
-    sio.writeHalf(0x0400_0128, 0xffff);
-    try std.testing.expectEqual(@as(u16, 0x7faf), sio.readHalf(0x0400_0128));
+    sio.writeHalf(siocnt_addr, 0xcfff);
+    try std.testing.expectEqual(@as(u16, 0x4f8f), sio.readHalf(siocnt_addr));
+    sio.writeHalf(siocnt_addr, 0xdfff);
+    try std.testing.expectEqual(@as(u16, 0x5f8f), sio.readHalf(siocnt_addr));
+    sio.writeHalf(siocnt_addr, 0xefff);
+    try std.testing.expectEqual(@as(u16, 0x6f8f), sio.readHalf(siocnt_addr));
+    sio.writeHalf(siocnt_addr, 0xffff);
+    try std.testing.expectEqual(@as(u16, 0x7faf), sio.readHalf(siocnt_addr));
 }
 
 test "data registers follow the selected serial mode" {
     var sio: Sio = .{};
     sio.siocnt = 0x1000;
-    sio.writeHalf(0x0400_0120, 0xffff);
-    try std.testing.expectEqual(@as(u16, 0xffff), sio.readHalf(0x0400_0120));
+    sio.writeHalf(siodata32_lo, 0xffff);
+    try std.testing.expectEqual(@as(u16, 0xffff), sio.readHalf(siodata32_lo));
     // In 8-bit mode the 32-bit data registers are not writable.
     sio.siocnt = 0x0000;
-    sio.writeHalf(0x0400_0120, 0xffff);
-    try std.testing.expectEqual(@as(u16, 0), sio.readHalf(0x0400_0120));
-    sio.writeHalf(0x0400_012a, 0xffff);
-    try std.testing.expectEqual(@as(u16, 0xffff), sio.readHalf(0x0400_012a));
+    sio.writeHalf(siodata32_lo, 0xffff);
+    try std.testing.expectEqual(@as(u16, 0), sio.readHalf(siodata32_lo));
+    sio.writeHalf(siodata8_addr, 0xffff);
+    try std.testing.expectEqual(@as(u16, 0xffff), sio.readHalf(siodata8_addr));
     // UART ignores both data writes.
     sio.siocnt = 0x3000;
-    sio.writeHalf(0x0400_012a, 0x1234);
-    try std.testing.expectEqual(@as(u16, 0), sio.readHalf(0x0400_012a));
+    sio.writeHalf(siodata8_addr, 0x1234);
+    try std.testing.expectEqual(@as(u16, 0), sio.readHalf(siodata8_addr));
 }
 
 test "RCNT reads depend on the JOY and normal-mode bits" {
     var sio: Sio = .{};
-    sio.writeHalf(0x0400_0128, 0x2000); // multi-player mode
-    sio.writeHalf(0x0400_0134, 0x3fff);
-    try std.testing.expectEqual(@as(u16, 0x01ff), sio.readHalf(0x0400_0134));
+    sio.writeHalf(siocnt_addr, 0x2000); // multi-player mode
+    sio.writeHalf(rcnt_addr, 0x3fff);
+    try std.testing.expectEqual(@as(u16, 0x01ff), sio.readHalf(rcnt_addr));
     sio.siocnt = 0x0000;
-    try std.testing.expectEqual(@as(u16, 0x01f5), sio.readHalf(0x0400_0134));
-    sio.writeHalf(0x0400_0134, 0xffff);
-    try std.testing.expectEqual(@as(u16, 0xc1fc), sio.readHalf(0x0400_0134));
-    sio.writeHalf(0x0400_0134, 0xbfff);
-    try std.testing.expectEqual(@as(u16, 0x81ff), sio.readHalf(0x0400_0134));
+    try std.testing.expectEqual(@as(u16, 0x01f5), sio.readHalf(rcnt_addr));
+    sio.writeHalf(rcnt_addr, 0xffff);
+    try std.testing.expectEqual(@as(u16, 0xc1fc), sio.readHalf(rcnt_addr));
+    sio.writeHalf(rcnt_addr, 0xbfff);
+    try std.testing.expectEqual(@as(u16, 0x81ff), sio.readHalf(rcnt_addr));
 }
 
 test "a normal-mode transfer completes after its bit clocks" {
     var sio: Sio = .{};
     // 8 bits at 256 kHz: 64 cycles per bit.
-    sio.writeHalf(0x0400_0128, 0x4081);
+    sio.writeHalf(siocnt_addr, 0x4081);
     try std.testing.expectEqual(@as(u32, 512), sio.remaining);
     try std.testing.expect(sio.busy());
     sio.advance(200);
@@ -190,11 +226,20 @@ test "a normal-mode transfer completes after its bit clocks" {
     try std.testing.expect(sio.takeIrq());
 
     // 2 MHz runs eight times faster.
-    sio.writeHalf(0x0400_0128, 0x4083);
+    sio.writeHalf(siocnt_addr, 0x4083);
     try std.testing.expectEqual(@as(u32, 64), sio.remaining);
     sio.advance(64);
     try std.testing.expect(!sio.busy());
     // Multi-player mode never completes without a cable, so the suite skips it.
-    sio.writeHalf(0x0400_0128, 0x6081);
+    sio.writeHalf(siocnt_addr, 0x6081);
     try std.testing.expectEqual(@as(u32, 0), sio.remaining);
+}
+
+test "the register block predicate matches the bus routing" {
+    try std.testing.expect(isRegister(0x0400_0120));
+    try std.testing.expect(isRegister(0x0400_012a));
+    try std.testing.expect(!isRegister(0x0400_012c));
+    try std.testing.expect(isRegister(0x0400_0134));
+    try std.testing.expect(isRegister(0x0400_015a));
+    try std.testing.expect(!isRegister(0x0400_0132));
 }
