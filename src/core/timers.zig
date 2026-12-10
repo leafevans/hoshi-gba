@@ -85,6 +85,16 @@ pub const Timers = struct {
         }
     }
 
+    /// Cycles until this channel's counter next wraps, or null when it cannot
+    /// overflow on its own (disabled or counting up from another channel).
+    pub fn cyclesToOverflow(self: *const Timers, index: u2) ?u32 {
+        const ch = &self.channels[index];
+        if (!ch.enabled() or ch.cascade()) return null;
+        const period: u32 = @as(u32, 1) << ch.prescalerShift();
+        const ticks_left: u32 = @as(u32, 0x1_0000) - ch.counter;
+        return ticks_left * period - ch.prescaler_cycles;
+    }
+
     pub fn writeControl(self: *Timers, index: u2, value: u16) void {
         const ch = &self.channels[index];
         const was_enabled = ch.enabled();
@@ -211,6 +221,22 @@ test "Timer cascade propagates multiple overflows and raises each enabled IRQ" {
     // The next cycle overflows TM0 and TM1, but only increments TM2.
     try std.testing.expectEqual(@as(u16, (1 << 3) | (1 << 4)), timers.advance(1));
     try std.testing.expectEqual(@as(u16, 0xffff), timers.readHalf(2, false));
+}
+
+test "cycles-to-overflow follows the counter and prescaler phase" {
+    var timers: Timers = .{};
+    timers.writeReload(0, 0xfff0);
+    timers.writeControl(0, 0x0080); // Enable, /1
+    try std.testing.expectEqual(@as(?u32, 0x10), timers.cyclesToOverflow(0));
+    _ = timers.advance(5);
+    try std.testing.expectEqual(@as(?u32, 0x0b), timers.cyclesToOverflow(0));
+
+    // Disabled and cascade channels never overflow on their own clock.
+    timers.writeControl(0, 0x0000);
+    try std.testing.expectEqual(@as(?u32, null), timers.cyclesToOverflow(0));
+    timers.writeReload(1, 0xfff0);
+    timers.writeControl(1, 0x0084); // Enable, cascade
+    try std.testing.expectEqual(@as(?u32, null), timers.cyclesToOverflow(1));
 }
 
 test "Timer reload write while running takes effect on next overflow" {

@@ -112,6 +112,29 @@ pub const Bus = struct {
     /// deliverable (zero when that channel has no request in flight).
     timer_irq_at: [4]u64 = @splat(0),
 
+    /// Schedule delivery deadlines for timer overflows that happen inside
+    /// `cycles` starting at absolute cycle `start`.
+    pub fn scheduleTimerIrqs(self: *Bus, start: u64, cycles: u32) void {
+        for (0..4) |index| {
+            const idx: u2 = @intCast(index);
+            if (self.timer_irq_at[idx] != 0) continue;
+            const ch = self.timers.channels[idx];
+            if (!ch.irqEnabled() or ch.cascade()) continue;
+            const ticks = self.timers.cyclesToOverflow(idx) orelse continue;
+            if (ticks > cycles) continue;
+            self.timer_irq_at[idx] = start + ticks + irq_delivery_cycles;
+        }
+    }
+
+    /// Drop pending timer deadlines whose interrupt source was acknowledged.
+    pub fn clearTimerIrqs(self: *Bus, bits: u16) void {
+        for (0..4) |index| {
+            const idx: u2 = @intCast(index);
+            const bit: u16 = @as(u16, 1) << @as(u4, @intCast(3 + index));
+            if (bits & bit != 0) self.timer_irq_at[idx] = 0;
+        }
+    }
+
     /// The EEPROM owns 0x0D000000 unless a cartridge marker named another
     /// device, which is how a markerless ROM still autodetects.
     fn routesEeprom(self: *const Bus, aligned: u32) bool {
@@ -350,6 +373,7 @@ pub const Bus = struct {
                 0x0400_0202 => {
                     const clear: u16 = if (T == u8) value else @truncate(value);
                     self.irq_flags &= ~clear;
+                    self.clearTimerIrqs(clear);
                     return;
                 },
                 0x0400_0204 => {
@@ -386,6 +410,9 @@ pub const Bus = struct {
                 },
                 0x0400_0100...0x0400_010e => {
                     if (self.timer_write_charge == 0) {
+                        // The store's first cycle is charged before the write lands;
+                        // any overflow in it keeps its own absolute deadline.
+                        self.scheduleTimerIrqs(self.now, 1);
                         self.irq_flags |= self.timers.advance(1);
                         self.timer_write_charge = 1;
                     }
