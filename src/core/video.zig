@@ -266,6 +266,47 @@ pub const Video = struct {
     }
 };
 
+/// Serial text-background fetch: one map entry and a tile row per eight
+/// pixels, then a shift register that emits one index per pixel.
+const TextFetcher = struct {
+    bus: *const Bus,
+    char_base: u32,
+    screen_base: u32,
+    blocks_per_row: u32,
+    sy: u32,
+    eight_bpp: bool,
+    row: [8]u16 = @splat(0),
+    row_tile: u32 = std.math.maxInt(u32),
+
+    fn pixel(self: *TextFetcher, sx: u32) u16 {
+        if (sx >> 3 != self.row_tile) self.fetch(sx);
+        return self.row[sx & 7];
+    }
+
+    fn fetch(self: *TextFetcher, sx: u32) void {
+        const tile_x = sx & 0xff;
+        const tile_y = self.sy & 0xff;
+        const block = sx / 256 + (self.sy / 256) * self.blocks_per_row;
+        const entry = readHalf(&self.bus.vram, self.screen_base + block * 0x800 + (tile_y >> 3) * 64 + (tile_x >> 3) * 2);
+        const tile: u32 = entry & 0x03ff;
+        const py: u32 = if (entry & 0x0800 != 0) 7 - (tile_y & 7) else tile_y & 7;
+        const bank: u16 = if (self.eight_bpp) 0 else (@as(u16, entry >> 12) & 0x0f) * 16;
+        if (self.eight_bpp) {
+            const base = self.char_base + tile * 64 + py * 8;
+            for (0..8) |i| self.row[i] = self.bus.vram[base + i];
+        } else {
+            const base = self.char_base + tile * 32 + py * 4;
+            for (0..4) |i| {
+                const byte = self.bus.vram[base + i];
+                self.row[i * 2] = bank + (byte & 0x0f);
+                self.row[i * 2 + 1] = bank + (byte >> 4);
+            }
+        }
+        if (entry & 0x0400 != 0) std.mem.reverse(u16, &self.row);
+        self.row_tile = sx >> 3;
+    }
+};
+
 fn backdropLayer(bus: *const Bus) LayerPixel {
     return .{ .color = paletteColor(bus, 0), .layer = 5, .order = 32 };
 }
@@ -970,6 +1011,53 @@ test "Mode 0 rectangular windows override OBJ coverage and wrap across zero" {
     _ = video.advance(&bus, cycles_per_frame);
     try std.testing.expectEqualSlices(u16, &.{ 0x7c00, 0x7c00, 0x001f }, video.frame[2 * screen_width ..][0..3]);
     try std.testing.expectEqualSlices(u16, &.{ 0x03e0, 0x7c00, 0x7c00 }, video.frame[3 * screen_width - 3 ..][0..3]);
+}
+
+test "serial text fetch matches per-pixel sampling" {
+    var bus: Bus = .{ .rom = &.{} };
+    var seed: u32 = 0x1234_5678;
+    for (0..0x4000) |i| {
+        seed = seed *% 1664525 +% 1013904223;
+        bus.vram[i] = @truncate(seed >> 24);
+    }
+    for ([_]u16{ 0x0000, 0x0401, 0x0802, 0x0c03, 0x2004, 0x2405 }, 0..) |entry, i| {
+        try bus.write(u16, 0x0600_0800 + @as(u32, @intCast(i * 2)), entry);
+    }
+    for (0..6) |tile| {
+        for (0..8) |py| {
+            for (0..8) |px| {
+                const byte: u8 = @truncate((tile * 31 + py * 7 + px) * 13);
+                try bus.write(u8, 0x0600_0000 + @as(u32, @intCast(tile * 64 + py * 8 + px)), byte);
+            }
+        }
+    }
+    const sy: u32 = 3;
+    for ([_]bool{ false, true }) |eight_bpp| {
+        var fetcher = TextFetcher{
+            .bus = &bus,
+            .char_base = 0,
+            .screen_base = 0x0800,
+            .blocks_per_row = 1,
+            .sy = sy,
+            .eight_bpp = eight_bpp,
+        };
+        for (0..240) |x| {
+            const sx: u32 = @intCast(x);
+            const tile_x = sx & 0xff;
+            const entry = readHalf(&bus.vram, 0x0800 + (sy >> 3) * 64 + (tile_x >> 3) * 2);
+            const tile: u32 = entry & 0x03ff;
+            const px: u32 = if (entry & 0x0400 != 0) 7 - (tile_x & 7) else tile_x & 7;
+            const py: u32 = if (entry & 0x0800 != 0) 7 - (sy & 7) else sy & 7;
+            const expected: u16 = if (eight_bpp)
+                bus.vram[0 + tile * 64 + py * 8 + px]
+            else
+                (@as(u16, entry >> 12) & 0x0f) * 16 + blk: {
+                    const byte = bus.vram[0 + tile * 32 + py * 4 + px / 2];
+                    break :blk if (px & 1 == 0) byte & 0x0f else byte >> 4;
+                };
+            try std.testing.expectEqual(expected, fetcher.pixel(sx));
+        }
+    }
 }
 
 test "late text BG re-enable delays the first tile without shifting the next" {
