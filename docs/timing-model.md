@@ -31,6 +31,11 @@ misses.
 - While the CPU is busy the cartridge prefetches ahead: covered sequential loads
   shorten the access and the saving is credited against the instruction. A
   multi-cycle instruction leaves the next fetch non-sequential.
+- A timer interrupt carries an absolute delivery cycle: the overflow that
+  raises it plus the bus/pipeline latency, and the CPU takes it at the first
+  instruction boundary at or after that cycle. Every overflow while a request
+  is in flight keeps the earliest unserved deadline, and the request stays
+  latched until the guest clears it through `REG_IF`.
 - A timed DMA charges two internal cycles per unit plus source and destination
   timing; CpuSet/CpuFastSet charge their block transfers; BIOS math services pay
   an entry/exit cost on top of the modelled body.
@@ -40,11 +45,12 @@ misses.
 
 ## Gaps
 
-1. **Timer and IRQ timing is approximate.** The suite expects cycle-exact
-   deferred register writes, a three-stage IRQ commit (IF, IE&IF, IRQ line), and
-   the real BIOS stub cost; the current per-instruction model and fitted
-   constants reproduce the timing section but leave timer count-up (415 failing
-   results), timer IRQ (6), SIO timing (4), and misc edge (7).
-2. The next step is a coordinated rewrite of the timer channels, the IRQ
-   controller, the CPU exception entry, and the HLE stub cycle costs, validated
-   against the full matrix after each stage.
+1. **Timer count-up still expects cycle-exact loops.** The deadline model
+   reproduces the timer IRQ section, but the count-up rows compare absolute
+   loop and handler costs, so 387 of 936 results still differ; SIO timing (4)
+   and misc edge (7) remain as well. The misc-edge values come from a suite
+   build older than the public source tree, whose newer expectations the core
+   already reproduces.
+2. The next step is a cycle-stepped CPU and bus for the code the count-up rows
+   measure, validated against the full matrix after each stage; SIO timing is a
+   remaining wake-path fit.

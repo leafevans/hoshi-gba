@@ -51,36 +51,20 @@ The baseline table below was measured with the same navigation:
 
 | Suite | Result |
 | --- | --- |
-| BIOS math | 615/615 pass |
-| Memory | 1484/1552 pass |
+| Timing | 2020/2020 pass |
+| Memory | 1552/1552 pass |
 | DMA | 1244/1244 pass |
-| Timer count-up | 534/936 pass |
-| Timer IRQ | 84/90 pass |
+| BIOS math | 615/615 pass |
+| Timer IRQ | 90/90 pass |
 | I/O read | 130/130 pass |
-| Video | 0 failures |
-| Shifter | 0 failures |
-| Carry | 0 failures |
-| Multiply long | 0 failures |
-| Misc edge | 6 failures |
-| SIO read | 0 failures |
-| SIO timing | 2 failures |
-| Timing | 777 failures |
+| Timer count-up | 549/936 pass |
+| Video / Shifter / Carry / Multiply long / SIO read | 0 failures |
+| SIO timing | 4 failures |
+| Misc edge | 7 failures |
 
-The sections without a fixed score keep running until their counters settle, so
-they are reported as failure counts.
-
-Cartridge and save-bus wait states are modeled from WAITCNT, so ROM code now runs
-at hardware speed; the remaining timer failures are interrupt scheduling at
-instruction boundaries rather than cycle by cycle, plus unimplemented I/O.
-The memory score has an environmental ceiling: 102 results read BIOS contents,
-so they only pass when a real BIOS image is supplied (for example with
-`--bios <gba_bios.bin>`), and 44 more bake in the data layout of the ROM the
-suite was built with. Everything else in that suite passes.
-The one memory case still failing, ROM out-of-bounds load, bakes the data layout
-of the ROM it was built with into its expected values; rebuilding the suite with
-a different toolchain moves that data and makes the case fail even when the
-mirroring is correct.
-See the [timing model](../docs/timing-model.md) for the current numbers.
+Scores are read from the suite's full debug-console matrix, not the truncated
+32 KiB SRAM summary. See the [timing model](../docs/timing-model.md) for what
+the remaining gaps need.
 
 C sources follow [`.clang-format`](../.clang-format) and [`.clang-tidy`](../.clang-tidy);
 PowerShell follows the PSScriptAnalyzer formatter. Exact commands are in

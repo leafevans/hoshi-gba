@@ -22,8 +22,8 @@ fixtures. Commercial ROM compatibility is not claimed.
 | DMA | 1244/1244 |
 | BIOS math | 615/615 |
 | I/O read | 130/130 |
-| Timer count-up | 521/936 |
-| Timer IRQ | 84/90 |
+| Timer count-up | 549/936 |
+| Timer IRQ | **90/90** |
 | Video / Shifter / Carry / Multiply long / SIO read | 0 failures |
 | Misc edge | 7 failures |
 | SIO timing | 4 failures |

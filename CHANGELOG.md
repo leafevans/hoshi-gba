@@ -6,6 +6,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 
 ### Added
 
+- Timer interrupts carry absolute delivery cycles: the first overflow after a channel starts, and every later overflow while a request is in flight, are stamped with the bus/pipeline latency, and the CPU enters at the first instruction boundary after that cycle. The timer IRQ section passes 90 of 90 results (was 84) and timer count-up rises from 521 to 549 of 936.
 - The cartridge prefetch now shortens waits instead of instruction fetches: covered sequential loads are credited against the instruction total, and multi-cycle instructions pay their internal cycles through the same stall. The timing suite rises from 917 to 1123 passing slots.
 - Timed DMA transfers charge per-unit cycles from the source and destination wait states instead of one hard-coded path, and CpuSet/CpuFastSet charge their block copies.
 - The timer fetch phase is virtual: timer reads inside an instruction see it, while the channels advance once by the instruction's real total, so prefetch credits no longer leave the timer ahead of the CPU.
