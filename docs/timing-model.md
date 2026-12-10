@@ -12,14 +12,15 @@ How guest cycles are counted and where the model still misses.
   stops the timer, and returns the low half.
 - A calibration routine is measured before every test and subtracted, so only
   the incremental cost of the code under test matters.
-- Current score: 1123 of 2020 slots pass. The headless tool reads every result
+- Current score: 1343 of 2020 slots pass. The headless tool reads every result
   from the suite's debug console, so the score is the full matrix, not the
   truncated 32 KiB SRAM summary.
 
 ## Current model
 
 - One cycle count per instruction, charged when it retires. The fetch phase is
-  charged before execution, so an intra-instruction timer read sees it.
+  virtual: a timer read inside the instruction sees it, and the channels advance
+  once by the instruction's real total, so credits cannot leave the timer ahead.
 - A fetch pays the code region's sequential wait. A load or store pays the
   target region's non-sequential wait plus the code region's N/S difference; a
   burst pays one non-sequential plus one sequential per unit; a branch pays the
@@ -32,24 +33,23 @@ How guest cycles are counted and where the model still misses.
 - A multi-cycle instruction (multiply, block transfer) leaves the next fetch
   non-sequential, and its own internal cycles are subject to the same prefetch
   credit.
+- A timed DMA charges two internal cycles per unit plus the source and
+  destination region timing; CpuSet/CpuFastSet charge their block transfers, and
+  BIOS math services pay a fixed entry/exit cost on top of the modelled body.
 
 ## Gaps
 
-1. Phase: the calibration routine's timer read sees the fetch phase but not the
-   instruction's data cycles.
-2. DMA timing tests: a timed transfer is still charged atomically instead of
-   beat by beat, so the whole DMA block fails.
-3. BIOS service costs are close but per-slot calibration still misses a few
-   cycles, and bursts that cross a memory region need their own accounting.
-4. Interrupts land on instruction boundaries rather than cycle by cycle, which
+1. The calibration routine reads a few cycles short in every slot, which shifts
+   the delta of every test by the same amount.
+2. DMA transfers that touch ROM still miss their per-unit timing, and bursts
+   that cross a memory region need their own accounting.
+3. Interrupts land on instruction boundaries rather than cycle by cycle, which
    also shows in the timer sections.
 
 ## Plan
 
-1. Split each instruction's cost into fetch and data phases and charge the data
-   phase at the access.
-2. Replace the window with refill/stall accounting that only hides what the
-   cartridge could have loaded.
+1. Fix the calibration baseline, then re-fit the BIOS service costs per slot.
+2. Give region-crossing bursts their own wait computation and finish the ROM
+   DMA timings.
 3. Gate every step on the calibrated fixtures (for example the 469-cycle DMA
    probe) and the timer sections, and keep the full-matrix score trending up.
-4. Model a timed DMA beat by beat so the DMA block can start matching.

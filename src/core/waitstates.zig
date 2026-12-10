@@ -152,7 +152,6 @@ pub const Prefetcher = struct {
         wait -= stall;
         return wait;
     }
-
 };
 
 test "the prefetch stall takes the covered sequential loads off the wait" {
@@ -168,8 +167,6 @@ test "the prefetch stall leaves the wait alone when disabled" {
     var prefetcher: Prefetcher = .{};
     try std.testing.expectEqual(@as(i32, 2), prefetcher.stallData(0x0800_0008, 2, 2, 4));
 }
-
-
 
 test "WAITCNT programs the ROM windows and the save bus" {
     var waitstates = Waitstates{};

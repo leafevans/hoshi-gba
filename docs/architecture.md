@@ -165,7 +165,7 @@ The public GBA test suite runs under the headless harness;
 | Misc edge | 7 failures |
 | SIO read | 0 failures |
 | SIO timing | 2 failures |
-| Timing | 897/2020 slots fail |
+| Timing | 677/2020 slots fail |
 
 The math cases check exact registers and flags after `ArcTan`, `ArcTan2`,
 `Sqrt`, `Div`, and `DivArm`. The memory score has an environmental ceiling:

@@ -183,11 +183,18 @@ pub const Dma = struct {
             if (!ch.pending) continue;
             ch.pending = false;
 
-            const step_bytes: u32 = if (ch.is32Bit()) 4 else 2;
-            // Only the measured contiguous DMA3 RAM path has timing for now.
-            const timed = idx == 3 and ch.control & 0x33e0 == 0 and step_bytes == 4 and
-                ch.internal_src >> 24 == 2 and ch.internal_dst >> 24 == 3;
-            if (timed) result.cycles += 2 + ch.internal_count * 7;
+            const wide = ch.is32Bit();
+            // The first unit pays both regions' non-sequential timing; the rest
+            // stream sequentially. Each unit costs two internal cycles, and the
+            // controller needs two more to finish.
+            const units = ch.internal_count;
+            if (units != 0) {
+                const first = 2 + bus.waitstates.nonseq(ch.internal_src, wide) +
+                    bus.waitstates.nonseq(ch.internal_dst, wide);
+                const streaming = 2 + bus.waitstates.seq(ch.internal_src, wide) +
+                    bus.waitstates.seq(ch.internal_dst, wide);
+                result.cycles += first + (units - 1) * streaming + 2;
+            }
             const src_ctrl: u2 = @truncate(ch.control >> 7);
             const dst_ctrl: u2 = @truncate(ch.control >> 5);
 

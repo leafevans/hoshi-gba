@@ -87,12 +87,11 @@ pub const Emulator = struct {
             // remaining cycles are not counted.
             const charge = self.bus.timer_write_charge;
             self.bus.timer_write_charge = 0;
-            const phase = self.bus.timer_phase;
             self.bus.timer_phase = 0;
             const started = self.bus.timers.enabledMask() & ~enabled_before;
-            // The fetch phase was charged before the instruction executed; only
-            // the remainder is charged now.
-            const remaining = (cycles -| charge) -| phase;
+            // Timer reads during the instruction saw the fetch phase virtually;
+            // the channels advance once, by the instruction's real total.
+            const remaining = cycles -| charge;
             self.bus.irq_flags |= self.bus.timers.advanceSkipping(remaining, started);
             // Direct sound plays one FIFO sample per selected timer overflow.
             if (self.bus.timers.last_overflows & 1 != 0) self.bus.sound.timerOverflow(0);

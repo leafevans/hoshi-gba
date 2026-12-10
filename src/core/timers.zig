@@ -53,6 +53,16 @@ pub const Timers = struct {
         return if (is_control) ch.control else ch.counter;
     }
 
+    /// Read a timer while the current instruction's fetch phase has elapsed but
+    /// has not been charged to the channels yet.
+    pub fn readHalfPhase(self: *const Timers, index: u2, is_control: bool, phase: u32) u16 {
+        const ch = self.channels[index];
+        if (is_control or !ch.enabled() or phase == 0) return if (is_control) ch.control else ch.counter;
+        var copy = ch;
+        _ = tickChannel(&copy, phase >> copy.prescalerShift());
+        return copy.counter;
+    }
+
     pub fn writeReload(self: *Timers, index: u2, value: u16) void {
         self.channels[index].reload = value;
     }

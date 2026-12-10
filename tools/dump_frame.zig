@@ -46,6 +46,17 @@ pub fn main(init: std.process.Init) !void {
         if (args.len < 5) return error.InvalidArguments;
         return dumpFrame(init, args[3], args[4], args[5..], args[2]);
     }
+    if (std.mem.eql(u8, args[1], "--trace-timing")) {
+        // --trace-timing <steps> <rom> <key-mask>...
+        if (args.len < 4) return error.InvalidArguments;
+        const emu = try loadRom(init, args[3], null);
+        emu.cpu.trace_steps = try std.fmt.parseInt(u32, args[2], 0);
+        for (args[4..], 1..) |input, number| {
+            const keys = try std.fmt.parseInt(u10, input, 0);
+            try runFrame(emu, number, keys);
+        }
+        return;
+    }
     if (std.mem.eql(u8, args[1], "--sram-debug")) {
         // --sram-debug <rom> <sram-out> <debug-log> <key-mask>...
         if (args.len < 5) return error.InvalidArguments;

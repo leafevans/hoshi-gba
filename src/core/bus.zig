@@ -499,7 +499,7 @@ pub const Bus = struct {
             },
             0x0400_0100...0x0400_010e => {
                 const idx: u2 = @truncate((address - 0x0400_0100) >> 2);
-                return self.timers.readHalf(idx, (address & 2) != 0);
+                return self.timers.readHalfPhase(idx, (address & 2) != 0, self.timer_phase);
             },
             0x0400_0048 => self.window_in,
             0x0400_004a => self.window_out,

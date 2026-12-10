@@ -92,6 +92,8 @@ pub const Cpu = struct {
     /// PC value the pipeline exposes while the instruction executes (current
     /// instruction plus the pipeline offset); the prefetcher tracks it.
     pipeline_pc: u32 = 0,
+    /// Number of instructions to print timing details for (0 = off).
+    trace_steps: u32 = 0,
 
     const flag_n: u32 = 1 << 31;
     const flag_z: u32 = 1 << 30;
@@ -239,8 +241,9 @@ pub const Cpu = struct {
     /// (the timing suite measures exactly this).
     fn chargeFetch(bus: *Bus, cycles: u32) void {
         if (cycles == 0) return;
+        // Virtual phase: a timer read inside the instruction sees it, while the
+        // timers advance once by the instruction's real total after it retires.
         bus.timer_phase = cycles;
-        bus.irq_flags |= bus.timers.advance(cycles);
     }
 
     fn stepInstruction(self: *Cpu, bus: *Bus) Error!u32 {
@@ -264,8 +267,13 @@ pub const Cpu = struct {
             const fetch_wait = self.fetchWait(bus, pc, 2, false);
             chargeFetch(bus, fetch_wait);
             const cycles = try thumb_table[half >> 6](self, bus, half);
-            const total = (cycles + fetch_wait) -| self.prefetch_credit;
+            const credit = self.prefetch_credit;
             self.prefetch_credit = 0;
+            const total = (cycles + fetch_wait) -| credit;
+            if (self.trace_steps > 0 and bus.waitstates.raw == 0x4000) {
+                self.trace_steps -= 1;
+                std.debug.print("T pc={x:0>8} h={x:0>4} f={d} c={d} credit={d} total={d} next_n={}\n", .{ pc, half, cycles, fetch_wait, credit, total, self.next_fetch_nonseq });
+            }
             return total;
         }
         self.pipeline_pc = pc +% 8;
@@ -280,8 +288,13 @@ pub const Cpu = struct {
         }
         const idx = (((word >> 20) & 0xff) << 4) | ((word >> 4) & 0xf);
         const cycles = try arm_table[idx](self, bus, word);
-        const total = (cycles + fetch_wait) -| self.prefetch_credit;
+        const credit = self.prefetch_credit;
         self.prefetch_credit = 0;
+        const total = (cycles + fetch_wait) -| credit;
+        if (self.trace_steps > 0 and bus.waitstates.raw == 0x4000) {
+            self.trace_steps -= 1;
+            std.debug.print("T pc={x:0>8} w={x:0>8} f={d} c={d} credit={d} total={d} next_n={}\n", .{ pc, word, cycles, fetch_wait, credit, total, self.next_fetch_nonseq });
+        }
         return total;
     }
 
@@ -289,9 +302,13 @@ pub const Cpu = struct {
         _ = bytes;
         if (self.next_fetch_nonseq) {
             self.next_fetch_nonseq = false;
-            return bus.waitstates.nonseq(pc, wide);
+            const w = bus.waitstates.nonseq(pc, wide);
+            if (self.trace_steps > 0 and bus.waitstates.raw == 0x4000) std.debug.print("F pc={x:0>8} nonseq={d}\n", .{ pc, w });
+            return w;
         }
-        return bus.waitstates.seq(pc, wide);
+        const w = bus.waitstates.seq(pc, wide);
+        if (self.trace_steps > 0 and bus.waitstates.raw == 0x4000 and pc == 0x080180c0) std.debug.print("F pc={x:0>8} seq={d} flag=false\n", .{ pc, w });
+        return w;
     }
 
     /// Let the cartridge prefetch cover part of a wait: while the CPU is busy the
@@ -385,7 +402,7 @@ pub const Cpu = struct {
     }
 
     /// BIOS CpuSet: copy or fill control[0..20] units, 16- or 32-bit.
-    fn biosCpuSet(self: *Cpu, bus: *Bus) Error!void {
+    fn biosCpuSet(self: *Cpu, bus: *Bus) Error!u32 {
         const control = self.regs[2];
         const count: u32 = control & 0x1f_ffff;
         // Control bit 26 selects 32-bit units; bit 24 selects fill.
@@ -393,7 +410,16 @@ pub const Cpu = struct {
         const fill = control & (1 << 24) != 0;
         var src = self.regs[0];
         var dst = self.regs[1];
-        for (0..count) |_| {
+        var cycles: u32 = 0;
+        for (0..count) |i| {
+            const wide = word;
+            const first = (i & 7) == 0;
+            if (first) {
+                cycles += bus.waitstates.nonseq(src, wide) + bus.waitstates.nonseq(dst, true);
+            } else {
+                cycles += bus.waitstates.seq(src, wide) + bus.waitstates.seq(dst, true);
+            }
+            cycles += 3;
             if (word) {
                 const value: u32 = if (fill) src else try bus.read(u32, src);
                 try bus.write(u32, dst, value);
@@ -413,23 +439,35 @@ pub const Cpu = struct {
                 dst +%= 2;
             }
         }
+        return cycles;
     }
 
     /// BIOS CpuFastSet: 32-bit copy of control[0..20] words, rounded up to
     /// a multiple of eight; bit 24 fills instead of copying.
-    fn biosCpuFastSet(self: *Cpu, bus: *Bus) Error!void {
+    fn biosCpuFastSet(self: *Cpu, bus: *Bus) Error!u32 {
         const control = self.regs[2];
         const requested = control & 0x1f_ffff;
         const count = (requested + 7) & ~@as(u32, 7);
         const fill = control & (1 << 24) != 0;
         var src = self.regs[0];
         var dst = self.regs[1];
-        for (0..count) |_| {
+        var cycles: u32 = 0;
+        for (0..count) |i| {
+            // The BIOS copies eight words per loop iteration: one
+            // non-sequential access, then seven streaming ones, on both sides.
+            const first = (i & 7) == 0;
+            if (first) {
+                cycles += bus.waitstates.nonseq(src, true) + bus.waitstates.nonseq(dst, true);
+            } else {
+                cycles += bus.waitstates.seq(src, true) + bus.waitstates.seq(dst, true);
+            }
+            cycles += 3;
             const value: u32 = if (fill) src else try bus.read(u32, src);
             try bus.write(u32, dst, value);
             if (!fill) src +%= 4;
             dst +%= 4;
         }
+        return cycles;
     }
 
     fn stepBiosIrqStub(self: *Cpu, bus: *Bus, pc: u32) Error!u32 {
@@ -1152,6 +1190,10 @@ pub const Cpu = struct {
         self.step_was_busy = false;
     }
 
+    /// Fixed cost of entering and leaving a BIOS math service around the
+    /// service body (mode switch, register save/restore, return).
+    const bios_service_overhead: u32 = 62;
+
     /// Complete a served SWI and charge the fixed BIOS epilogue cost.
     fn retire(self: *Cpu, insn_size: u32) u32 {
         return self.retireCycles(insn_size, 3);
@@ -1200,34 +1242,34 @@ pub const Cpu = struct {
                 self.regs[0] = @bitCast(result.quot);
                 self.regs[1] = @bitCast(result.rem);
                 self.regs[3] = result.magnitude;
-                return self.retireCycles(insn_size, result.cycles);
+                return self.retireCycles(insn_size, result.cycles + bios_service_overhead);
             },
             0x08 => { // Sqrt
                 const result = bios_mod.sqrt(self.regs[0]);
                 self.regs[0] = result.value;
-                return self.retireCycles(insn_size, result.cycles);
+                return self.retireCycles(insn_size, result.cycles + bios_service_overhead);
             },
             0x09 => { // ArcTan
                 const result = bios_mod.arcTan(@bitCast(self.regs[0]));
                 self.regs[0] = @as(u32, @bitCast(@as(i32, result.value)));
                 self.regs[1] = @bitCast(result.r1);
                 self.regs[3] = @bitCast(result.r3);
-                return self.retireCycles(insn_size, result.cycles);
+                return self.retireCycles(insn_size, result.cycles + bios_service_overhead);
             },
             0x0a => { // ArcTan2
                 const result = bios_mod.arcTan2(@bitCast(self.regs[0]), @bitCast(self.regs[1]));
                 self.regs[0] = result.value;
                 if (result.r1) |intermediate| self.regs[1] = @bitCast(intermediate);
                 self.regs[3] = 0x170;
-                return self.retireCycles(insn_size, result.cycles);
+                return self.retireCycles(insn_size, result.cycles + bios_service_overhead);
             },
             0x0b => { // CpuSet
-                try self.biosCpuSet(bus);
-                return self.retire(insn_size);
+                const transfer = try self.biosCpuSet(bus);
+                return self.retireCycles(insn_size, transfer + 78);
             },
             0x0c => { // CpuFastSet
-                try self.biosCpuFastSet(bus);
-                return self.retire(insn_size);
+                const transfer = try self.biosCpuFastSet(bus);
+                return self.retireCycles(insn_size, transfer + 78);
             },
             0x0d => { // GetBiosChecksum
                 self.regs[0] = 0xbaae_187f;
@@ -2039,14 +2081,14 @@ test "CpuSet copies and fills, CpuFastSet rounds to eight words" {
     cpu.regs[0] = 0x0200_0000;
     cpu.regs[1] = 0x0200_0010;
     cpu.regs[2] = 2; // two halfwords, copy
-    try cpu.biosCpuSet(&bus);
+    _ = try cpu.biosCpuSet(&bus);
     try std.testing.expectEqual(@as(u16, 0xbeef), try bus.read(u16, 0x0200_0010));
     try std.testing.expectEqual(@as(u16, 0xcafe), try bus.read(u16, 0x0200_0012));
 
     cpu.regs[0] = 0x1234_5678;
     cpu.regs[1] = 0x0200_0020;
     cpu.regs[2] = (1 << 24) | 1; // one halfword, fill
-    try cpu.biosCpuSet(&bus);
+    _ = try cpu.biosCpuSet(&bus);
     try std.testing.expectEqual(@as(u16, 0x5678), try bus.read(u16, 0x0200_0020));
 
     // Bit 26 selects 32-bit units.
@@ -2054,7 +2096,7 @@ test "CpuSet copies and fills, CpuFastSet rounds to eight words" {
     cpu.regs[0] = 0x0200_0030;
     cpu.regs[1] = 0x0200_0034;
     cpu.regs[2] = (1 << 26) | 1;
-    try cpu.biosCpuSet(&bus);
+    _ = try cpu.biosCpuSet(&bus);
     try std.testing.expectEqual(@as(u32, 0x1122_3344), try bus.read(u32, 0x0200_0034));
 
     // A 16-bit set from an odd source reports the high byte of each halfword.
@@ -2062,7 +2104,7 @@ test "CpuSet copies and fills, CpuFastSet rounds to eight words" {
     cpu.regs[0] = 0x0200_0051;
     cpu.regs[1] = 0x0200_0060;
     cpu.regs[2] = 2;
-    try cpu.biosCpuSet(&bus);
+    _ = try cpu.biosCpuSet(&bus);
     try std.testing.expectEqual(@as(u16, 0x00ba), try bus.read(u16, 0x0200_0060));
     try std.testing.expectEqual(@as(u16, 0x00ca), try bus.read(u16, 0x0200_0062));
 
@@ -2070,7 +2112,7 @@ test "CpuSet copies and fills, CpuFastSet rounds to eight words" {
     cpu.regs[0] = 0x0200_0040;
     cpu.regs[1] = 0x0200_0080;
     cpu.regs[2] = 1; // rounds up to eight words
-    try cpu.biosCpuFastSet(&bus);
+    _ = try cpu.biosCpuFastSet(&bus);
     try std.testing.expectEqual(@as(u32, 0x1111_2222), try bus.read(u32, 0x0200_0080));
     try std.testing.expectEqual(@as(u32, 0), try bus.read(u32, 0x0200_0084));
 }
