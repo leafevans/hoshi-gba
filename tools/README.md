@@ -35,7 +35,7 @@ Modes, in the order the tool dispatches them:
 - `--trace-sio`: compare serial completion with the boundary that observes it;
   report the ARM Halt return, IRQ vector, and TM0 stop when observed.
 
-## Suite baselines
+## Suite baseline
 
 The ROM is not vendored. Build a pinned revision of the public
 [GBA test suite](https://github.com/mgba-emu/suite) with `make` in the
@@ -45,6 +45,7 @@ leaves video unscored:
 
 ```powershell
 zig build frame-dump
+.\tools\run_suite.ps1 -Suite 2 -Frames 400 -Rom path\to\suite.gba
 .\tools\run_suite.ps1 -Suite 4 -Frames 200 -Rom path\to\suite.gba
 ```
 
@@ -64,7 +65,7 @@ counts are unaffected.
 | I/O read | 130/130 pass |
 | Timer count-up | 691/936 pass |
 | Shifter / Carry / Multiply long / SIO read | All pass |
-| Video | 6/7 pixel-exact |
+| Video (separate frame comparison) | 6/7 pixel-exact |
 | SIO timing | 4/4 pass |
 | Misc edge | 7/12 pass |
 
@@ -72,6 +73,4 @@ Scores are read from the suite's full debug-console matrix, not the truncated
 32 KiB SRAM summary. See the [timing model](../docs/timing-model.md) for what
 the remaining gaps need.
 
-C sources follow [`.clang-format`](../.clang-format) and [`.clang-tidy`](../.clang-tidy);
-PowerShell follows the PSScriptAnalyzer formatter. Exact commands are in
-[CONTRIBUTING.md](../CONTRIBUTING.md).
+See [Contributing](../CONTRIBUTING.md#tools) for tool formatting and lint checks.

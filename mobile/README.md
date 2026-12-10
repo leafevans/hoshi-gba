@@ -24,12 +24,22 @@ The Zig side lives in the repository root; see [`src/mobile.zig`](../src/mobile.
 for the C ABI and [`docs/architecture.md`](../docs/architecture.md) for the
 mobile design notes.
 
-## Build
+## Build and install
 
-The Android build compiles the Zig core itself: `android/app/build.gradle.kts`
-runs `zig build android-core` and `zig build android-core-x86_64`, and packages
-both `arm64-v8a` and `x86_64` libraries. A local Android SDK with the Flutter
-NDK version, the Zig toolchain, and `flutter pub get` are required.
+Install Flutter, the [required Zig version](../README.md#quick-start), and the
+Android SDK with the NDK version selected by Flutter. From the repository root:
+
+```sh
+cd mobile
+flutter pub get
+flutter build apk --debug --target-platform android-x64  # x86_64 emulator
+flutter build apk --debug                               # arm64-v8a and x86_64
+flutter install
+```
+
+Choose one APK build command for your target. [Gradle](android/app/build.gradle.kts)
+builds the Zig libraries automatically. If `download.flutter.io` is unreachable,
+set `FLUTTER_STORAGE_BASE_URL=https://storage.flutter-io.cn` before building.
 
 Gradle's Kotlin daemon can stall when a sandbox blocks its sockets or named pipes;
 forcing in-process compilation avoids it and still finishes in a few minutes:
@@ -38,11 +48,15 @@ forcing in-process compilation avoids it and still finishes in a few minutes:
 flutter build apk --debug --target-platform android-x64 --android-project-arg=-Pkotlin.compiler.execution.strategy=in-process
 ```
 
-The NDK path comes from Gradle's `android.ndkDirectory`, so the standalone Zig
-step needs it passed explicitly: `zig build android-core -Dandroid-ndk=<ndk root>`.
+### Build the native library without Flutter
 
-On networks where `download.flutter.io` is unreachable, set
-`FLUTTER_STORAGE_BASE_URL=https://storage.flutter-io.cn` before building.
+Run from the repository root with Zig and an Android NDK. Replace `/path/to/ndk`
+with the NDK root; the app build gets it from Gradle's `android.ndkDirectory`.
+
+```sh
+zig build android-core        -Doptimize=ReleaseSafe -Dandroid-ndk="/path/to/ndk"
+zig build android-core-x86_64 -Doptimize=ReleaseSafe -Dandroid-ndk="/path/to/ndk"
+```
 
 ### Device check
 
@@ -52,8 +66,7 @@ Run on the Android 16 x86_64 emulator with SwiftShader and a debug build:
   picker; holding the on-screen Right button moves the guest block, so touch
   input reaches the core.
 - The audio channel opens a 32768 Hz stereo `AudioTrack` and is fed every frame.
-  The emulator renders below realtime, so the track underruns and restarts about
-  once a second; on hardware at 60 fps the producer keeps pace.
+  Audio underruns and restarts about once a second in this emulator run.
 - The save file appears in the app files directory (`save-<game code>.sav`,
   32 KiB for the SRAM fixture).
 - The settings card shows the stored save and its size; the sound toggle takes

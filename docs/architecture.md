@@ -28,6 +28,15 @@ GBA variant exists, and `create` rejects the other tags, so a host never gets a
 half-initialised machine. Frame size, pixels, audio, and saves all flow through
 the wrapper; hosts do not hard-code 240x160.
 
+## C ABI
+
+[`src/mobile.zig`](../src/mobile.zig) exposes `hoshi_create`, `hoshi_create_system`,
+`hoshi_frame_width`, `hoshi_frame_height`, `hoshi_run_frame`, `hoshi_read_audio`,
+`hoshi_save_type`, `hoshi_save_size`, `hoshi_save_data`, `hoshi_load_save`, and
+`hoshi_destroy`. Use each handle on one thread and destroy it once.
+`hoshi_run_frame` writes row-major RGB555 at VBlank and returns 0 on success,
+1 for invalid arguments, or 2 for a guest fault.
+
 ## Core loop
 
 The core uses no host time, files, or platform APIs. It counts guest cycles and
@@ -77,6 +86,9 @@ at the cartridge entry. `IntrWait` models the BIOS halt loop: discard once on
 entry, return only after the handler records the source in `0x03007FF8`, and
 keep `IME` enabled while waiting.
 
+The public suite checks exact registers and flags after `ArcTan`, `ArcTan2`,
+`Sqrt`, `Div`, and `DivArm`. The copy services reject source addresses below EWRAM.
+
 An interrupt raised by a retiring instruction waits for the fitted entry
 latency; one already pending after the BIOS stub is entered at once, so nested
 timer interrupts cannot let the mainline run between them. `REG_IF` is
@@ -114,27 +126,9 @@ Self-authored fixtures run through headless integration tests, and CPU tests
 step instruction bytes through the bus and check registers, flags, and state
 (interworking, register shifts, arithmetic flags, unaligned loads).
 
-The public GBA test suite runs under the headless harness:
-`tools/run_suite.ps1` boots one section and reports its score.
-
-| Section | Result |
-| --- | ---: |
-| BIOS math | 615/615 |
-| I/O read | 130/130 |
-| DMA | 1244/1244 |
-| Memory | 1552/1552 |
-| Timing | 2020/2020 slots pass |
-| Timer count-up | 521/936 |
-| Timer IRQ | 84/90 |
-| Video / Shifter / Carry / Multiply long / SIO read | 0 failures |
-| Misc edge | 7 failures |
-| SIO timing | 4 failures |
-
-The math cases check exact registers and flags after `ArcTan`, `ArcTan2`,
-`Sqrt`, `Div`, and `DivArm`. The memory section passes fully: reads with no
-memory unit behind them report the pipeline's prefetched word or, in the BIOS
-window without an image, the service's word; the cartridge past the chip returns
-the Game Pak address pattern; the copy services reject a source below EWRAM.
+The [suite guide](../tools/README.md#suite-baseline) has the public ROM setup,
+scoring method, and baseline. The [timing model](timing-model.md) tracks the open
+hardware cases.
 
 ## Limitations
 

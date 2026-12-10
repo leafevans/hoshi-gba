@@ -11,7 +11,7 @@ zig build test
 cd mobile && dart format lib test && flutter analyze && flutter test
 ```
 
-CI runs the same steps. A pull request states the behavior change, how it was verified, and what still does not work. Add an `[Unreleased]` [changelog](CHANGELOG.md) entry for user-visible changes; refactors and internal tests do not need one.
+[CI](.github/workflows/ci.yml) checks formatting rather than rewriting files. In a pull request, describe the change, how you verified it, and any remaining limitations. Add an `[Unreleased]` [changelog](CHANGELOG.md) entry for user-visible changes.
 
 ## License headers
 
@@ -54,15 +54,13 @@ file or config paths to `zlint`, as those arguments can fail or scan zero files.
 
 - Tests live next to the code and are named after observable behavior, for example `"ARM ADD wraps at 32 bits"`.
 - Every fixed hardware bug gets a deterministic regression test wired into `zig build test`. Tests never depend on the host clock, a GUI, the network, or someone's ROM collection.
-- The project is licensed under MPL-2.0; ported third-party code keeps its original notice (see [THIRD_PARTY.md](THIRD_PARTY.md)).
 - Commit only redistributable fixtures. Keep the source and build instructions beside each ROM; never commit commercial ROMs, BIOS dumps, saves, or external test-ROM checkouts.
 
 ## Tools
 
-`tools/` holds development harnesses: they are not part of the emulator and do not run in `zig build test`.
+See the [tool guide](tools/README.md) for headless runners and ROM setup.
 
-- `compare_frames.ps1` diffs a headless replay against a libretro core. It needs the core as a local file and the pinned version is recorded in the script.
-- `run_suite.ps1` boots one test-suite section and prints its pass/total score; the suite ROM is not committed.
+- PowerShell follows the PSScriptAnalyzer formatter.
 - C follows [`.clang-format`](.clang-format) and the checks in [`.clang-tidy`](.clang-tidy). Run `clang-format -i tools/*.c` and `clang-tidy tools/*.c`; both must stay silent, and `zig cc -std=c11 -Wall -Wextra -Wpedantic` must stay warning-free.
 - [`compile_flags.txt`](compile_flags.txt) feeds clangd the same flags, so the editor reports what the gates report. All tool configuration belongs in the repository, never in a user-wide file.
 

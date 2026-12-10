@@ -46,10 +46,12 @@ misses.
   cartridge past the chip returns the Game Pak address pattern.
 - The display latches per scanline: vertical window comparators change state
   only when `VCOUNT` matches, sprites use the attributes sampled at the
-  previous HBlank, and background enables are sampled at cycle 40. A
-  background enabled in the middle of a line starts its shifted output from
-  the second pixel of the tile it lands in and reuses the previous buffer for
-  those first two pixels.
+  previous HBlank, and background enables are sampled at cycle 40.
+- In text modes, the drawing clock advances background samples, palette reads,
+  and priority selection before HBlank. The next map entry is read before its
+  tile data. Windows, sprites, and final layer composition still run at HBlank.
+  A late enable still uses an approximate tile restart and can reuse retained
+  samples at the left edge.
 
 ## Gaps
 
@@ -59,6 +61,7 @@ misses.
   prefetch break position and four HBlank measurements. The r94 SRAM log
   prints the expected value before the observed value despite its `Got` label.
 - **Video:** six of seven cases are pixel-exact. `Layer toggle 2` differs by
-  two pixels at the start of row 65; the fixture expects the backdrop there
-  while the previous line buffer holds a tile pixel, and no available trace
-  distinguishes the two rules.
+  two pixels at the start of row 65 across seven consecutive captures. The
+  fixture expects the backdrop there but retained samples at the start of
+  row 146. Suppressing the retained prefix on both rows moves the mismatch
+  rather than resolving it.
