@@ -525,6 +525,11 @@ pub const Cpu = struct {
         const fill = control & (1 << 24) != 0;
         var src = self.regs[0];
         var dst = self.regs[1];
+        if (count == 0) return 0;
+        const fill_value: u32 = if (!fill) 0 else if (word)
+            try bus.readDma(u32, src)
+        else
+            try cpuSetReadHalf(bus, src);
         var cycles: u32 = 0;
         for (0..count) |i| {
             const wide = word;
@@ -538,25 +543,23 @@ pub const Cpu = struct {
             if (word) {
                 // The copy engine reads across the bus, so an address no unit
                 // drives returns its latch instead of the CPU prefetch.
-                const value: u32 = if (fill) src else try bus.readDma(u32, src);
+                const value: u32 = if (fill) fill_value else try bus.readDma(u32, src);
                 try bus.write(u32, dst, value);
                 if (!fill) src +%= 4;
                 dst +%= 4;
             } else {
-                // An odd source reads the byte at that address zero-extended,
-                // which is what the hardware reports for an unaligned set.
-                const value: u16 = if (fill)
-                    @truncate(src)
-                else if (src & 1 != 0)
-                    try bus.readDma(u8, src)
-                else
-                    try bus.readDma(u16, src);
+                const value: u16 = if (fill) @truncate(fill_value) else try cpuSetReadHalf(bus, src);
                 try bus.write(u16, dst, value);
                 if (!fill) src +%= 2;
                 dst +%= 2;
             }
         }
         return cycles;
+    }
+
+    fn cpuSetReadHalf(bus: *Bus, src: u32) Error!u16 {
+        // An odd source reads its byte zero-extended.
+        return if (src & 1 != 0) try bus.readDma(u8, src) else bus.readDma(u16, src);
     }
 
     /// BIOS CpuFastSet: 32-bit copy of control[0..20] words, rounded up to
@@ -570,6 +573,8 @@ pub const Cpu = struct {
         const fill = control & (1 << 24) != 0;
         var src = self.regs[0];
         var dst = self.regs[1];
+        if (count == 0) return 0;
+        const fill_value = if (fill) try bus.readDma(u32, src) else 0;
         var cycles: u32 = 0;
         for (0..count) |i| {
             // The BIOS copies eight words per loop iteration: one
@@ -581,7 +586,7 @@ pub const Cpu = struct {
                 cycles += bus.waitstates.seq(src, true) + bus.waitstates.seq(dst, true);
             }
             cycles += 3;
-            const value: u32 = if (fill) src else try bus.readDma(u32, src);
+            const value: u32 = if (fill) fill_value else try bus.readDma(u32, src);
             try bus.write(u32, dst, value);
             if (!fill) src +%= 4;
             dst +%= 4;
@@ -2321,7 +2326,8 @@ test "CpuSet copies and fills, CpuFastSet rounds to eight words" {
     try std.testing.expectEqual(@as(u16, 0xbeef), try bus.read(u16, 0x0200_0010));
     try std.testing.expectEqual(@as(u16, 0xcafe), try bus.read(u16, 0x0200_0012));
 
-    cpu.regs[0] = 0x1234_5678;
+    try bus.write(u16, 0x0200_0004, 0x5678);
+    cpu.regs[0] = 0x0200_0004;
     cpu.regs[1] = 0x0200_0020;
     cpu.regs[2] = (1 << 24) | 1; // one halfword, fill
     _ = try cpu.biosCpuSet(&bus);
@@ -2351,6 +2357,14 @@ test "CpuSet copies and fills, CpuFastSet rounds to eight words" {
     _ = try cpu.biosCpuFastSet(&bus);
     try std.testing.expectEqual(@as(u32, 0x1111_2222), try bus.read(u32, 0x0200_0080));
     try std.testing.expectEqual(@as(u32, 0), try bus.read(u32, 0x0200_0084));
+
+    cpu.regs[0] = 0x0200_0040;
+    cpu.regs[1] = 0x0200_00a0;
+    cpu.regs[2] = (1 << 24) | 1;
+    _ = try cpu.biosCpuFastSet(&bus);
+    for (0..8) |i| {
+        try std.testing.expectEqual(@as(u32, 0x1111_2222), try bus.read(u32, 0x0200_00a0 + @as(u32, @intCast(i)) * 4));
+    }
 }
 
 test "IntrWait (0x04) waits for an acknowledged IRQ source" {
