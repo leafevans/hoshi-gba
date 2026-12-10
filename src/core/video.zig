@@ -231,6 +231,14 @@ pub const Video = struct {
         // the next tile fetch restores alignment with the scanline.
         const first_tile_offset = if (first_pixel == 0) 0 else (first_pixel + horizontal) & 7;
         const next_tile = first_pixel + 8 - first_tile_offset;
+        var fetcher = TextFetcher{
+            .bus = bus,
+            .char_base = char_base,
+            .screen_base = screen_base,
+            .blocks_per_row = blocks_per_row,
+            .sy = sy,
+            .eight_bpp = eight_bpp,
+        };
         for (layers, 0..) |*pair, x| {
             if (x >= end_pixel or masks[x] & (@as(u8, 1) << bg) == 0) continue;
             if (x < first_pixel) {
@@ -241,24 +249,7 @@ pub const Video = struct {
             const shifted_x = if (x < next_tile) x -| first_tile_offset else x;
             const sample_x = shifted_x - shifted_x % mosaic_size[0];
             const sx = (@as(u32, @intCast(sample_x)) + horizontal) % map_width;
-            const tile_x = sx & 0xff;
-            const tile_y = sy & 0xff;
-            const block = sx / 256 + (sy / 256) * blocks_per_row;
-            // Each map block is 32x32 tile entries of two bytes each.
-            const entry_offset = screen_base + block * 0x800 + (tile_y >> 3) * 64 + (tile_x >> 3) * 2;
-            const entry = readHalf(&bus.vram, entry_offset);
-            const tile: u32 = entry & 0x03ff;
-            const px: u32 = if (entry & 0x0400 != 0) 7 - (tile_x & 7) else tile_x & 7;
-            const py: u32 = if (entry & 0x0800 != 0) 7 - (tile_y & 7) else tile_y & 7;
-
-            const index: u16 = if (eight_bpp) blk: {
-                break :blk bus.vram[char_base + tile * 64 + py * 8 + px];
-            } else blk: {
-                const byte = bus.vram[char_base + tile * 32 + py * 4 + px / 2];
-                const nibble = if (px & 1 == 0) byte & 0x0f else byte >> 4;
-                if (nibble == 0) break :blk 0;
-                break :blk (@as(u16, entry >> 12) & 0x0f) * 16 + nibble;
-            };
+            const index = fetcher.pixel(sx);
             stale[x] = if (index == 0) 0xffff else paletteColor(bus, index);
             if (index == 0) continue;
             pair.insert(.{ .color = stale[x], .layer = bg, .order = bg_priority * 5 + 1 + bg });
@@ -298,8 +289,10 @@ const TextFetcher = struct {
             const base = self.char_base + tile * 32 + py * 4;
             for (0..4) |i| {
                 const byte = self.bus.vram[base + i];
-                self.row[i * 2] = bank + (byte & 0x0f);
-                self.row[i * 2 + 1] = bank + (byte >> 4);
+                const low = byte & 0x0f;
+                const high = byte >> 4;
+                self.row[i * 2] = if (low == 0) 0 else bank + low;
+                self.row[i * 2 + 1] = if (high == 0) 0 else bank + high;
             }
         }
         if (entry & 0x0400 != 0) std.mem.reverse(u16, &self.row);
@@ -1050,11 +1043,11 @@ test "serial text fetch matches per-pixel sampling" {
             const py: u32 = if (entry & 0x0800 != 0) 7 - (sy & 7) else sy & 7;
             const expected: u16 = if (eight_bpp)
                 bus.vram[0 + tile * 64 + py * 8 + px]
-            else
-                (@as(u16, entry >> 12) & 0x0f) * 16 + blk: {
-                    const byte = bus.vram[0 + tile * 32 + py * 4 + px / 2];
-                    break :blk if (px & 1 == 0) byte & 0x0f else byte >> 4;
-                };
+            else blk: {
+                const byte = bus.vram[tile * 32 + py * 4 + px / 2];
+                const nibble = if (px & 1 == 0) byte & 0x0f else byte >> 4;
+                break :blk if (nibble == 0) 0 else (entry >> 12) * 16 + nibble;
+            };
             try std.testing.expectEqual(expected, fetcher.pixel(sx));
         }
     }
