@@ -27,6 +27,7 @@ pub const Video = struct {
     window_y_active: [2]bool = @splat(false),
     window_y_initialized: bool = false,
     bg_enable_latch: [3]u16 = @splat(0),
+    line_start_dispcnt: u16 = 0x0080,
     /// Last rendered colour per background and column; the PPU reuses it when a
     /// background is re-enabled after the line already started.
     bg_row: [4][screen_width]u16 = @splat(@splat(0xffff)),
@@ -41,6 +42,8 @@ pub const Video = struct {
         if (!self.window_y_initialized and cycles != 0) {
             self.latchWindowY(bus, @intCast(self.cycle / cycles_per_line));
             self.bg_enable_latch = @splat(bus.dispcnt);
+            self.line_start_dispcnt = bus.dispcnt;
+            bus.display_event_count = 0;
             self.window_y_initialized = true;
         }
         while (remaining != 0) {
@@ -73,6 +76,8 @@ pub const Video = struct {
                 if (self.cycle == cycles_per_frame) {
                     self.cycle = 0;
                     self.frame_start += cycles_per_frame;
+                    self.line_start_dispcnt = bus.dispcnt;
+                    bus.display_event_count = 0;
                     wrapped = true;
                     for (&bus.affine_cursor, bus.affine_reference) |*cursor, reference| {
                         cursor[0] = @as(i28, @bitCast(@as(u28, @truncate(reference[0]))));
@@ -88,6 +93,8 @@ pub const Video = struct {
                     }
                 }
                 bus.vcount = @intCast(self.cycle / cycles_per_line);
+                self.line_start_dispcnt = bus.dispcnt;
+                bus.display_event_count = 0;
                 self.latchWindowY(bus, bus.vcount);
                 bus.setDisplayStatus(1, false);
                 bus.setDisplayStatus(0, bus.vcount >= screen_height and bus.vcount < lines_per_frame - 1);
@@ -166,15 +173,27 @@ pub const Video = struct {
         for (0..(if (mode1) @as(usize, 2) else 4)) |bg| {
             if (self.bg_enable_latch[0] & bus.dispcnt & (@as(u16, 0x0100) << @intCast(bg)) == 0) continue;
             const line_start = self.frame_start + line * cycles_per_line;
-            const enabled_at = bus.bg_enable_at[bg];
-            const first_pixel = if (enabled_at >= line_start and enabled_at < line_start + hblank_start)
-                @as(usize, @intCast((enabled_at - line_start -| pixel_output_start_cycle) / cycles_per_pixel))
-            else
-                0;
-            // A write inside a tile only takes effect from the tile's second
-            // pixel; the first two keep the previous line's output.
-            const prefix = if (first_pixel == 0) 0 else (first_pixel / 8) * 8 + 2;
-            renderBackground(bus, @intCast(bg), line, prefix, &self.bg_row[bg], &layers, &masks);
+            const bit: u16 = @as(u16, 0x0100) << @intCast(bg);
+            var enabled = self.line_start_dispcnt & bit != 0;
+            // A background enabled after the line started begins at the second
+            // pixel of the tile it lands in and keeps the earlier buffer.
+            var start: usize = if (enabled) 0 else screen_width;
+            var end_pixel: usize = screen_width;
+            for (bus.display_events[0..bus.display_event_count]) |event| {
+                const now_set = event.dispcnt & bit != 0;
+                const dot: usize = @intCast(event.at -| line_start);
+                const pixel = (dot -| pixel_output_start_cycle) / cycles_per_pixel;
+                if (now_set and !enabled) {
+                    enabled = true;
+                    start = if (pixel == 0) 0 else (pixel / 8) * 8 + 2;
+                    end_pixel = screen_width;
+                } else if (!now_set and enabled) {
+                    enabled = false;
+                    end_pixel = @min(end_pixel, pixel);
+                }
+            }
+            if (start >= end_pixel) continue;
+            renderBackground(bus, @intCast(bg), line, start, end_pixel, &self.bg_row[bg], &layers, &masks);
         }
         if (mode1 and self.bg_enable_latch[0] & bus.dispcnt & 0x0400 != 0) renderAffineBackground(bus, 0, line, &layers, &masks);
         if (bus.dispcnt & 0x1000 != 0) renderObjects(false, bus, &self.obj_scanline, line, &layers, &masks);
@@ -192,7 +211,7 @@ pub const Video = struct {
         composite(bus, pixels, layers, masks);
     }
 
-    fn renderBackground(bus: *const Bus, bg: u2, line: usize, first_pixel: usize, stale: *[screen_width]u16, layers: *[screen_width]PixelLayers, masks: *const [screen_width]u8) void {
+    fn renderBackground(bus: *const Bus, bg: u2, line: usize, first_pixel: usize, end_pixel: usize, stale: *[screen_width]u16, layers: *[screen_width]PixelLayers, masks: *const [screen_width]u8) void {
         const control = bus.bgcnt[bg];
         const bg_priority: u8 = @truncate(control & 3);
         const eight_bpp = control & 0x0080 != 0;
@@ -213,7 +232,7 @@ pub const Video = struct {
         const first_tile_offset = if (first_pixel == 0) 0 else (first_pixel + horizontal) & 7;
         const next_tile = first_pixel + 8 - first_tile_offset;
         for (layers, 0..) |*pair, x| {
-            if (masks[x] & (@as(u8, 1) << bg) == 0) continue;
+            if (x >= end_pixel or masks[x] & (@as(u8, 1) << bg) == 0) continue;
             if (x < first_pixel) {
                 if (stale[x] == 0xffff) continue;
                 pair.insert(.{ .color = stale[x], .layer = bg, .order = bg_priority * 5 + 1 + bg });
