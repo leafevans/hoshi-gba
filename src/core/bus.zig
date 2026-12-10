@@ -71,6 +71,18 @@ pub const Bus = struct {
     /// Last value the DMA engine drove onto the 16-bit bus; an unmapped DMA
     /// read repeats it, which is what the suite's open-bus cases expect.
     dma_bus: u32 = 0,
+    /// mGBA debug console: the guest enables it with 0xC0DE, writes text to
+    /// 0x04FFF600 and then a level word to 0x04FFF700. Hosts may install a
+    /// sink to receive the completed lines; tools use it to read test results.
+    debug_enabled: bool = false,
+    debug_text: [0x100]u8 = @splat(0),
+    debug_length: usize = 0,
+    debug_sink: ?*const fn (?*anyopaque, []const u8) void = null,
+    debug_context: ?*anyopaque = null,
+    /// Optional sink for every byte the guest writes to the save bus; tools use
+    /// it to capture the test suite's numeric result log without truncation.
+    save_sink: ?*const fn (?*anyopaque, u8) void = null,
+    save_context: ?*anyopaque = null,
     /// Cycles of the current instruction already charged to the timers before
     /// its execution began (the fetch phase). The frame loop advances the rest
     /// after the instruction retires, so intra-instruction reads see them.
@@ -95,6 +107,9 @@ pub const Bus = struct {
     }
 
     fn writeSaveByte(self: *Bus, offset: u32, byte: u8) void {
+        // The suite's result log is a text buffer in SRAM written byte by byte,
+        // so a host can reconstruct it even when the final image is truncated.
+        if (self.save_sink) |sink| sink(self.save_context, byte);
         switch (self.save.kind) {
             .sram => self.save.writeSram(offset, byte),
             .eeprom => {},
@@ -207,6 +222,28 @@ pub const Bus = struct {
         // Writes to the BIOS area and to the unmapped 0x0000_4000-0x01ff_ffff
         // range are ignored by hardware; the suite uses them to check that.
         if (aligned >> 24 <= 1) return;
+        // mGBA debug ports: string buffer, flags word, and the enable magic.
+        if (aligned >= 0x04ff_f600 and aligned <= 0x04ff_f6ff) {
+            const offset = aligned - 0x04ff_f600;
+            inline for (0..@sizeOf(T)) |i| {
+                if (offset + i < self.debug_text.len) self.debug_text[offset + i] = @truncate(@as(u32, value) >> @as(u5, @intCast(i * 8)));
+            }
+            return;
+        }
+        if (aligned == 0x04ff_f700) {
+            const flags: u32 = @as(u32, value);
+            if (self.debug_enabled and (flags & 0x100) != 0 and (flags & 0x7) <= 4) {
+                const level: u32 = flags & 0x7;
+                const length = std.mem.indexOfScalar(u8, self.debug_text[0..], 0) orelse self.debug_length;
+                if (self.debug_sink) |sink| sink(self.debug_context, self.debug_text[0..length]);
+                if (level == 0) self.debug_enabled = false;
+            }
+            return;
+        }
+        if (aligned == 0x04ff_f780) {
+            if (@as(u16, @truncate(value)) == 0xc0de) self.debug_enabled = true;
+            return;
+        }
         if (aligned >> 24 == 4) {
             if (sio_mod.isRegister(aligned)) {
                 self.writeSio(T, aligned, value);
@@ -477,8 +514,9 @@ pub const Bus = struct {
             0x0400_0208 => self.ime,
             0x0400_020a => 0,
             sound_mod.Sound.base...sound_mod.Sound.last => self.sound.readHalf(address, self.open_bus),
-            0x04ff_f780, 0x04ff_fa00...0x04ff_fa06 => 0, // Emulator debug ports absent.
+            0x04ff_fa00...0x04ff_fa06 => 0, // Debug ports absent.
             // These holes read as zero instead of open bus.
+            0x04ff_f780 => if (self.debug_enabled) 0x1dea else 0,
             0x0400_0206, 0x0400_0302 => 0,
             // Unimplemented I/O reads as open bus, like hardware.
             else => self.open_bus,
@@ -673,10 +711,26 @@ test "unimplemented I/O reads as open bus and ignores writes" {
     try std.testing.expectEqual(@as(u16, 0), try bus.read(u16, 0x0400_0084));
 }
 
-test "the debug handshake reports an absent port" {
-    var bus: Bus = .{ .rom = &.{} };
-    try bus.write(u16, 0x04ff_f780, 0xc0de);
+var debug_capture: [0x100]u8 = @splat(0);
+var debug_capture_length: usize = 0;
+
+fn captureDebug(_: ?*anyopaque, text: []const u8) void {
+    @memcpy(debug_capture[0..text.len], text);
+    debug_capture_length = text.len;
+}
+
+test "the debug console handshakes and delivers completed lines" {
+    var bus: Bus = .{ .rom = &.{}, .debug_sink = captureDebug };
     try std.testing.expectEqual(@as(u16, 0), try bus.read(u16, 0x04ff_f780));
+    try bus.write(u16, 0x04ff_f780, 0xc0de);
+    try std.testing.expectEqual(@as(u16, 0x1dea), try bus.read(u16, 0x04ff_f780));
+
+    const text = "PASS: sample line";
+    for (text, 0..) |character, i| {
+        try bus.write(u8, 0x04ff_f600 + @as(u32, @intCast(i)), character);
+    }
+    try bus.write(u16, 0x04ff_f700, 0x0103); // INFO, line complete
+    try std.testing.expectEqualStrings(text, debug_capture[0..debug_capture_length]);
 }
 
 test "IME supports the IRQ handler's word read" {

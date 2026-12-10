@@ -8,6 +8,28 @@
 const std = @import("std");
 const gba = @import("hoshi_gba");
 
+/// Completed mGBA debug-console lines, captured for test harnesses.
+var debug_buffer: [1 << 20]u8 = undefined;
+var debug_length: usize = 0;
+var save_log: [1 << 20]u8 = undefined;
+var save_log_length: usize = 0;
+
+fn saveSink(_: ?*anyopaque, byte: u8) void {
+    if (save_log_length == save_log.len) return;
+    save_log[save_log_length] = byte;
+    save_log_length += 1;
+}
+
+fn debugSink(_: ?*anyopaque, text: []const u8) void {
+    const room = debug_buffer.len - debug_length;
+    const count = @min(room, text.len);
+    @memcpy(debug_buffer[debug_length..][0..count], text[0..count]);
+    debug_length += count;
+    if (count < text.len or debug_length == debug_buffer.len) return;
+    debug_buffer[debug_length] = '\n';
+    debug_length += 1;
+}
+
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len == 1 or (args.len == 2 and std.mem.eql(u8, args[1], "--help"))) {
@@ -23,6 +45,23 @@ pub fn main(init: std.process.Init) !void {
         // --bios <image> <rom> <output> <key-mask>...
         if (args.len < 5) return error.InvalidArguments;
         return dumpFrame(init, args[3], args[4], args[5..], args[2]);
+    }
+    if (std.mem.eql(u8, args[1], "--sram-debug")) {
+        // --sram-debug <rom> <sram-out> <debug-log> <key-mask>...
+        if (args.len < 5) return error.InvalidArguments;
+        const emu = try loadRom(init, args[2], null);
+        emu.bus.debug_sink = debugSink;
+        emu.bus.save_sink = saveSink;
+        for (args[5..], 1..) |input, number| {
+            const keys = try std.fmt.parseInt(u10, input, 0);
+            try runFrame(emu, number, keys);
+        }
+        try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = args[3], .data = emu.saveBytes() });
+        try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = args[4], .data = debug_buffer[0..debug_length] });
+        var path_buffer: [1024]u8 = undefined;
+        const log_path = try std.fmt.bufPrint(&path_buffer, "{s}.log", .{args[4]});
+        try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = log_path, .data = save_log[0..save_log_length] });
+        return;
     }
     if (std.mem.eql(u8, args[1], "--sram")) {
         if (args.len < 4) return error.InvalidArguments;
