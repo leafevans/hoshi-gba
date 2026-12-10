@@ -39,8 +39,12 @@ How guest cycles are counted and where the model still misses.
 
 ## Gaps
 
-1. The calibration routine reads a few cycles short in every slot, which shifts
-   the delta of every test by the same amount.
+1. The calibration routine reads a few cycles short in every slot. Its expected
+   values are exactly the code region's non-sequential fetch (or one cycle under
+   the sequential fetch with prefetch), which means the fetch after the enabling
+   store refills the pipeline. Charging that refill globally regresses the suite
+   (866 failures instead of 441) because the instruction body costs are fitted to
+   sequential-fetch accounting; the fix rides with the phase split below.
 2. DMA transfers that touch ROM still miss their per-unit timing, and bursts
    that cross a memory region need their own accounting.
 3. Interrupts land on instruction boundaries rather than cycle by cycle, which
@@ -48,8 +52,9 @@ How guest cycles are counted and where the model still misses.
 
 ## Plan
 
-1. Fix the calibration baseline, then re-fit the BIOS service costs per slot.
-2. Give region-crossing bursts their own wait computation and finish the ROM
-   DMA timings.
+1. Split each instruction's cost into fetch and data phases, charge the refill
+   fetch after a data access, and re-fit the body costs on top of that.
+2. Re-fit the BIOS service costs per slot once the phase split lands, then give
+   region-crossing bursts their own wait computation.
 3. Gate every step on the calibrated fixtures (for example the 469-cycle DMA
    probe) and the timer sections, and keep the full-matrix score trending up.
