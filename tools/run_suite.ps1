@@ -29,7 +29,7 @@ if (-not (Test-Path $Rom))
 $totals = @(1552, 130, 2020, 936, 90, 140, 93, 72, 615, 1244, 90, 4, 12)
 
 # The menu needs a few idle frames, then one menu step per suite index, then
-# START to confirm; the remaining frames let the section run.
+# A to confirm; the remaining frames let the section run.
 $keys = New-Object System.Collections.Generic.List[string]
 for ($i = 0; $i -lt 20; $i++)
 { $keys.Add('0')

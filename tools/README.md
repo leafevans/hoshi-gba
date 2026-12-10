@@ -7,6 +7,7 @@ Development helpers only. Nothing here ships in the Android app or runs as part 
 | --- | --- |
 | `dump_frame.zig` | Headless ROM runner: frame export, save dumps, test-suite console/numeric logs, and PC/timer/timing traces. Built by `zig build frame-dump`. |
 | `compare_frames.ps1` | Windows: replays the same sequence through HoshiGBA and a libretro core, then diffs the frames pixel by pixel. Needs a locally built `mgba_libretro.dll`; the core is not committed. |
+| `run_baseline.py` | Verifies and replays the complete r94 regression baseline. |
 | `run_suite.ps1` | Boots one test-suite section and prints its pass/total score. |
 | `mgba_frame.c` | The libretro frontend that `compare_frames.ps1` builds. Loads a core, feeds key masks, writes one RGB555 frame. |
 
@@ -37,17 +38,28 @@ Modes, in the order the tool dispatches them:
 
 ## Suite baseline
 
-The ROM is not vendored. Build a pinned revision of the public
-[GBA test suite](https://github.com/mgba-emu/suite) with `make` in the
-`devkitpro/devkitarm` image. `run_suite.ps1` drives the menu and counts
-explicit results in the debug console. It rejects incomplete captures and
-leaves video unscored:
+Use Python 3.8+ and Zig 0.17.1. Download the official archive below and
+extract the ROM locally; the ROM and BIOS are not vendored. From the repository
+root on Windows (omit `.exe` on Linux):
 
 ```powershell
-zig build frame-dump
-.\tools\run_suite.ps1 -Suite 2 -Frames 400 -Rom path\to\suite.gba
-.\tools\run_suite.ps1 -Suite 4 -Frames 200 -Rom path\to\suite.gba
+zig build frame-dump -Doptimize=ReleaseFast
+python tools/run_baseline.py --rom path/to/suite.gba --core zig-out/bin/hoshi_dump_frame.exe --out .zig-cache/r94-check --revision $(git rev-parse HEAD)
 ```
+
+Use a new output directory for each run. Give dirty builds a distinct revision
+label. The report records the build label, core and ROM SHA-256, and built-in HLE
+BIOS mode. It lists new passes, regressions, and all remaining failures by case.
+Video is reported separately: the runner hides the viewer labels, compares RGB555
+pixels, and checks the guest-rendered Expected views against pinned frame hashes.
+Exit status: 0 for no new regressions, 1 for a regression, 2 for invalid inputs or
+an incomplete run. Existing failures do not fail the baseline gate.
+
+CI runs the bundled Zig and Flutter tests without downloading external ROMs.
+Use the baseline command above for the external suite, or
+`run_suite.ps1 -Suite 2 -Frames 400 -Rom path/to/suite.gba` for a single section.
+Build instructions for the self-authored probes are in the
+[fixture guide](../tests/fixtures/README.md).
 
 The baseline uses the [official r94 archive](https://s3.amazonaws.com/mgba/tests/suite-v0-r94.zip),
 source revision `e6942030d25ffe3ba76c72b73a86da073ec857cc`. The extracted ROM
@@ -72,5 +84,27 @@ counts are unaffected.
 Scores are read from the suite's full debug-console matrix, not the truncated
 32 KiB SRAM summary. See the [timing model](../docs/timing-model.md) for what
 the remaining gaps need.
+
+## Standalone GBA tests
+
+Use the pinned [jsmolka/gba-tests revision](https://github.com/jsmolka/gba-tests/tree/a7113b67e63f83a9b321696ddd7042ccfad6c881).
+The ROMs and glyph data stay in the external checkout. From the repository root:
+
+```powershell
+git clone https://github.com/jsmolka/gba-tests.git .zig-cache/jsmolka
+git -C .zig-cache/jsmolka checkout --detach a7113b67e63f83a9b321696ddd7042ccfad6c881
+zig build frame-dump -Doptimize=ReleaseFast
+python tools/run_jsmolka.py --suite .zig-cache/jsmolka --core zig-out/bin/hoshi_dump_frame.exe --out .zig-cache/jsmolka-check --revision $(git rev-parse HEAD)
+```
+
+Omit the executable suffix on Linux. The runner verifies all input hashes and
+captures one frame after 120 frames with built-in HLE. It recognizes complete
+pass and failure messages, and reports unreadable output as undetermined.
+Use a new output directory; it keeps the RGB555 captures and JSON report.
+Exit status 1 means at least one ROM did not pass; 2 means the run could not
+produce a complete report. These results are separate from the r94 score.
+
+Current HLE baseline: all eight ROMs pass (ARM, Thumb, memory, BIOS, SRAM,
+FLASH64, FLASH128, and no-save).
 
 See [Contributing](../CONTRIBUTING.md#tools) for tool formatting and lint checks.
