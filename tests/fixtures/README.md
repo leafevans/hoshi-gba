@@ -66,3 +66,34 @@ zig objcopy -O binary -j .text .zig-cache/timing_probe.o tests/fixtures/timing_p
 ```
 
 Expected ROM SHA-256: `07ff1bd878ac7a1b863c5e24afa46123cb347ff8185860c9caf76c4b7c61462b`. To reproduce the controls, build with `-DDMA_WORDS=16` or `-DDMA_WORDS=64` and `-DDMA_ENABLED=0` or `-DDMA_ENABLED=1`, using distinct output paths. For each emulator, subtract the second pixel of the disabled run from the second pixel of the enabled run at the same length. The full-frame comparison still reports differences from surrounding instruction timing; see the [timing model](<../../docs/timing-model.md>) for the measured values.
+
+## Text BG re-enable probe
+
+[bg_reenable.s](<bg_reenable.s>) tests four relative restart delays (32 through
+35 IWRAM NOPs after polling VCOUNT), each with zero or one fully disabled
+scanlines. Inspect the first pixels of rows 8, 24, 40, 56, 72, 88, 104, and
+120 after six frames. White is backdrop, red is a retained sample, and
+green is new tile data. Polling adds phase uncertainty; the NOP counts are
+not absolute MMIO write cycles. TM0 runs at /1. The first eight little-endian
+16-bit SRAM values record the interval between a timer read after the
+VCOUNT poll and a second read immediately after the DISPCNT write.
+
+```powershell
+zig cc -target arm-freestanding-eabi -mcpu=arm7tdmi -nostdlib '-Wl,-T,tests/fixtures/gba_rom.ld' tests/fixtures/bg_reenable.s -o .zig-cache/bg_reenable.elf
+zig objcopy -O binary -j .text .zig-cache/bg_reenable.elf .zig-cache/bg_reenable.gba
+./zig-out/bin/hoshi_dump_frame.exe .zig-cache/bg_reenable.gba .zig-cache/bg_reenable.rgb555 0 0 0 0 0 0
+./zig-out/bin/hoshi_dump_frame.exe --sram .zig-cache/bg_reenable.gba .zig-cache/bg_reenable.sav 0 0 0 0 0 0
+```
+
+The raw ROM has a zero-filled logo and needs a loader that accepts that
+format. The extracted ROM SHA-256 is
+`bc1474af5ce7b160b54d1044b57ddd53077c4b9d0f5dd23f0c808e49ddcc8d42`.
+
+HoshiGBA measures 44, 45, 46, and 47 cycles, each for both histories.
+All eight probe rows start with two red pixels followed by green, regardless of the number
+of fully disabled scanlines. In the one-disabled-line cases the preceding
+row is white, confirming that red is retained from an earlier visible row,
+not copied from the preceding composited row. This is an emulator
+observation, not a hardware result.
+
+The HoshiGBA instruction trace places the reopen stores at scanline cycles 50, 51, 52, 53, 54, 55, 56, 57, 58, 59 with no intervening disabled scanline, and 50, 51, 53, 54, 55, 56, 57, 58 with one. These are instruction-start timestamps, not MMIO bus phases. The two histories cover overlapping phases; the current renderer shows the same two-pixel prefix in both.
