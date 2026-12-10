@@ -44,6 +44,12 @@ misses.
 - Open bus follows the pipeline: unmapped reads repeat the second prefetched
   word, the BIOS window without an image repeats the service word, and the
   cartridge past the chip returns the Game Pak address pattern.
+- The display latches per scanline: vertical window comparators change state
+  only when `VCOUNT` matches, sprites use the attributes sampled at the
+  previous HBlank, and background enables are sampled at cycle 40. A
+  background enabled in the middle of a line starts its shifted output from
+  the second pixel of the tile it lands in and reuses the previous buffer for
+  those first two pixels.
 
 ## Gaps
 
@@ -52,3 +58,7 @@ misses.
 - **Misc edge:** five results differ on the official r94 ROM: the DMA
   prefetch break position and four HBlank measurements. The r94 SRAM log
   prints the expected value before the observed value despite its `Got` label.
+- **Video:** six of seven cases are pixel-exact. `Layer toggle 2` differs by
+  two pixels at the start of row 65; the fixture expects the backdrop there
+  while the previous line buffer holds a tile pixel, and no available trace
+  distinguishes the two rules.

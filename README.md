@@ -25,7 +25,7 @@ fixtures. Commercial ROM compatibility is not claimed.
 | Timer count-up | 691/936 |
 | Timer IRQ | **90/90** |
 | Shifter / Carry / Multiply long / SIO read | All pass |
-| Video | Visual comparison required |
+| Video | 6/7 pixel-exact |
 | Misc edge | 7/12 |
 | SIO timing | 4/4 |
 
