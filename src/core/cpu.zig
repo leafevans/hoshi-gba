@@ -331,7 +331,10 @@ pub const Cpu = struct {
         // counts the internal cycles plus the target region's first access.
         if (address >= bus_mod.rom_base) return wait;
         const raw = bus.waitstates.nonseq(address, wide) + @as(u32, if (write) 1 else 2);
-        _ = self.creditPrefetch(bus, @intCast(raw));
+        const saving = self.creditPrefetch(bus, @intCast(raw));
+        // The 16-bit fetch leaves one less cycle for the cartridge to cover a
+        // load in the slots that shorten the sequential time.
+        if (!write and saving > 0 and self.isThumb() and slowSequentialSlot(bus)) self.prefetch_credit -|= 1;
         return wait;
     }
 
@@ -373,6 +376,10 @@ pub const Cpu = struct {
         // A load pays one cycle for the non-sequential start; a store streams
         // immediately.
         if (!store) total += 1;
+        // A burst that reaches the cartridge keeps the bus busy, so the
+        // prefetcher cannot cover any of it.
+        if (address +% count * 4 > bus_mod.rom_base and address < bus_mod.rom_base) return total;
+        if (address >= bus_mod.rom_base) return total;
         // The stalled wait also covers each unit's internal cycle. In the slow
         // sequential slots the buffer saturates quickly: it covers the first
         // few sequential units and no more.
@@ -1205,6 +1212,17 @@ pub const Cpu = struct {
     /// service body (mode switch, register save/restore, return).
     const bios_service_overhead: u32 = 62;
 
+    /// In the slots that shorten the sequential time, the service's fetch and
+    /// return cost less than the fitted overhead assumes; the 16-bit Thumb fetch
+    /// saves more.
+    fn serviceSlotAdjustment(self: *Cpu, bus: *const Bus) u32 {
+        if (!slowSequentialSlot(bus)) return 0;
+        var skip: u32 = 3;
+        if (self.isThumb()) skip += 4;
+        if (bus.waitstates.raw & 0x04 != 0) skip += 2;
+        return skip;
+    }
+
     /// Complete a served SWI and charge the fixed BIOS epilogue cost.
     fn retire(self: *Cpu, insn_size: u32) u32 {
         return self.retireCycles(insn_size, 3);
@@ -1253,34 +1271,34 @@ pub const Cpu = struct {
                 self.regs[0] = @bitCast(result.quot);
                 self.regs[1] = @bitCast(result.rem);
                 self.regs[3] = result.magnitude;
-                return self.retireCycles(insn_size, result.cycles + bios_service_overhead);
+                return self.retireCycles(insn_size, result.cycles + bios_service_overhead -| self.serviceSlotAdjustment(bus));
             },
             0x08 => { // Sqrt
                 const result = bios_mod.sqrt(self.regs[0]);
                 self.regs[0] = result.value;
-                return self.retireCycles(insn_size, result.cycles + bios_service_overhead);
+                return self.retireCycles(insn_size, result.cycles + bios_service_overhead -| self.serviceSlotAdjustment(bus));
             },
             0x09 => { // ArcTan
                 const result = bios_mod.arcTan(@bitCast(self.regs[0]));
                 self.regs[0] = @as(u32, @bitCast(@as(i32, result.value)));
                 self.regs[1] = @bitCast(result.r1);
                 self.regs[3] = @bitCast(result.r3);
-                return self.retireCycles(insn_size, result.cycles + bios_service_overhead);
+                return self.retireCycles(insn_size, result.cycles + bios_service_overhead -| self.serviceSlotAdjustment(bus));
             },
             0x0a => { // ArcTan2
                 const result = bios_mod.arcTan2(@bitCast(self.regs[0]), @bitCast(self.regs[1]));
                 self.regs[0] = result.value;
                 if (result.r1) |intermediate| self.regs[1] = @bitCast(intermediate);
                 self.regs[3] = 0x170;
-                return self.retireCycles(insn_size, result.cycles + bios_service_overhead);
+                return self.retireCycles(insn_size, result.cycles + bios_service_overhead -| self.serviceSlotAdjustment(bus));
             },
             0x0b => { // CpuSet
                 const transfer = try self.biosCpuSet(bus);
-                return self.retireCycles(insn_size, transfer + 78);
+                return self.retireCycles(insn_size, (transfer + 78) -| self.serviceSlotAdjustment(bus));
             },
             0x0c => { // CpuFastSet
                 const transfer = try self.biosCpuFastSet(bus);
-                return self.retireCycles(insn_size, transfer + 78);
+                return self.retireCycles(insn_size, (transfer + 78) -| self.serviceSlotAdjustment(bus));
             },
             0x0d => { // GetBiosChecksum
                 self.regs[0] = 0xbaae_187f;
@@ -1504,10 +1522,11 @@ pub const Cpu = struct {
                 // The destination register is the multiplier operand.
                 const mul_internal = multiplyCycles(a, true);
                 _ = self.creditPrefetch(bus, @intCast(mul_internal));
-                // The 16-bit fetch leaves two fewer cycles for the cartridge to
+                // The 16-bit fetch leaves fewer cycles for the cartridge to
                 // prefetch during the multiply.
-                const extra: u32 = if (bus.waitstates.prefetch and mul_internal > 2) mul_internal - 2 else 0;
-                cycles = 1 + mul_internal + extra;
+                const extra: u32 = if (bus.waitstates.prefetch and mul_internal > 1) mul_internal - 1 else 0;
+                const shrink: u32 = if (slowSequentialSlot(bus) and mul_internal == 1) 1 else 0;
+                cycles = (1 + mul_internal + extra) -| shrink;
                 self.next_fetch_nonseq = true;
             },
             14 => {
