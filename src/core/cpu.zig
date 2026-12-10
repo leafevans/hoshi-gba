@@ -89,12 +89,25 @@ pub const Cpu = struct {
     /// Cycles the prefetcher covered during this instruction; subtracted from
     /// the instruction's total so a stall can also make an access cheaper.
     prefetch_credit: u32 = 0,
+    /// The current instruction performs a load (set by its data access).
+    current_load: bool = false,
+    /// That load targeted the cartridge.
+    current_load_rom: bool = false,
+    /// The previous instruction performed a load from non-cartridge memory.
+    previous_internal_load: bool = false,
+    /// One cycle the next non-sequential fetch does not pay.
+    next_fetch_discount: u32 = 0,
+    /// A store follows a branch that refilled the pipeline.
+    store_after_branch: bool = false,
 
     /// PC value the pipeline exposes while the instruction executes (current
     /// instruction plus the pipeline offset); the prefetcher tracks it.
     pipeline_pc: u32 = 0,
     /// Number of instructions to print timing details for (0 = off).
     trace_steps: u32 = 0,
+    /// When set, only instructions in [trace_lo, trace_hi) are traced.
+    trace_lo: u32 = 0,
+    trace_hi: u32 = 0,
 
     const flag_n: u32 = 1 << 31;
     const flag_z: u32 = 1 << 30;
@@ -247,6 +260,9 @@ pub const Cpu = struct {
         self.instruction = null;
         self.step_was_busy = false;
         self.fetch_addr = pc;
+        self.previous_internal_load = self.current_load and !self.current_load_rom;
+        self.current_load = false;
+        self.current_load_rom = false;
         bus.code_addr = pc;
         bus.code_thumb = self.isThumb();
         if (self.isThumb()) {
@@ -256,7 +272,10 @@ pub const Cpu = struct {
             // The pipeline holds the instruction two slots ahead, which is what
             // read-only I/O reports as open bus.
             bus.open_bus = bus.read(u16, pc +% prefetch_thumb_bytes) catch bus.open_bus;
-            const fetch = self.fetchWait(bus, pc, false);
+            var fetch = self.fetchWait(bus, pc, false);
+            // After an internal load, the prefetch buffer serves the next ALU
+            // instruction in the slow slots, so its fetch costs one cycle less.
+            if (self.previous_internal_load and slowSequentialSlot(bus) and !thumbUsesMemory(half)) fetch -|= 1;
             bus.timer_phase = fetch;
             const cycles = try thumb_table[half >> 6](self, bus, half);
             return self.finish(pc, half, fetch, cycles);
@@ -281,7 +300,7 @@ pub const Cpu = struct {
         const credit = self.prefetch_credit;
         self.prefetch_credit = 0;
         const total = (cycles + fetch) -| credit;
-        if (self.trace_steps > 0) {
+        if (self.trace_steps > 0 and (self.trace_lo == 0 or (pc >= self.trace_lo and pc < self.trace_hi))) {
             self.trace_steps -= 1;
             std.debug.print("T pc={x:0>8} op={x:0>8} fetch={d} body={d} credit={d} total={d}\n", .{ pc, opcode, fetch, cycles, credit, total });
         }
@@ -291,7 +310,9 @@ pub const Cpu = struct {
     fn fetchWait(self: *Cpu, bus: *Bus, pc: u32, wide: bool) u32 {
         if (self.next_fetch_nonseq) {
             self.next_fetch_nonseq = false;
-            return bus.waitstates.nonseq(pc, wide);
+            const discount = self.next_fetch_discount;
+            self.next_fetch_discount = 0;
+            return bus.waitstates.nonseq(pc, wide) -| discount;
         }
         return bus.waitstates.seq(pc, wide);
     }
@@ -330,7 +351,19 @@ pub const Cpu = struct {
         // A cartridge access keeps the bus busy, so it does not benefit from
         // the cartridge's own prefetching; other targets do. The stalled wait
         // counts the internal cycles plus the target region's first access.
-        if (address >= bus_mod.rom_base) return wait;
+        if (!write) {
+            self.current_load = true;
+            self.current_load_rom = address >= bus_mod.rom_base;
+        } else if (self.store_after_branch and self.isThumb() and slowSequentialSlot(bus)) {
+            self.prefetch_credit +|= 1;
+        }
+        self.store_after_branch = false;
+        if (address >= bus_mod.rom_base) {
+            // A ROM load straight after an internal load pays one more cycle in
+            // the 16-bit slow-prefetch slots.
+            if (!write and self.isThumb() and self.previous_internal_load and slowSequentialSlot(bus)) return wait + 1;
+            return wait;
+        }
         const raw = bus.waitstates.nonseq(address, wide) + @as(u32, if (write) 1 else 2);
         const saving = self.creditPrefetch(bus, @intCast(raw));
         // The 16-bit fetch leaves one less cycle for the cartridge to cover a
@@ -345,12 +378,23 @@ pub const Cpu = struct {
         return bus.waitstates.prefetch and (bus.waitstates.raw & 0x10) != 0;
     }
 
+    /// Thumb instructions that perform a data access (load literal, load/store
+    /// register or immediate, SP-relative, multiple).
+    fn thumbUsesMemory(op: u16) bool {
+        if (op >> 12 == 4) return op & 0x0800 != 0; // load literal
+        return switch (op >> 12) {
+            0x5, 0x6, 0x7, 0x8, 0x9, 0xc => true,
+            else => false,
+        };
+    }
+
     fn isCartridgeRom(address: u32) bool {
         return address >> 24 >= 0x08 and address >> 24 <= 0x0d;
     }
 
     /// Refill cost of a branch to `target`.
-    fn branchWait(_: *Cpu, bus: *Bus, target: u32, wide: bool) u32 {
+    fn branchWait(self: *Cpu, bus: *Bus, target: u32, wide: bool) u32 {
+        self.store_after_branch = true;
         return bus.waitstates.branch(target, wide);
     }
 
@@ -378,8 +422,23 @@ pub const Cpu = struct {
         // immediately.
         if (!store) total += 1;
         // A burst that reaches the cartridge keeps the bus busy, so the
-        // prefetcher cannot cover any of it.
-        if (address +% count * 4 > bus_mod.rom_base and address < bus_mod.rom_base) return total;
+        // prefetcher cannot cover any of it. The boundary adds one cycle in the
+        // slot that matches the number of units left in the previous region.
+        const end = address +% count * 4;
+        if (address < bus_mod.rom_base and end == bus_mod.rom_base and self.isThumb()) {
+            if (bus.waitstates.prefetch) {
+                self.prefetch_credit +|= if (bus.waitstates.raw & 0x04 != 0) 3 else 4;
+            }
+            return total;
+        }
+        if (address < bus_mod.rom_base and end > bus_mod.rom_base) {
+            if (bus.waitstates.prefetch and end > bus_mod.rom_base + 4) {
+                const odd = ((bus_mod.rom_base - address) >> 2 & 1) == 1;
+                const slow = (bus.waitstates.raw & 0x10) != 0;
+                if (odd == slow) total += 1;
+            }
+            return total;
+        }
         if (address >= bus_mod.rom_base) return total;
         // The stalled wait also covers each unit's internal cycle. In the slow
         // sequential slots the buffer saturates quickly: it covers the first
@@ -1554,6 +1613,7 @@ pub const Cpu = struct {
                     }
                 }
                 const shrink: u32 = if (slowSequentialSlot(bus) and mul_internal == 1) 2 else 0;
+                if (slowSequentialSlot(bus) and mul_internal == 1 and bus.waitstates.raw & 0x04 == 0) self.next_fetch_discount = 1;
                 cycles = (1 + mul_internal + extra) -| shrink;
                 self.next_fetch_nonseq = true;
             },

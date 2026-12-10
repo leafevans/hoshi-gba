@@ -113,6 +113,15 @@ pub fn main(init: std.process.Init) !void {
         try runKeyed(emu, args[3..]);
         return;
     }
+    if (is(args[1], "--trace-range")) {
+        if (args.len < 6) return error.InvalidArguments;
+        const emu = try loadRom(init, args[4], null);
+        emu.cpu.trace_steps = 1_000_000_000;
+        emu.cpu.trace_lo = try std.fmt.parseInt(u32, args[2], 0);
+        emu.cpu.trace_hi = try std.fmt.parseInt(u32, args[3], 0);
+        try runKeyed(emu, args[5..]);
+        return;
+    }
     if (is(args[1], "--trace-timing")) {
         if (args.len < 4) return error.InvalidArguments;
         const emu = try loadRom(init, args[3], null);
