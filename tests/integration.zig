@@ -176,7 +176,7 @@ test "Immediately following CPU read includes the DMA3 RAM stall in TM0" {
     try emu.runToVBlank();
     // 19 surrounding instruction cycles (ROM fetch waits included), 2 setup
     // cycles, and 7 cycles per word. This matches mGBA's measured 469.
-    try std.testing.expectEqual(@as(u16, 19 + 2 + 64 * 7), emu.framebuffer()[1]);
+    try std.testing.expectEqual(@as(u16, 19 + 2 + 64 * 7), try emu.bus.read(u16, 0x0600_0002));
 }
 
 test "Timer ROM observes overflow IF, acknowledges IRQ, and resumes mainline" {

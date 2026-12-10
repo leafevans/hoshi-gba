@@ -15,35 +15,64 @@ pub const cycles_per_line = 1232;
 /// Drawing lasts 1008 cycles (240 pixels plus the PPU's pipeline delay), then
 /// HBlank holds the remaining 224 cycles of the 1232-cycle line.
 pub const hblank_start = 1008;
+const bg_enable_latch_cycle = 40;
+const pixel_output_start_cycle = 46;
+const cycles_per_pixel = 4;
 pub const lines_per_frame = 228;
 pub const cycles_per_frame = cycles_per_line * lines_per_frame;
 
 pub const Video = struct {
     cycle: u32 = 0,
+    frame_start: u64 = 0,
+    window_y_active: [2]bool = @splat(false),
+    window_y_initialized: bool = false,
+    bg_enable_latch: [3]u16 = @splat(0),
+    /// Last rendered colour per background and column; the PPU reuses it when a
+    /// background is re-enabled after the line already started.
+    bg_row: [4][screen_width]u16 = @splat(@splat(0xffff)),
+    obj_scanline: [0x400]u8 = @splat(0),
+    obj_scanline_valid: bool = false,
     frame: Frame = @splat(0),
 
     /// Advance guest time and report when the next frame begins.
     pub fn advance(self: *Video, bus: *Bus, cycles: u32) bool {
         var remaining = cycles;
         var wrapped = false;
+        if (!self.window_y_initialized and cycles != 0) {
+            self.latchWindowY(bus, @intCast(self.cycle / cycles_per_line));
+            self.bg_enable_latch = @splat(bus.dispcnt);
+            self.window_y_initialized = true;
+        }
         while (remaining != 0) {
             const line_cycle = self.cycle % cycles_per_line;
-            const boundary: u32 = if (line_cycle < hblank_start) hblank_start else cycles_per_line;
+            const boundary: u32 = if (line_cycle < bg_enable_latch_cycle)
+                bg_enable_latch_cycle
+            else if (line_cycle < hblank_start)
+                hblank_start
+            else
+                cycles_per_line;
             const elapsed = @min(remaining, boundary - line_cycle);
             self.cycle += elapsed;
             remaining -= elapsed;
             if (line_cycle + elapsed != boundary) break;
 
-            if (boundary == hblank_start) {
+            if (boundary == bg_enable_latch_cycle) {
+                self.bg_enable_latch = .{ self.bg_enable_latch[1], self.bg_enable_latch[2], bus.dispcnt };
+            } else if (boundary == hblank_start) {
                 bus.setDisplayStatus(1, true);
                 const line = self.cycle / cycles_per_line;
                 if (line < screen_height) {
                     self.renderLine(bus, line);
                     bus.dma.triggerTiming(2);
                 }
+                if (line + 1 < screen_height or line == lines_per_frame - 1) {
+                    self.obj_scanline = bus.oam;
+                    self.obj_scanline_valid = true;
+                }
             } else {
                 if (self.cycle == cycles_per_frame) {
                     self.cycle = 0;
+                    self.frame_start += cycles_per_frame;
                     wrapped = true;
                     for (&bus.affine_cursor, bus.affine_reference) |*cursor, reference| {
                         cursor[0] = @as(i28, @bitCast(@as(u28, @truncate(reference[0]))));
@@ -59,6 +88,7 @@ pub const Video = struct {
                     }
                 }
                 bus.vcount = @intCast(self.cycle / cycles_per_line);
+                self.latchWindowY(bus, bus.vcount);
                 bus.setDisplayStatus(1, false);
                 bus.setDisplayStatus(0, bus.vcount >= screen_height and bus.vcount < lines_per_frame - 1);
                 bus.updateVcountMatch();
@@ -68,7 +98,17 @@ pub const Video = struct {
         return wrapped;
     }
 
+    /// A vertical comparator changes state only on a matching scanline.
+    /// An end past the last line is never seen, even across a frame wrap.
+    fn latchWindowY(self: *Video, bus: *const Bus, line: u16) void {
+        for (&self.window_y_active, bus.window_bounds[2..]) |*active, bounds| {
+            if (line == bounds >> 8) active.* = true;
+            if (line == bounds & 0xff) active.* = false;
+        }
+    }
+
     fn renderLine(self: *Video, bus: *const Bus, line: usize) void {
+        if (!self.obj_scanline_valid) self.obj_scanline = bus.oam;
         const start = line * screen_width;
         const pixels = self.frame[start..][0..screen_width];
         if (bus.dispcnt & 0x80 != 0) {
@@ -87,12 +127,11 @@ pub const Video = struct {
     /// apply on top of it like any other layer. BG2CNT still selects its
     /// priority, but its tile and map fields are unused.
     fn renderBitmap(self: *Video, bus: *const Bus, line: usize, pixels: []u16) void {
-        _ = self;
         var layers: [screen_width]PixelLayers = @splat(.{ .top = backdropLayer(bus) });
         var masks: [screen_width]u8 = @splat(0x3f);
-        applyWindows(bus, line, &layers, &masks);
+        applyWindows(bus, &self.obj_scanline, line, self.window_y_active, &layers, &masks);
         const mode = bus.dispcnt & 7;
-        if (bus.dispcnt & 0x0400 != 0 and (mode != 5 or line < 128)) {
+        if (self.bg_enable_latch[0] & bus.dispcnt & 0x0400 != 0 and (mode != 5 or line < 128)) {
             const control = bus.bgcnt[2];
             const order: u8 = @as(u8, @truncate(control & 3)) * 5 + 1 + 2;
             const page: usize = if (bus.dispcnt & 0x0010 != 0) 0xa000 else 0;
@@ -114,39 +153,46 @@ pub const Video = struct {
                 pair.insert(.{ .color = color, .layer = 2, .order = order });
             }
         }
-        if (bus.dispcnt & 0x1000 != 0) renderObjects(false, bus, line, &layers, &masks);
+        if (bus.dispcnt & 0x1000 != 0) renderObjects(false, bus, &self.obj_scanline, line, &layers, &masks);
         composite(bus, pixels, layers, masks);
     }
 
     /// Mode 0/1: text backgrounds plus, in mode 1, the affine BG2.
     fn renderText(self: *Video, bus: *const Bus, line: usize, pixels: []u16) void {
-        _ = self;
         var layers: [screen_width]PixelLayers = @splat(.{ .top = backdropLayer(bus) });
         var masks: [screen_width]u8 = @splat(0x3f);
-        applyWindows(bus, line, &layers, &masks);
+        applyWindows(bus, &self.obj_scanline, line, self.window_y_active, &layers, &masks);
         const mode1 = bus.dispcnt & 7 == 1;
         for (0..(if (mode1) @as(usize, 2) else 4)) |bg| {
-            if (bus.dispcnt & (@as(u16, 0x0100) << @intCast(bg)) == 0) continue;
-            renderBackground(bus, @intCast(bg), line, &layers, &masks);
+            if (self.bg_enable_latch[0] & bus.dispcnt & (@as(u16, 0x0100) << @intCast(bg)) == 0) continue;
+            const line_start = self.frame_start + line * cycles_per_line;
+            const enabled_at = bus.bg_enable_at[bg];
+            const first_pixel = if (enabled_at >= line_start and enabled_at < line_start + hblank_start)
+                @as(usize, @intCast((enabled_at - line_start -| pixel_output_start_cycle) / cycles_per_pixel))
+            else
+                0;
+            // A write inside a tile only takes effect from the tile's second
+            // pixel; the first two keep the previous line's output.
+            const prefix = if (first_pixel == 0) 0 else (first_pixel / 8) * 8 + 2;
+            renderBackground(bus, @intCast(bg), line, prefix, &self.bg_row[bg], &layers, &masks);
         }
-        if (mode1 and bus.dispcnt & 0x0400 != 0) renderAffineBackground(bus, 0, line, &layers, &masks);
-        if (bus.dispcnt & 0x1000 != 0) renderObjects(false, bus, line, &layers, &masks);
+        if (mode1 and self.bg_enable_latch[0] & bus.dispcnt & 0x0400 != 0) renderAffineBackground(bus, 0, line, &layers, &masks);
+        if (bus.dispcnt & 0x1000 != 0) renderObjects(false, bus, &self.obj_scanline, line, &layers, &masks);
         composite(bus, pixels, layers, masks);
     }
 
     /// Mode 2: affine BG2 and BG3, no text backgrounds.
     fn renderAffine(self: *Video, bus: *const Bus, line: usize, pixels: []u16) void {
-        _ = self;
         var layers: [screen_width]PixelLayers = @splat(.{ .top = backdropLayer(bus) });
         var masks: [screen_width]u8 = @splat(0x3f);
-        applyWindows(bus, line, &layers, &masks);
-        if (bus.dispcnt & 0x0400 != 0) renderAffineBackground(bus, 0, line, &layers, &masks);
-        if (bus.dispcnt & 0x0800 != 0) renderAffineBackground(bus, 1, line, &layers, &masks);
-        if (bus.dispcnt & 0x1000 != 0) renderObjects(false, bus, line, &layers, &masks);
+        applyWindows(bus, &self.obj_scanline, line, self.window_y_active, &layers, &masks);
+        if (self.bg_enable_latch[0] & bus.dispcnt & 0x0400 != 0) renderAffineBackground(bus, 0, line, &layers, &masks);
+        if (self.bg_enable_latch[0] & bus.dispcnt & 0x0800 != 0) renderAffineBackground(bus, 1, line, &layers, &masks);
+        if (bus.dispcnt & 0x1000 != 0) renderObjects(false, bus, &self.obj_scanline, line, &layers, &masks);
         composite(bus, pixels, layers, masks);
     }
 
-    fn renderBackground(bus: *const Bus, bg: u2, line: usize, layers: *[screen_width]PixelLayers, masks: *const [screen_width]u8) void {
+    fn renderBackground(bus: *const Bus, bg: u2, line: usize, first_pixel: usize, stale: *[screen_width]u16, layers: *[screen_width]PixelLayers, masks: *const [screen_width]u8) void {
         const control = bus.bgcnt[bg];
         const bg_priority: u8 = @truncate(control & 3);
         const eight_bpp = control & 0x0080 != 0;
@@ -162,9 +208,19 @@ pub const Video = struct {
         const sample_line = line - line % mosaic_size[1];
         const sy = (@as(u32, @intCast(sample_line)) + vertical) % map_height;
 
+        // The text shifter starts moving when the layer becomes visible;
+        // the next tile fetch restores alignment with the scanline.
+        const first_tile_offset = if (first_pixel == 0) 0 else (first_pixel + horizontal) & 7;
+        const next_tile = first_pixel + 8 - first_tile_offset;
         for (layers, 0..) |*pair, x| {
             if (masks[x] & (@as(u8, 1) << bg) == 0) continue;
-            const sample_x = x - x % mosaic_size[0];
+            if (x < first_pixel) {
+                if (stale[x] == 0xffff) continue;
+                pair.insert(.{ .color = stale[x], .layer = bg, .order = bg_priority * 5 + 1 + bg });
+                continue;
+            }
+            const shifted_x = if (x < next_tile) x -| first_tile_offset else x;
+            const sample_x = shifted_x - shifted_x % mosaic_size[0];
             const sx = (@as(u32, @intCast(sample_x)) + horizontal) % map_width;
             const tile_x = sx & 0xff;
             const tile_y = sy & 0xff;
@@ -181,11 +237,12 @@ pub const Video = struct {
             } else blk: {
                 const byte = bus.vram[char_base + tile * 32 + py * 4 + px / 2];
                 const nibble = if (px & 1 == 0) byte & 0x0f else byte >> 4;
-                if (nibble == 0) continue;
+                if (nibble == 0) break :blk 0;
                 break :blk (@as(u16, entry >> 12) & 0x0f) * 16 + nibble;
             };
+            stale[x] = if (index == 0) 0xffff else paletteColor(bus, index);
             if (index == 0) continue;
-            pair.insert(.{ .color = paletteColor(bus, index), .layer = bg, .order = bg_priority * 5 + 1 + bg });
+            pair.insert(.{ .color = stale[x], .layer = bg, .order = bg_priority * 5 + 1 + bg });
         }
     }
 };
@@ -201,16 +258,16 @@ fn composite(bus: *const Bus, pixels: []u16, layers: [screen_width]PixelLayers, 
 
 /// Window masks start from WINOUT and let the higher-priority windows override
 /// the lower ones. Inactive windows leave 0x3F, which enables every layer.
-fn applyWindows(bus: *const Bus, line: usize, layers: *[screen_width]PixelLayers, masks: *[screen_width]u8) void {
+fn applyWindows(bus: *const Bus, oam: *const [0x400]u8, line: usize, window_y_active: [2]bool, layers: *[screen_width]PixelLayers, masks: *[screen_width]u8) void {
     if (bus.dispcnt & 0xe000 == 0) return;
     @memset(masks, @truncate(bus.window_out));
     // Window-mode sprites come from the same sprite pass as visible sprites, so
     // the OBJ layer must be displayed for the window to be cut (DISPCNT bit 12).
-    if (bus.dispcnt & 0x9000 == 0x9000) renderObjects(true, bus, line, layers, masks);
+    if (bus.dispcnt & 0x9000 == 0x9000) renderObjects(true, bus, oam, line, layers, masks);
     for ([_]u1{ 1, 0 }) |window| {
         const shift: u4 = @as(u4, window) * 8;
         if (bus.dispcnt & (@as(u16, 0x2000) << window) == 0 or
-            !inWindowRange(line, bus.window_bounds[2 + @as(usize, window)])) continue;
+            !window_y_active[window]) continue;
         for (masks, 0..) |*mask, x| {
             if (inWindowRange(x, bus.window_bounds[window])) mask.* = @truncate(bus.window_in >> shift);
         }
@@ -277,7 +334,7 @@ fn renderAffineBackground(bus: *const Bus, bg: u1, line: usize, layers: *[screen
     }
 }
 
-fn renderObjects(comptime window_pass: bool, bus: *const Bus, line: usize, layers: *[screen_width]PixelLayers, masks: *[screen_width]u8) void {
+fn renderObjects(comptime window_pass: bool, bus: *const Bus, oam: *const [0x400]u8, line: usize, layers: *[screen_width]PixelLayers, masks: *[screen_width]u8) void {
     const dimensions = [3][4][2]u32{
         .{ .{ 8, 8 }, .{ 16, 16 }, .{ 32, 32 }, .{ 64, 64 } },
         .{ .{ 16, 8 }, .{ 32, 8 }, .{ 32, 16 }, .{ 64, 32 } },
@@ -288,22 +345,22 @@ fn renderObjects(comptime window_pass: bool, bus: *const Bus, line: usize, layer
     const linear = bus.dispcnt & 0x0040 != 0;
     for (0..128) |slot| {
         const offset: u32 = @intCast(slot * 8);
-        const attr0 = readHalf(&bus.oam, offset);
+        const attr0 = readHalf(oam, offset);
         const affine = attr0 & 0x0100 != 0;
         const object_mode = (attr0 >> 10) & 3;
         if ((if (window_pass) object_mode != 2 else object_mode >= 2) or
             (!affine and attr0 & 0x0200 != 0)) continue;
         const shape = attr0 >> 14;
         if (shape == 3) continue;
-        const attr1 = readHalf(&bus.oam, offset + 2);
+        const attr1 = readHalf(oam, offset + 2);
         const width, const height = dimensions[shape][attr1 >> 14];
         const double = affine and attr0 & 0x0200 != 0;
         const area_width = if (double) width * 2 else width;
         const area_height = if (double) height * 2 else height;
         const y: u8 = @as(u8, @intCast(line)) -% @as(u8, @truncate(attr0));
         if (y >= area_height) continue;
-        const matrix = if (affine) readObjMatrix(bus, @truncate(attr1 >> 9)) else null;
-        const attr2 = readHalf(&bus.oam, offset + 4);
+        const matrix = if (affine) readObjMatrix(oam, @truncate(attr1 >> 9)) else null;
+        const attr2 = readHalf(oam, offset + 4);
         // In bitmap modes the first 512 OBJ tiles overlap the bitmap VRAM, so
         // sprites that use them are not drawn.
         const mode = bus.dispcnt & 7;
@@ -439,11 +496,11 @@ fn alphaBlend(top: u16, bottom: u16, eva: u16, evb: u16) u16 {
     return result;
 }
 
-fn readObjMatrix(bus: *const Bus, index: u5) [4]i32 {
+fn readObjMatrix(oam: *const [0x400]u8, index: u5) [4]i32 {
     const base = @as(u32, index) * 32 + 6;
     var matrix: [4]i32 = undefined;
     for (&matrix, 0..) |*value, i| {
-        value.* = @as(i16, @bitCast(readHalf(&bus.oam, base + @as(u32, @intCast(i)) * 8)));
+        value.* = @as(i16, @bitCast(readHalf(oam, base + @as(u32, @intCast(i)) * 8)));
     }
     return matrix;
 }
@@ -890,8 +947,45 @@ test "Mode 0 rectangular windows override OBJ coverage and wrap across zero" {
     try bus.write(u16, 0x0400_0040, 0xee02); // x=[238,240) or [0,2).
     try bus.write(u16, 0x0400_0044, 0xe003); // y wraps from VBlank into [0,3).
     _ = video.advance(&bus, cycles_per_line);
+    try std.testing.expect(!video.window_y_active[0]);
+    _ = video.advance(&bus, cycles_per_frame);
     try std.testing.expectEqualSlices(u16, &.{ 0x7c00, 0x7c00, 0x001f }, video.frame[2 * screen_width ..][0..3]);
     try std.testing.expectEqualSlices(u16, &.{ 0x03e0, 0x7c00, 0x7c00 }, video.frame[3 * screen_width - 3 ..][0..3]);
+}
+
+test "late text BG re-enable delays the first tile without shifting the next" {
+    var bus: Bus = .{ .rom = &.{}, .dispcnt = 0x0100 };
+    var video: Video = .{};
+    try bus.write(u16, 0x0400_0008, 0x0100);
+    try bus.write(u32, 0x0600_0000, 0x8765_4321);
+    for (1..9) |i| {
+        try bus.write(u16, 0x0500_0000 + @as(u32, @intCast(i * 2)), @intCast(i));
+    }
+    _ = video.advance(&bus, bg_enable_latch_cycle);
+    bus.now = bg_enable_latch_cycle;
+    try bus.write(u16, 0x0400_0000, 0);
+    const on_cycle = pixel_output_start_cycle + 2 * cycles_per_pixel;
+    _ = video.advance(&bus, on_cycle - bg_enable_latch_cycle);
+    bus.now = on_cycle;
+    try bus.write(u16, 0x0400_0000, 0x0100);
+    _ = video.advance(&bus, hblank_start - on_cycle);
+    try std.testing.expectEqualSlices(u16, &.{ 0, 0, 1, 2, 3, 4, 5, 6, 1, 2 }, video.frame[0..10]);
+}
+
+test "vertical window ends only when VCOUNT reaches the end" {
+    var bus: Bus = .{ .rom = &.{} };
+    var video: Video = .{};
+    try bus.write(u32, 0x0400_0044, 0x50e4_50e3); // Same start, ends 227 and 228.
+    _ = video.advance(&bus, 80 * cycles_per_line);
+    try std.testing.expectEqual([2]bool{ true, true }, video.window_y_active);
+    _ = video.advance(&bus, (lines_per_frame - 80) * cycles_per_line);
+    try std.testing.expectEqual(@as(u16, 0), bus.vcount);
+    try std.testing.expectEqual([2]bool{ false, true }, video.window_y_active);
+
+    // Bounds written after line zero began do not re-run its comparator.
+    try bus.write(u16, 0x0400_0046, 0x5000);
+    _ = video.advance(&bus, hblank_start);
+    try std.testing.expect(video.window_y_active[1]);
 }
 
 test "Mode 0 normal OBJ alpha requires window permission and first-target selection" {
@@ -1023,12 +1117,17 @@ test "Mode 1 orders text BG and OBJ against affine BG2" {
     _ = video.advance(&bus, hblank_start);
     try std.testing.expectEqualSlices(u16, &.{ 0x03e0, 0x001f }, video.frame[0..2]);
     try bus.write(u16, 0x0400_000c, 0x0100);
-    try bus.write(u16, 0x0600_0048, 0x0202);
-    try bus.write(u16, 0x0600_0004, 0x0001);
-    try bus.write(u16, 0x0601_0004, 0x0010);
+    for (1..3) |row| {
+        const delta: u32 = @intCast(row * 4);
+        try bus.write(u16, 0x0600_0040 + 2 * delta, 0x0202);
+        try bus.write(u16, 0x0600_0000 + delta, 0x0001);
+        try bus.write(u16, 0x0601_0000 + delta, 0x0010);
+    }
     try bus.write(u16, 0x0700_0004, 0x0400);
     _ = video.advance(&bus, cycles_per_line);
-    try std.testing.expectEqualSlices(u16, &.{ 0x7c00, 0x7c00 }, video.frame[screen_width..][0..2]);
+    try std.testing.expectEqualSlices(u16, &.{ 0x7c00, 0x001f }, video.frame[screen_width..][0..2]);
+    _ = video.advance(&bus, cycles_per_line);
+    try std.testing.expectEqualSlices(u16, &.{ 0x7c00, 0x7c00 }, video.frame[2 * screen_width ..][0..2]);
 }
 
 test "VBlank transition triggers VBlank DMA" {

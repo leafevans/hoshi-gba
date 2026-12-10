@@ -44,6 +44,7 @@ pub const Bus = struct {
     oam: [0x400]u8 = @splat(0),
     save: save_mod.Save = .{},
     dispcnt: u16 = 0x0080,
+    bg_enable_at: [4]u64 = @splat(0),
     /// Last value the CPU prefetched; read-only I/O registers report it as open
     /// bus, like hardware.
     open_bus: u16 = 0,
@@ -302,7 +303,12 @@ pub const Bus = struct {
             }
             switch (aligned) {
                 0x0400_0000 => {
+                    const previous = self.dispcnt;
                     if (T == u8) self.dispcnt = (self.dispcnt & 0xff00) | value else self.dispcnt = @truncate(value);
+                    const enabled: u4 = @truncate((self.dispcnt & ~previous) >> 8);
+                    for (&self.bg_enable_at, 0..) |*at, bg| {
+                        if (enabled & (@as(u4, 1) << @as(u2, @intCast(bg))) != 0) at.* = self.now;
+                    }
                     return;
                 },
                 0x0400_0004, 0x0400_0005 => {
