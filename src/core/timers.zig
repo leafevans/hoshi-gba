@@ -58,8 +58,14 @@ pub const Timers = struct {
     pub fn readHalfPhase(self: *const Timers, index: u2, is_control: bool, phase: u32) u16 {
         const ch = self.channels[index];
         if (is_control or !ch.enabled() or phase == 0) return if (is_control) ch.control else ch.counter;
+        if (index != 0 and ch.cascade()) {
+            var snapshot = self.*;
+            _ = snapshot.advance(phase);
+            return snapshot.channels[index].counter;
+        }
         var copy = ch;
-        _ = tickChannel(&copy, phase >> copy.prescalerShift());
+        const ticks: u32 = @intCast((@as(u64, copy.prescaler_cycles) + phase) >> copy.prescalerShift());
+        _ = tickChannel(&copy, ticks);
         return copy.counter;
     }
 
@@ -192,6 +198,27 @@ test "Timer prescaler counts, reloads on overflow, and raises IRQ" {
     // +64 cycles -> overflow -> reload 0xfffe + IRQ bit 3
     try std.testing.expectEqual(@as(u16, 1 << 3), timers.advance(64));
     try std.testing.expectEqual(@as(u16, 0xfffe), timers.readHalf(0, false));
+}
+
+test "phased reads see prescaler carry and cascade without mutating timers" {
+    var timers: Timers = .{};
+    timers.writeReload(0, 0xffff);
+    timers.writeControl(0, 0x0081);
+    timers.writeReload(1, 0xfffe);
+    timers.writeControl(1, 0x0084);
+    _ = timers.advance(63);
+    try std.testing.expectEqual(@as(u16, 0xfffe), timers.readHalfPhase(1, false, 0));
+    try std.testing.expectEqual(@as(u16, 0xffff), timers.readHalfPhase(1, false, 1));
+    try std.testing.expectEqual(@as(u16, 0xfffe), timers.readHalfPhase(1, false, 65));
+    try std.testing.expectEqual(@as(u16, 0xfffe), timers.readHalf(1, false));
+    try std.testing.expectEqual(@as(u4, 0), timers.last_overflows);
+
+    timers.writeControl(0, 0);
+    timers.writeReload(0, 12);
+    timers.writeControl(0, 0x0081);
+    _ = timers.advance(63);
+    try std.testing.expectEqual(@as(u16, 13), timers.readHalfPhase(0, false, 1));
+    try std.testing.expectEqual(@as(u16, 12), timers.readHalf(0, false));
 }
 
 test "Timer cascade increments only on previous channel overflow" {

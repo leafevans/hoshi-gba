@@ -33,7 +33,9 @@ misses.
   multi-cycle instruction leaves the next fetch non-sequential.
 - Directly clocked timer IRQs have per-channel deadlines. Timer advancement
   records the first wrap in a batch; the CPU checks pending deadlines at
-  instruction boundaries. Cascade IRQs still use the fallback entry delay.
+  instruction boundaries. The current model uses a 7-cycle startup delay and a
+  5-cycle delay for later overflows. These are suite-tested approximations.
+  Cascade IRQs still use the fallback entry delay.
   IRQ return preserves a new request raised after the guest clears the old IF bit.
 - The HLE IRQ epilogue charges 11 cycles for internal memory: eight to restore
   six registers and three for the exception return. The serial Halt path ends
@@ -55,8 +57,8 @@ misses.
 
 ## Gaps
 
-- **Timer count-up:** 245 of 936 results differ. Trace overflow, IF, IRQ entry,
-  and handler return separately to locate the first cycle mismatch.
+- **Timer count-up:** 207 of 936 results differ. The shorter repeat IRQ delay
+  fixes 38 results; the remaining failures are loop sums, not stop counts.
 - **Misc edge:** five results differ on the official r94 ROM: the DMA
   prefetch break position and four HBlank measurements. The r94 SRAM log
   prints the expected value before the observed value despite its `Got` label.

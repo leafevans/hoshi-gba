@@ -2288,7 +2288,7 @@ test "IRQ return preserves a timer request raised after the guest ack" {
     bus.advanceTimers(30, 1, 0);
     _ = try cpu.stepBiosIrqStub(&bus, 0x20);
     try std.testing.expectEqual(irq_mod.timer0, bus.irq_flags);
-    try std.testing.expectEqual(@as(u64, 38), bus.timer_irq_at[0]);
+    try std.testing.expectEqual(@as(u64, 36), bus.timer_irq_at[0]);
 }
 
 test "IRQ epilogue instruction timing in internal memory" {

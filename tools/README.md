@@ -63,7 +63,7 @@ counts are unaffected.
 | BIOS math | 615/615 pass |
 | Timer IRQ | 90/90 pass |
 | I/O read | 130/130 pass |
-| Timer count-up | 691/936 pass |
+| Timer count-up | 729/936 pass |
 | Shifter / Carry / Multiply long / SIO read | All pass |
 | Video (separate frame comparison) | 6/7 pixel-exact |
 | SIO timing | 4/4 pass |

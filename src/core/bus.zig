@@ -20,6 +20,8 @@ pub const Error = error{UnmappedAddress};
 /// interrupt. The request has to cross the bus and the ARM pipeline before it
 /// becomes visible at an instruction boundary.
 pub const irq_delivery_cycles: u64 = 7;
+// Repeated overflows have a shorter delivery delay in the current timing model.
+const timer_repeat_irq_cycles: u64 = 5;
 
 /// Cartridge ROM is mirrored across the 32 MiB window above its base.
 const rom_mirror_mask: u32 = 0x01ff_ffff;
@@ -117,7 +119,7 @@ pub const Bus = struct {
     timer_irq_at: [4]u64 = @splat(0),
 
     pub fn advanceTimers(self: *Bus, start: u64, cycles: u32, skip: u4) void {
-        self.irq_flags |= self.timers.advanceTimed(cycles, skip, start + irq_delivery_cycles, &self.timer_irq_at);
+        self.irq_flags |= self.timers.advanceTimed(cycles, skip, start + timer_repeat_irq_cycles, &self.timer_irq_at);
     }
 
     fn acknowledgeIrqs(self: *Bus, bits: u16) void {
@@ -865,7 +867,7 @@ test "word and halfword IF acknowledgements discard the matching deadline" {
     bus.timers.writeControl(0, 0x00c0);
     bus.advanceTimers(30, 1, 0);
     try std.testing.expectEqual(@as(u16, 8), bus.irq_flags);
-    try std.testing.expectEqual(@as(u64, 38), bus.timer_irq_at[0]);
+    try std.testing.expectEqual(@as(u64, 36), bus.timer_irq_at[0]);
 }
 
 test "cartridge SRAM mirrors an erased 32 KiB byte bus" {
