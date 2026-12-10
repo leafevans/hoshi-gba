@@ -246,6 +246,8 @@ pub const Cpu = struct {
         self.instruction = null;
         self.step_was_busy = false;
         self.fetch_addr = pc;
+        bus.code_addr = pc;
+        bus.code_thumb = self.isThumb();
         if (self.isThumb()) {
             self.pipeline_pc = pc +% 4;
             const half = try bus.read(u16, pc);

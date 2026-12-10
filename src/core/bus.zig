@@ -87,6 +87,10 @@ pub const Bus = struct {
     /// its execution began (the fetch phase). The frame loop advances the rest
     /// after the instruction retires, so intra-instruction reads see them.
     timer_phase: u32 = 0,
+    /// Code address and mode of the instruction being executed; a timer enabled
+    /// by that instruction starts counting the refill fetch of the next one.
+    code_addr: u32 = 0,
+    code_thumb: bool = false,
     /// A timer register write lands after the store's first cycle, so one
     /// cycle is charged before the write and the rest after it.
     timer_write_charge: u32 = 0,
@@ -104,6 +108,17 @@ pub const Bus = struct {
             .eeprom => 0xff,
             .flash_64k, .flash_128k => self.save.readFlash(offset),
         };
+    }
+
+    /// When a store enables a timer, the next instruction fetch refills the
+    /// pipeline. The timer counts that refill, so give it the same head start
+    /// the real timer receives: the code region's N-minus-S difference, or one
+    /// cycle less than sequential when the cartridge prefetches it.
+    fn timerStartOffset(self: *const Bus) i32 {
+        const wide = !self.code_thumb;
+        const seq = self.waitstates.seq(self.code_addr, wide);
+        if (self.waitstates.prefetch) return if (seq > 0) -1 else 0;
+        return @as(i32, @intCast(self.waitstates.nonseq(self.code_addr, wide))) - @as(i32, @intCast(seq));
     }
 
     fn writeSaveByte(self: *Bus, offset: u32, byte: u8) void {
@@ -237,7 +252,9 @@ pub const Bus = struct {
         if (aligned == 0x04ff_f700) {
             const flags: u32 = @as(u32, value);
             if (self.debug_enabled and (flags & 0x100) != 0 and (flags & 0x7) <= 4) {
-                if (self.debug_sink) |sink| sink(self.debug_context, self.debug_text[0..self.debug_length]);
+                // The formatted string ends with a NUL; stop the line there.
+                const length = std.mem.indexOfScalar(u8, self.debug_text[0..self.debug_length], 0) orelse self.debug_length;
+                if (self.debug_sink) |sink| sink(self.debug_context, self.debug_text[0..length]);
                 if (flags & 0x7 == 0) self.debug_enabled = false;
                 self.debug_length = 0;
             }
@@ -360,6 +377,7 @@ pub const Bus = struct {
                     }
                     const idx: u2 = @truncate((aligned - 0x0400_0100) >> 2);
                     const is_control = (aligned & 2) != 0;
+                    const was_enabled = self.timers.channels[idx].enabled();
                     if (T == u32 and !is_control) {
                         self.timers.writeReload(idx, @truncate(value));
                         self.timers.writeControl(idx, @truncate(value >> 16));
@@ -367,6 +385,9 @@ pub const Bus = struct {
                         self.timers.writeControl(idx, @truncate(value));
                     } else {
                         self.timers.writeReload(idx, @truncate(value));
+                    }
+                    if (!was_enabled and self.timers.channels[idx].enabled()) {
+                        self.timers.advanceChannel(idx, self.timerStartOffset());
                     }
                     return;
                 },

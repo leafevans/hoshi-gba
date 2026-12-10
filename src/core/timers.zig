@@ -67,6 +67,24 @@ pub const Timers = struct {
         self.channels[index].reload = value;
     }
 
+    /// Move one channel's view of elapsed time without disturbing the others.
+    /// Positive values expose already-elapsed cycles; negative values take them
+    /// back (used when a timer is enabled mid-instruction).
+    pub fn advanceChannel(self: *Timers, index: u2, cycles: i32) void {
+        const ch = &self.channels[index];
+        if (!ch.enabled()) return;
+        if (cycles >= 0) {
+            const shift = ch.prescalerShift();
+            const total = ch.prescaler_cycles + @as(u32, @intCast(cycles));
+            ch.prescaler_cycles = total & ((@as(u32, 1) << shift) - 1);
+            _ = tickChannel(ch, total >> shift);
+        } else {
+            // Elapsed cycles move the up-counter forward, so taking them back
+            // subtracts from it.
+            ch.counter -%= @intCast(-cycles);
+        }
+    }
+
     pub fn writeControl(self: *Timers, index: u2, value: u16) void {
         const ch = &self.channels[index];
         const was_enabled = ch.enabled();
