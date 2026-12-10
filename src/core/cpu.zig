@@ -236,19 +236,8 @@ pub const Cpu = struct {
         return cycles;
     }
 
-    /// Charge the fetch phase to the timers before the instruction executes,
-    /// so an I/O read inside the instruction sees the cycles spent fetching it
-    /// (the timing suite measures exactly this).
-    fn chargeFetch(bus: *Bus, cycles: u32) void {
-        if (cycles == 0) return;
-        // Virtual phase: a timer read inside the instruction sees it, while the
-        // timers advance once by the instruction's real total after it retires.
-        bus.timer_phase = cycles;
-    }
-
     fn stepInstruction(self: *Cpu, bus: *Bus) Error!u32 {
         const pc = self.regs[15];
-        self.fetch_addr = pc;
         if (!self.isThumb() and (pc == 0x0000_0018 or pc == 0x0000_0020)) {
             self.instruction = null;
             self.step_was_busy = true;
@@ -264,51 +253,44 @@ pub const Cpu = struct {
             // The pipeline holds the instruction two slots ahead, which is what
             // read-only I/O reports as open bus.
             bus.open_bus = bus.read(u16, pc +% prefetch_thumb_bytes) catch bus.open_bus;
-            const fetch_wait = self.fetchWait(bus, pc, 2, false);
-            chargeFetch(bus, fetch_wait);
+            const fetch = self.fetchWait(bus, pc, false);
+            bus.timer_phase = fetch;
             const cycles = try thumb_table[half >> 6](self, bus, half);
-            const credit = self.prefetch_credit;
-            self.prefetch_credit = 0;
-            const total = (cycles + fetch_wait) -| credit;
-            if (self.trace_steps > 0 and bus.waitstates.raw == 0x4000) {
-                self.trace_steps -= 1;
-                std.debug.print("T pc={x:0>8} h={x:0>4} f={d} c={d} credit={d} total={d} next_n={}\n", .{ pc, half, cycles, fetch_wait, credit, total, self.next_fetch_nonseq });
-            }
-            return total;
+            return self.finish(pc, half, fetch, cycles);
         }
         self.pipeline_pc = pc +% 8;
         const word = try bus.read(u32, pc);
         bus.open_bus = @truncate(bus.read(u32, pc +% prefetch_arm_bytes) catch @as(u32, bus.open_bus));
         self.instruction = word;
-        const fetch_wait = self.fetchWait(bus, pc, 4, true);
-        chargeFetch(bus, fetch_wait);
+        const fetch = self.fetchWait(bus, pc, true);
+        bus.timer_phase = fetch;
         if (!self.condition(@truncate(word >> 28))) {
             self.regs[15] = pc +% 4;
-            return 1 + fetch_wait;
+            return 1 + fetch;
         }
         const idx = (((word >> 20) & 0xff) << 4) | ((word >> 4) & 0xf);
         const cycles = try arm_table[idx](self, bus, word);
+        return self.finish(pc, word, fetch, cycles);
+    }
+
+    /// Apply the prefetch credit and trace the final accounting.
+    fn finish(self: *Cpu, pc: u32, opcode: u32, fetch: u32, cycles: u32) u32 {
         const credit = self.prefetch_credit;
         self.prefetch_credit = 0;
-        const total = (cycles + fetch_wait) -| credit;
-        if (self.trace_steps > 0 and bus.waitstates.raw == 0x4000) {
+        const total = (cycles + fetch) -| credit;
+        if (self.trace_steps > 0) {
             self.trace_steps -= 1;
-            std.debug.print("T pc={x:0>8} w={x:0>8} f={d} c={d} credit={d} total={d} next_n={}\n", .{ pc, word, cycles, fetch_wait, credit, total, self.next_fetch_nonseq });
+            std.debug.print("T pc={x:0>8} op={x:0>8} fetch={d} body={d} credit={d} total={d}\n", .{ pc, opcode, fetch, cycles, credit, total });
         }
         return total;
     }
 
-    fn fetchWait(self: *Cpu, bus: *Bus, pc: u32, bytes: u32, wide: bool) u32 {
-        _ = bytes;
+    fn fetchWait(self: *Cpu, bus: *Bus, pc: u32, wide: bool) u32 {
         if (self.next_fetch_nonseq) {
             self.next_fetch_nonseq = false;
-            const w = bus.waitstates.nonseq(pc, wide);
-            if (self.trace_steps > 0 and bus.waitstates.raw == 0x4000) std.debug.print("F pc={x:0>8} nonseq={d}\n", .{ pc, w });
-            return w;
+            return bus.waitstates.nonseq(pc, wide);
         }
-        const w = bus.waitstates.seq(pc, wide);
-        if (self.trace_steps > 0 and bus.waitstates.raw == 0x4000 and pc == 0x080180c0) std.debug.print("F pc={x:0>8} seq={d} flag=false\n", .{ pc, w });
-        return w;
+        return bus.waitstates.seq(pc, wide);
     }
 
     /// Let the cartridge prefetch cover part of a wait: while the CPU is busy the
@@ -328,10 +310,9 @@ pub const Cpu = struct {
         return saving;
     }
 
-    /// Extra cycles a data access by the current instruction costs on top of
-    /// its base timing: the target region's non-sequential wait plus the code
-    /// region's non-sequential/sequential difference. While executing from the
-    /// cartridge with prefetch enabled, the buffer hides the sequential part.
+    /// Extra cycles a data access costs on top of the instruction's base timing:
+    /// the target region's non-sequential wait plus the code region's
+    /// non-sequential/sequential difference.
     fn dataWait(self: *Cpu, bus: *Bus, address: u32, wide: bool) u32 {
         return self.accessWait(bus, address, wide, false);
     }
@@ -361,8 +342,8 @@ pub const Cpu = struct {
         return bus.waitstates.branch(target, wide);
     }
 
-    /// Extra cycles for an LDM/STM-style burst: the first transfer is
-    /// non-sequential and the rest are sequential, plus the code penalty once.
+    /// Extra cycles for an LDM/STM burst: each unit pays its region's timing,
+    /// a load also pays one cycle for the non-sequential start.
     fn burstWait(self: *Cpu, bus: *Bus, address: u32, count: u32, store: bool) u32 {
         if (count == 0) return 0;
         const waits = bus.waitstates;
@@ -381,11 +362,10 @@ pub const Cpu = struct {
                 previous = region;
             }
         }
-        // The burst's own cycles already settled the pipeline; a load pays one
-        // extra cycle for the non-sequential start, independent of the code
-        // region. The store form starts streaming immediately.
+        // A load pays one cycle for the non-sequential start; a store streams
+        // immediately.
         if (!store) total += 1;
-        // The burst's stalled wait also counts each unit's internal cycle.
+        // The stalled wait also covers each unit's internal cycle.
         _ = self.creditPrefetch(bus, @intCast(total + (count - 1)));
         return total;
     }

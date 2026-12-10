@@ -5,7 +5,7 @@
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 # Compares HoshiGBA's headless frame output with the mGBA libretro core.
-# The pinned reference version and the expected results are in docs/architecture.md.
+# The core is provided by the caller and is not committed.
 param(
     [Parameter(Mandatory)] [string]$MgbaDll,
     [string]$Rom = 'tests/fixtures/mode0_obj.gba',

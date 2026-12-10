@@ -5,7 +5,7 @@ Development helpers only. Nothing here ships in the Android app or runs as part 
 
 | File | Purpose |
 | --- | --- |
-| `dump_frame.zig` | Headless ROM replay: runs a ROM for a key sequence and writes the final 240x160 RGB555 frame. Built by `zig build frame-dump`. |
+| `dump_frame.zig` | Headless ROM runner: frame export, save dumps, test-suite console/numeric logs, and PC/timer/timing traces. Built by `zig build frame-dump`. |
 | `compare_frames.ps1` | Windows: replays the same sequence through HoshiGBA and a libretro core, then diffs the frames pixel by pixel. Needs a locally built `mgba_libretro.dll`; the core is not committed. |
 | `run_suite.ps1` | Boots one test-suite section and prints its pass/total score. |
 | `mgba_frame.c` | The libretro frontend that `compare_frames.ps1` builds. Loads a core, feeds key masks, writes one RGB555 frame. |
@@ -22,11 +22,17 @@ guest fault, which reports the frame, guest PC, instruction, and address. Reachi
 the frame limit only proves no fault was reported; it does not prove the ROM
 reached its menu or passed a case.
 
-`--bios <image> <rom> <out> <keys...>` loads a local BIOS image for suite runs;
-BIOS images are never committed. `--trace-timer` prints the timer and interrupt
-state when it changes, and
-`--trace-pc` prints the PC after each frame. Both take the same key sequence as
-the frame dump and are the quickest way to localise a hang or a timing mismatch.
+Modes, in the order the tool dispatches them:
+
+- `--bios <bios.bin> <rom> <out> <keys...>`: loads a local BIOS image (never committed).
+- `--probe <rom> <frames>`: boot without input and report the final PC.
+- `--sram <rom> <out.sav> <keys...>`: dumps the save region.
+- `--sram-debug <rom> <out.sav> <log> <keys...>`: also captures the debug console
+  to `<log>` and the guest's numeric log to `<log>.log`. The numeric sidecar is
+  the complete, untruncated result list, so it is what the timing harness reads.
+- `--trace-pc`, `--trace-timer`, `--trace-timing <steps>`: print the guest PC per
+  frame, timer/IRQ changes, or per-instruction fetch/body/credit accounting. The
+  last two are the quickest way to localise a hang or a timing mismatch.
 
 ## Suite baselines
 

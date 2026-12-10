@@ -222,21 +222,24 @@ pub const Bus = struct {
         // Writes to the BIOS area and to the unmapped 0x0000_4000-0x01ff_ffff
         // range are ignored by hardware; the suite uses them to check that.
         if (aligned >> 24 <= 1) return;
-        // mGBA debug ports: string buffer, flags word, and the enable magic.
+        // Debug console: text buffer, completion word, and enable magic.
         if (aligned >= 0x04ff_f600 and aligned <= 0x04ff_f6ff) {
             const offset = aligned - 0x04ff_f600;
             inline for (0..@sizeOf(T)) |i| {
-                if (offset + i < self.debug_text.len) self.debug_text[offset + i] = @truncate(@as(u32, value) >> @as(u5, @intCast(i * 8)));
+                const at = offset + i;
+                if (at < self.debug_text.len) {
+                    self.debug_text[at] = @truncate(@as(u32, value) >> @as(u5, @intCast(i * 8)));
+                    self.debug_length = @max(self.debug_length, at + 1);
+                }
             }
             return;
         }
         if (aligned == 0x04ff_f700) {
             const flags: u32 = @as(u32, value);
             if (self.debug_enabled and (flags & 0x100) != 0 and (flags & 0x7) <= 4) {
-                const level: u32 = flags & 0x7;
-                const length = std.mem.indexOfScalar(u8, self.debug_text[0..], 0) orelse self.debug_length;
-                if (self.debug_sink) |sink| sink(self.debug_context, self.debug_text[0..length]);
-                if (level == 0) self.debug_enabled = false;
+                if (self.debug_sink) |sink| sink(self.debug_context, self.debug_text[0..self.debug_length]);
+                if (flags & 0x7 == 0) self.debug_enabled = false;
+                self.debug_length = 0;
             }
             return;
         }
