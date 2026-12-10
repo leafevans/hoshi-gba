@@ -193,7 +193,10 @@ pub const Dma = struct {
                     bus.waitstates.nonseq(ch.internal_dst, wide);
                 const streaming = 2 + bus.waitstates.seq(ch.internal_src, wide) +
                     bus.waitstates.seq(ch.internal_dst, wide);
-                result.cycles += first + (units - 1) * streaming + 2;
+                // A transfer that touches RAM needs two more cycles to finish;
+                // a cartridge-only transfer does not.
+                const finish: u32 = if (ch.internal_src < 0x0800_0000 or ch.internal_dst < 0x0800_0000) 2 else 0;
+                result.cycles += first + (units - 1) * streaming + finish;
             }
             const src_ctrl: u2 = @truncate(ch.control >> 7);
             const dst_ctrl: u2 = @truncate(ch.control >> 5);
