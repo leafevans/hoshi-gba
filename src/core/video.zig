@@ -8,7 +8,13 @@
 const std = @import("std");
 const Bus = @import("bus.zig").Bus;
 
-pub const screen_width = 240;
+const TextLine = @import("text_bg.zig").TextLine;
+const format = @import("video_format.zig");
+const bgMosaicSize = format.bgMosaicSize;
+const readHalf = format.readHalf;
+const paletteColor = format.paletteColor;
+
+pub const screen_width = format.screen_width;
 pub const screen_height = 160;
 pub const Frame = [screen_width * screen_height]u16;
 pub const cycles_per_line = 1232;
@@ -18,19 +24,21 @@ pub const hblank_start = 1008;
 const bg_enable_latch_cycle = 40;
 const pixel_output_start_cycle = 46;
 const cycles_per_pixel = 4;
+const first_text_map_cycle = pixel_output_start_cycle - cycles_per_pixel;
+const first_text_data_cycle = first_text_map_cycle + 2;
 pub const lines_per_frame = 228;
 pub const cycles_per_frame = cycles_per_line * lines_per_frame;
 
 pub const Video = struct {
     cycle: u32 = 0,
-    frame_start: u64 = 0,
     window_y_active: [2]bool = @splat(false),
     window_y_initialized: bool = false,
     bg_enable_latch: [3]u16 = @splat(0),
-    line_start_dispcnt: u16 = 0x0080,
-    /// Last rendered colour per background and column; the PPU reuses it when a
-    /// background is re-enabled after the line already started.
-    bg_row: [4][screen_width]u16 = @splat(@splat(0xffff)),
+    text: [4]TextLine = @splat(.{}),
+    text_backdrop: [screen_width]u16 = @splat(0),
+    text_backdrop_end: usize = 0,
+    /// Retained text samples are palette indices, independent of composition.
+    bg_row: [4][screen_width]u8 = @splat(@splat(0)),
     obj_scanline: [0x400]u8 = @splat(0),
     obj_scanline_valid: bool = false,
     frame: Frame = @splat(0),
@@ -42,8 +50,6 @@ pub const Video = struct {
         if (!self.window_y_initialized and cycles != 0) {
             self.latchWindowY(bus, @intCast(self.cycle / cycles_per_line));
             self.bg_enable_latch = @splat(bus.dispcnt);
-            self.line_start_dispcnt = bus.dispcnt;
-            bus.display_event_count = 0;
             self.window_y_initialized = true;
         }
         while (remaining != 0) {
@@ -55,6 +61,10 @@ pub const Video = struct {
             else
                 cycles_per_line;
             const elapsed = @min(remaining, boundary - line_cycle);
+            const line = self.cycle / cycles_per_line;
+            if (line < screen_height and line_cycle >= bg_enable_latch_cycle and line_cycle < hblank_start) {
+                self.advanceText(bus, line, line_cycle, line_cycle + elapsed);
+            }
             self.cycle += elapsed;
             remaining -= elapsed;
             if (line_cycle + elapsed != boundary) break;
@@ -63,7 +73,6 @@ pub const Video = struct {
                 self.bg_enable_latch = .{ self.bg_enable_latch[1], self.bg_enable_latch[2], bus.dispcnt };
             } else if (boundary == hblank_start) {
                 bus.setDisplayStatus(1, true);
-                const line = self.cycle / cycles_per_line;
                 if (line < screen_height) {
                     self.renderLine(bus, line);
                     bus.dma.triggerTiming(2);
@@ -75,9 +84,6 @@ pub const Video = struct {
             } else {
                 if (self.cycle == cycles_per_frame) {
                     self.cycle = 0;
-                    self.frame_start += cycles_per_frame;
-                    self.line_start_dispcnt = bus.dispcnt;
-                    bus.display_event_count = 0;
                     wrapped = true;
                     for (&bus.affine_cursor, bus.affine_reference) |*cursor, reference| {
                         cursor[0] = @as(i28, @bitCast(@as(u28, @truncate(reference[0]))));
@@ -93,8 +99,8 @@ pub const Video = struct {
                     }
                 }
                 bus.vcount = @intCast(self.cycle / cycles_per_line);
-                self.line_start_dispcnt = bus.dispcnt;
-                bus.display_event_count = 0;
+                self.text = @splat(.{});
+                self.text_backdrop_end = 0;
                 self.latchWindowY(bus, bus.vcount);
                 bus.setDisplayStatus(1, false);
                 bus.setDisplayStatus(0, bus.vcount >= screen_height and bus.vcount < lines_per_frame - 1);
@@ -167,33 +173,17 @@ pub const Video = struct {
     /// Mode 0/1: text backgrounds plus, in mode 1, the affine BG2.
     fn renderText(self: *Video, bus: *const Bus, line: usize, pixels: []u16) void {
         var layers: [screen_width]PixelLayers = @splat(.{ .top = backdropLayer(bus) });
+        for (layers[0..self.text_backdrop_end], self.text_backdrop[0..self.text_backdrop_end]) |*pair, color| pair.top.color = color;
         var masks: [screen_width]u8 = @splat(0x3f);
         applyWindows(bus, &self.obj_scanline, line, self.window_y_active, &layers, &masks);
         const mode1 = bus.dispcnt & 7 == 1;
-        for (0..(if (mode1) @as(usize, 2) else 4)) |bg| {
-            if (self.bg_enable_latch[0] & bus.dispcnt & (@as(u16, 0x0100) << @intCast(bg)) == 0) continue;
-            const line_start = self.frame_start + line * cycles_per_line;
-            const bit: u16 = @as(u16, 0x0100) << @intCast(bg);
-            var enabled = self.line_start_dispcnt & bit != 0;
-            // A background enabled after the line started begins at the second
-            // pixel of the tile it lands in and keeps the earlier buffer.
-            var start: usize = if (enabled) 0 else screen_width;
-            var end_pixel: usize = screen_width;
-            for (bus.display_events[0..bus.display_event_count]) |event| {
-                const now_set = event.dispcnt & bit != 0;
-                const dot: usize = @intCast(event.at -| line_start);
-                const pixel = (dot -| pixel_output_start_cycle) / cycles_per_pixel;
-                if (now_set and !enabled) {
-                    enabled = true;
-                    start = if (pixel == 0) 0 else (pixel / 8) * 8 + 2;
-                    end_pixel = screen_width;
-                } else if (!now_set and enabled) {
-                    enabled = false;
-                    end_pixel = @min(end_pixel, pixel);
+        for (&self.text, 0..) |*state, bg| {
+            if (bg >= 2 and mode1) break;
+            for (&layers, masks, &state.orders, 0..) |*pair, mask, order, x| {
+                if (order != 0 and mask & (@as(u8, 1) << @as(u2, @intCast(bg))) != 0) {
+                    pair.insert(.{ .color = state.colors[x], .layer = @intCast(bg), .order = order });
                 }
             }
-            if (start >= end_pixel) continue;
-            renderBackground(bus, @intCast(bg), line, start, end_pixel, &self.bg_row[bg], &layers, &masks);
         }
         if (mode1 and self.bg_enable_latch[0] & bus.dispcnt & 0x0400 != 0) renderAffineBackground(bus, 0, line, &layers, &masks);
         if (bus.dispcnt & 0x1000 != 0) renderObjects(false, bus, &self.obj_scanline, line, &layers, &masks);
@@ -211,92 +201,36 @@ pub const Video = struct {
         composite(bus, pixels, layers, masks);
     }
 
-    fn renderBackground(bus: *const Bus, bg: u2, line: usize, first_pixel: usize, end_pixel: usize, stale: *[screen_width]u16, layers: *[screen_width]PixelLayers, masks: *const [screen_width]u8) void {
-        const control = bus.bgcnt[bg];
-        const bg_priority: u8 = @truncate(control & 3);
-        const eight_bpp = control & 0x0080 != 0;
-        const char_base: u32 = @as(u32, (control >> 2) & 3) * 0x4000;
-        const screen_base: u32 = @as(u32, (control >> 8) & 0x1f) * 0x800;
-        const size = (control >> 14) & 3;
-        const map_width: u32 = if (size & 1 != 0) 512 else 256;
-        const map_height: u32 = if (size & 2 != 0) 512 else 256;
-        const blocks_per_row = map_width / 256;
-        const horizontal: u32 = bus.bghofs[bg] & 0x01ff;
-        const vertical: u32 = bus.bgvofs[bg] & 0x01ff;
-        const mosaic_size = bgMosaicSize(bus, control & 0x40 != 0);
-        const sample_line = line - line % mosaic_size[1];
-        const sy = (@as(u32, @intCast(sample_line)) + vertical) % map_height;
-
-        // The text shifter starts moving when the layer becomes visible;
-        // the next tile fetch restores alignment with the scanline.
-        const first_tile_offset = if (first_pixel == 0) 0 else (first_pixel + horizontal) & 7;
-        const next_tile = first_pixel + 8 - first_tile_offset;
-        var fetcher = TextFetcher{
-            .bus = bus,
-            .char_base = char_base,
-            .screen_base = screen_base,
-            .blocks_per_row = blocks_per_row,
-            .sy = sy,
-            .eight_bpp = eight_bpp,
-        };
-        for (layers, 0..) |*pair, x| {
-            if (x >= end_pixel or masks[x] & (@as(u8, 1) << bg) == 0) continue;
-            if (x < first_pixel) {
-                if (stale[x] == 0xffff) continue;
-                pair.insert(.{ .color = stale[x], .layer = bg, .order = bg_priority * 5 + 1 + bg });
+    fn advanceText(self: *Video, bus: *const Bus, line: usize, from: u32, to: u32) void {
+        const mode = bus.dispcnt & 7;
+        if (mode > 1 or bus.dispcnt & 0x80 != 0) return;
+        const begin = @min(screen_width, (from -| pixel_output_start_cycle + cycles_per_pixel - 1) / cycles_per_pixel);
+        const end = @min(screen_width, (to -| pixel_output_start_cycle + cycles_per_pixel - 1) / cycles_per_pixel);
+        const prefetch = from <= first_text_map_cycle and to > first_text_map_cycle;
+        const read_data = from <= first_text_data_cycle and to > first_text_data_cycle;
+        if (begin == end and !prefetch and !read_data and from >= pixel_output_start_cycle) return;
+        if (begin != end) {
+            @memset(self.text_backdrop[self.text_backdrop_end..end], paletteColor(bus, 0));
+            self.text_backdrop_end = end;
+        }
+        const live = (self.bg_enable_latch[0] & bus.dispcnt) >> 8;
+        for (self.text[0..if (mode == 1) @as(usize, 2) else 4], 0..) |*state, bg| {
+            if (live & (@as(u16, 1) << @as(u4, @intCast(bg))) == 0) {
+                state.enabled = false;
+                state.prefetched = false;
                 continue;
             }
-            const shifted_x = if (x < next_tile) x -| first_tile_offset else x;
-            const sample_x = shifted_x - shifted_x % mosaic_size[0];
-            const sx = (@as(u32, @intCast(sample_x)) + horizontal) % map_width;
-            const index = fetcher.pixel(sx);
-            stale[x] = if (index == 0) 0xffff else paletteColor(bus, index);
-            if (index == 0) continue;
-            pair.insert(.{ .color = stale[x], .layer = bg, .order = bg_priority * 5 + 1 + bg });
-        }
-    }
-};
-
-/// Serial text-background fetch: one map entry and a tile row per eight
-/// pixels, then a shift register that emits one index per pixel.
-const TextFetcher = struct {
-    bus: *const Bus,
-    char_base: u32,
-    screen_base: u32,
-    blocks_per_row: u32,
-    sy: u32,
-    eight_bpp: bool,
-    row: [8]u16 = @splat(0),
-    row_tile: u32 = std.math.maxInt(u32),
-
-    fn pixel(self: *TextFetcher, sx: u32) u16 {
-        if (sx >> 3 != self.row_tile) self.fetch(sx);
-        return self.row[sx & 7];
-    }
-
-    fn fetch(self: *TextFetcher, sx: u32) void {
-        const tile_x = sx & 0xff;
-        const tile_y = self.sy & 0xff;
-        const block = sx / 256 + (self.sy / 256) * self.blocks_per_row;
-        const entry = readHalf(&self.bus.vram, self.screen_base + block * 0x800 + (tile_y >> 3) * 64 + (tile_x >> 3) * 2);
-        const tile: u32 = entry & 0x03ff;
-        const py: u32 = if (entry & 0x0800 != 0) 7 - (tile_y & 7) else tile_y & 7;
-        const bank: u16 = if (self.eight_bpp) 0 else (@as(u16, entry >> 12) & 0x0f) * 16;
-        if (self.eight_bpp) {
-            const base = self.char_base + tile * 64 + py * 8;
-            for (0..8) |i| self.row[i] = self.bus.vram[base + i];
-        } else {
-            const base = self.char_base + tile * 32 + py * 4;
-            for (0..4) |i| {
-                const byte = self.bus.vram[base + i];
-                const low = byte & 0x0f;
-                const high = byte >> 4;
-                self.row[i * 2] = if (low == 0) 0 else bank + low;
-                self.row[i * 2 + 1] = if (high == 0) 0 else bank + high;
+            if (prefetch) {
+                state.configure(bus, @intCast(bg), line);
+                state.fetcher.fetchMap(state.horizontal);
+                state.prefetched = true;
             }
+            if (read_data and state.prefetched) {
+                state.fetcher.bus = bus;
+                state.fetcher.fetch(state.horizontal);
+            }
+            if (begin != end) state.advance(bus, @intCast(bg), line, begin, end, &self.bg_row[bg]);
         }
-        if (entry & 0x0400 != 0) std.mem.reverse(u16, &self.row);
-        self.row_tile = sx >> 3;
     }
 };
 
@@ -325,11 +259,6 @@ fn applyWindows(bus: *const Bus, oam: *const [0x400]u8, line: usize, window_y_ac
             if (inWindowRange(x, bus.window_bounds[window])) mask.* = @truncate(bus.window_in >> shift);
         }
     }
-}
-
-fn bgMosaicSize(bus: *const Bus, enabled: bool) [2]u32 {
-    if (!enabled) return .{ 1, 1 };
-    return .{ (@as(u32, bus.mosaic) & 0xf) + 1, ((@as(u32, bus.mosaic) >> 4) & 0xf) + 1 };
 }
 
 fn objMosaicSize(bus: *const Bus, enabled: bool) [2]u32 {
@@ -563,14 +492,6 @@ fn inWindowRange(position: usize, bounds: u16) bool {
     const end = bounds & 0xff;
     // The ending coordinate is excluded; an inverted range crosses zero.
     return if (start <= end) position >= start and position < end else position >= start or position < end;
-}
-
-fn readHalf(bytes: []const u8, offset: u32) u16 {
-    return std.mem.readInt(u16, bytes[offset..][0..2], .little);
-}
-
-fn paletteColor(bus: *const Bus, index: u16) u16 {
-    return readHalf(&bus.palette, @as(u32, index) * 2) & 0x7fff;
 }
 
 test "scanline counter reaches VBlank and wraps without losing cycles" {
@@ -1006,53 +927,6 @@ test "Mode 0 rectangular windows override OBJ coverage and wrap across zero" {
     try std.testing.expectEqualSlices(u16, &.{ 0x03e0, 0x7c00, 0x7c00 }, video.frame[3 * screen_width - 3 ..][0..3]);
 }
 
-test "serial text fetch matches per-pixel sampling" {
-    var bus: Bus = .{ .rom = &.{} };
-    var seed: u32 = 0x1234_5678;
-    for (0..0x4000) |i| {
-        seed = seed *% 1664525 +% 1013904223;
-        bus.vram[i] = @truncate(seed >> 24);
-    }
-    for ([_]u16{ 0x0000, 0x0401, 0x0802, 0x0c03, 0x2004, 0x2405 }, 0..) |entry, i| {
-        try bus.write(u16, 0x0600_0800 + @as(u32, @intCast(i * 2)), entry);
-    }
-    for (0..6) |tile| {
-        for (0..8) |py| {
-            for (0..8) |px| {
-                const byte: u8 = @truncate((tile * 31 + py * 7 + px) * 13);
-                try bus.write(u8, 0x0600_0000 + @as(u32, @intCast(tile * 64 + py * 8 + px)), byte);
-            }
-        }
-    }
-    const sy: u32 = 3;
-    for ([_]bool{ false, true }) |eight_bpp| {
-        var fetcher = TextFetcher{
-            .bus = &bus,
-            .char_base = 0,
-            .screen_base = 0x0800,
-            .blocks_per_row = 1,
-            .sy = sy,
-            .eight_bpp = eight_bpp,
-        };
-        for (0..240) |x| {
-            const sx: u32 = @intCast(x);
-            const tile_x = sx & 0xff;
-            const entry = readHalf(&bus.vram, 0x0800 + (sy >> 3) * 64 + (tile_x >> 3) * 2);
-            const tile: u32 = entry & 0x03ff;
-            const px: u32 = if (entry & 0x0400 != 0) 7 - (tile_x & 7) else tile_x & 7;
-            const py: u32 = if (entry & 0x0800 != 0) 7 - (sy & 7) else sy & 7;
-            const expected: u16 = if (eight_bpp)
-                bus.vram[0 + tile * 64 + py * 8 + px]
-            else blk: {
-                const byte = bus.vram[tile * 32 + py * 4 + px / 2];
-                const nibble = if (px & 1 == 0) byte & 0x0f else byte >> 4;
-                break :blk if (nibble == 0) 0 else (entry >> 12) * 16 + nibble;
-            };
-            try std.testing.expectEqual(expected, fetcher.pixel(sx));
-        }
-    }
-}
-
 test "late text BG re-enable delays the first tile without shifting the next" {
     var bus: Bus = .{ .rom = &.{}, .dispcnt = 0x0100 };
     var video: Video = .{};
@@ -1070,6 +944,116 @@ test "late text BG re-enable delays the first tile without shifting the next" {
     try bus.write(u16, 0x0400_0000, 0x0100);
     _ = video.advance(&bus, hblank_start - on_cycle);
     try std.testing.expectEqualSlices(u16, &.{ 0, 0, 1, 2, 3, 4, 5, 6, 1, 2 }, video.frame[0..10]);
+}
+
+test "text BG preserves multiple visible spans in one scanline" {
+    var bus: Bus = .{ .rom = &.{}, .dispcnt = 0x0100 };
+    var video: Video = .{};
+    try bus.write(u16, 0x0400_0008, 0x0100);
+    try bus.write(u32, 0x0600_0000, 0x1111_1111);
+    try bus.write(u16, 0x0500_0002, 0x001f);
+    for ([_]u32{ 8, 16, 24, 32 }, 0..) |x, i| {
+        const at = pixel_output_start_cycle + x * cycles_per_pixel;
+        _ = video.advance(&bus, at - video.cycle);
+        bus.now = at;
+        try bus.write(u8, 0x0400_0001, if (i & 1 == 0) 0 else 1);
+    }
+    _ = video.advance(&bus, hblank_start - video.cycle);
+    for (video.frame[0..screen_width], 0..) |color, x| {
+        const visible = x < 8 or (x >= 18 and x < 24) or x >= 34;
+        try std.testing.expectEqual(@as(u16, if (visible) 0x001f else 0), color);
+    }
+}
+
+test "text composition samples backdrop and priority during drawing" {
+    var bus: Bus = .{ .rom = &.{}, .dispcnt = 0x0300 };
+    var video: Video = .{};
+    try bus.write(u16, 0x0400_0008, 0x0100);
+    try bus.write(u16, 0x0400_000a, 0x0201);
+    try bus.write(u16, 0x0600_0800, 1);
+    try bus.write(u16, 0x0600_1000, 2);
+    try bus.write(u32, 0x0600_0020, 0x1100_1100);
+    try bus.write(u32, 0x0600_0040, 0x2200_2200);
+    try bus.write(u16, 0x0500_0000, 0x7fff);
+    try bus.write(u16, 0x0500_0002, 0x001f);
+    try bus.write(u16, 0x0500_0004, 0x03e0);
+    const boundary = pixel_output_start_cycle + 4 * cycles_per_pixel;
+    _ = video.advance(&bus, boundary);
+    try bus.write(u16, 0x0400_0008, 0x0102);
+    try bus.write(u16, 0x0500_0000, 0x7c00);
+    _ = video.advance(&bus, hblank_start - boundary);
+    try std.testing.expectEqualSlices(u16, &.{ 0x7fff, 0x7fff, 0x001f, 0x001f, 0x7c00, 0x7c00, 0x03e0, 0x03e0 }, video.frame[0..8]);
+}
+
+test "text BG latches its first map entry before visible output" {
+    var bus: Bus = .{ .rom = &.{}, .dispcnt = 0x0100 };
+    var video: Video = .{};
+    try bus.write(u16, 0x0400_0008, 0x0100);
+    try bus.write(u16, 0x0600_0800, 1);
+    try bus.write(u32, 0x0600_0020, 0x1111_1111);
+    try bus.write(u32, 0x0600_0040, 0x3333_3333);
+    try bus.write(u16, 0x0500_0002, 0x001f);
+    try bus.write(u16, 0x0500_0004, 0x03e0);
+    try bus.write(u16, 0x0500_0006, 0x7c00);
+    _ = video.advance(&bus, first_text_data_cycle);
+    try bus.write(u16, 0x0600_0800, 2);
+    try bus.write(u32, 0x0600_0020, 0x2222_2222);
+    _ = video.advance(&bus, pixel_output_start_cycle - first_text_data_cycle);
+    try bus.write(u32, 0x0600_0020, 0x3333_3333);
+    try bus.write(u16, 0x0500_0004, 0x4210);
+    _ = video.advance(&bus, hblank_start - pixel_output_start_cycle);
+    try std.testing.expectEqualSlices(u16, &@as([8]u16, @splat(0x4210)), video.frame[0..8]);
+}
+
+test "disabling text BG before output invalidates its first map prefetch" {
+    var bus: Bus = .{ .rom = &.{}, .dispcnt = 0x0100 };
+    var video: Video = .{};
+    try bus.write(u16, 0x0400_0008, 0x0100);
+    try bus.write(u16, 0x0600_0800, 1);
+    try bus.write(u32, 0x0600_0020, 0x1111_1111);
+    try bus.write(u32, 0x0600_0040, 0x2222_2222);
+    try bus.write(u16, 0x0500_0002, 0x001f);
+    try bus.write(u16, 0x0500_0004, 0x03e0);
+    _ = video.advance(&bus, first_text_map_cycle + 1);
+    try bus.write(u8, 0x0400_0001, 0);
+    _ = video.advance(&bus, 1);
+    try bus.write(u16, 0x0600_0800, 2);
+    try bus.write(u8, 0x0400_0001, 1);
+    _ = video.advance(&bus, hblank_start - video.cycle);
+    try std.testing.expectEqualSlices(u16, &@as([8]u16, @splat(0x03e0)), video.frame[0..8]);
+}
+
+test "text BG reads the next map entry before its tile data" {
+    var bus: Bus = .{ .rom = &.{}, .dispcnt = 0x0100 };
+    var video: Video = .{};
+    try bus.write(u16, 0x0400_0008, 0x0100);
+    try bus.write(u16, 0x0600_0802, 1);
+    try bus.write(u32, 0x0600_0020, 0x1111_1111);
+    try bus.write(u32, 0x0600_0040, 0x3333_3333);
+    try bus.write(u16, 0x0500_0002, 0x001f);
+    try bus.write(u16, 0x0500_0004, 0x03e0);
+    try bus.write(u16, 0x0500_0006, 0x7c00);
+    const boundary = pixel_output_start_cycle + 8 * cycles_per_pixel;
+    _ = video.advance(&bus, boundary);
+    try bus.write(u16, 0x0600_0802, 2);
+    try bus.write(u32, 0x0600_0020, 0x2222_2222);
+    _ = video.advance(&bus, hblank_start - boundary);
+    try std.testing.expectEqualSlices(u16, &@as([8]u16, @splat(0x03e0)), video.frame[8..16]);
+}
+
+test "text BG samples VRAM and palette before HBlank" {
+    var bus: Bus = .{ .rom = &.{}, .dispcnt = 0x0100 };
+    var video: Video = .{};
+    try bus.write(u16, 0x0400_0008, 0x0100);
+    try bus.write(u32, 0x0600_0000, 0x1111_1111);
+    try bus.write(u16, 0x0500_0002, 0x001f);
+    try bus.write(u16, 0x0500_0004, 0x7c00);
+    const boundary = pixel_output_start_cycle + 4 * cycles_per_pixel;
+    _ = video.advance(&bus, boundary);
+    try bus.write(u32, 0x0600_0000, 0x2222_2222);
+    try bus.write(u16, 0x0500_0002, 0x03e0);
+    _ = video.advance(&bus, hblank_start - boundary);
+    try std.testing.expectEqualSlices(u16, &.{ 0x1f, 0x1f, 0x1f, 0x1f, 0x3e0, 0x3e0, 0x3e0, 0x3e0, 0x7c00 }, video.frame[0..9]);
 }
 
 test "vertical window ends only when VCOUNT reaches the end" {

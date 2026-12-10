@@ -33,9 +33,6 @@ const bgcnt_text_read_mask: u16 = 0xdfff;
 fn dma_control_mask(index: u2) u16 {
     return if (index == 3) 0xffe0 else 0xf7e0;
 }
-pub const display_event_capacity = 16;
-
-pub const DisplayEvent = struct { at: u64, dispcnt: u16 };
 
 pub const Bus = struct {
     /// Optional BIOS image (16 KiB). Empty means the region reads as open bus.
@@ -48,12 +45,6 @@ pub const Bus = struct {
     oam: [0x400]u8 = @splat(0),
     save: save_mod.Save = .{},
     dispcnt: u16 = 0x0080,
-    bg_enable_at: [4]u64 = @splat(0),
-    /// Display-control writes of the current scanline, in order. The renderer
-    /// replays them per pixel so a mid-line change affects exactly the pixels
-    /// that are still being fetched.
-    display_events: [display_event_capacity]DisplayEvent = @splat(.{ .at = 0, .dispcnt = 0 }),
-    display_event_count: u8 = 0,
     /// Last value the CPU prefetched; read-only I/O registers report it as open
     /// bus, like hardware.
     open_bus: u16 = 0,
@@ -311,17 +302,12 @@ pub const Bus = struct {
                 return;
             }
             switch (aligned) {
-                0x0400_0000 => {
+                0x0400_0000, 0x0400_0001 => {
                     const previous = self.dispcnt;
-                    if (T == u8) self.dispcnt = (self.dispcnt & 0xff00) | value else self.dispcnt = @truncate(value);
-                    const enabled: u4 = @truncate((self.dispcnt & ~previous) >> 8);
-                    for (&self.bg_enable_at, 0..) |*at, bg| {
-                        if (enabled & (@as(u4, 1) << @as(u2, @intCast(bg))) != 0) at.* = self.now;
-                    }
-                    if (self.display_event_count < display_event_capacity) {
-                        self.display_events[self.display_event_count] = .{ .at = self.now, .dispcnt = self.dispcnt };
-                        self.display_event_count += 1;
-                    }
+                    self.dispcnt = if (T != u8) @truncate(value) else if (aligned & 1 == 0)
+                        (previous & 0xff00) | value
+                    else
+                        (previous & 0x00ff) | (@as(u16, value) << 8);
                     return;
                 },
                 0x0400_0004, 0x0400_0005 => {
@@ -551,17 +537,6 @@ pub const Bus = struct {
         } else {
             self.dispstat &= ~mask;
         }
-    }
-
-    /// Display control in effect at a cycle, replayed from the writes logged
-    /// for this scanline.
-    pub fn displayControlAt(self: *const Bus, initial: u16, at: u64) u16 {
-        var value = initial;
-        for (self.display_events[0..self.display_event_count]) |event| {
-            if (event.at > at) break;
-            value = event.dispcnt;
-        }
-        return value;
     }
 
     pub fn updateVcountMatch(self: *Bus) void {
