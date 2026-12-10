@@ -1,36 +1,47 @@
 # HoshiGBA
 
-A Game Boy Advance emulator written from scratch in Zig, wrapped in a Flutter
+A Game Boy Advance emulator written from scratch in Zig, with a Flutter
 handheld shell for Android.
 
-## Overview
-
-HoshiGBA emulates the GBA from the CPU up: an ARM7TDMI interpreter, the memory
-map and I/O registers, DMA, timers, the scanline renderer for all five video
-modes, PSG and direct-sound audio, and the SRAM, EEPROM, and FLASH save devices.
-The Android shell turns it into a phone-sized handheld: a built-in self-authored
-ROM on first launch, a system file picker for other `.gba` files, touch
-controls, a settings card for sound and save management, and a background
+HoshiGBA models the GBA from the CPU up: an ARM7TDMI interpreter, the memory map
+and I/O registers, DMA, timers, a scanline renderer for all five video modes,
+PSG and direct-sound audio, and SRAM/EEPROM/FLASH saves. The Android shell turns
+it into a phone-sized handheld: a built-in self-authored ROM, a system file
+picker for other `.gba` files, touch controls, settings, and a background
 isolate that owns the native core.
 
-Correctness is measured with a public GBA test suite and deterministic fixtures
-(see [validation](#validation)); commercial ROM compatibility is not claimed.
+Correctness is measured against a public GBA test suite and deterministic
+fixtures. Commercial ROM compatibility is not claimed.
+
+## Validation
+
+| Section | Result |
+| --- | ---: |
+| Timing (20 slots x 132 tests) | **2020/2020** |
+| Memory | **1552/1552** |
+| DMA | 1244/1244 |
+| BIOS math | 615/615 |
+| I/O read | 130/130 |
+| Timer count-up | 521/936 |
+| Timer IRQ | 84/90 |
+| Video / Shifter / Carry / Multiply long / SIO read | 0 failures |
+| Misc edge | 7 failures |
+| SIO timing | 4 failures |
+
+The headless harness reads the full matrix from the suite's debug console, so
+scores are not truncated by the 32 KiB SRAM summary. The timing notes live in
+[docs/timing-model.md](docs/timing-model.md).
 
 ## Quick start
-
-### Core
 
 Requires Zig 0.17.1.
 
 ```sh
 zig build test --summary all
 zig fmt --check build.zig build.zig.zon src tests tools
-zig build frame-dump
+zig build frame-dump                       # one deterministic fixture frame
+./tools/run_suite.ps1 -Suite 2 -Frames 400  # one test-suite section
 ```
-
-`zig build frame-dump` renders one deterministic frame of the built-in fixture
-into `zig-out/`. [`tools/run_suite.ps1`](tools/run_suite.ps1) boots one
-test-suite section and prints its score; see [tools/README.md](tools/README.md).
 
 ### Android
 
@@ -45,72 +56,37 @@ flutter install
 ```
 
 On networks where `download.flutter.io` is unreachable, set
-`FLUTTER_STORAGE_BASE_URL=https://storage.flutter-io.cn` first. See the
-[mobile shell](mobile/README.md) for the app layout, settings, and device checks.
+`FLUTTER_STORAGE_BASE_URL=https://storage.flutter-io.cn` first. See
+[mobile/README.md](mobile/README.md) for the app layout and device checks.
 
-## Android core library
+### Core library without Flutter
 
-The core can be built without Flutter. It needs the NDK only so the library can
-be linked against bionic:
+The C ABI only needs the NDK so the library links against bionic:
 
 ```sh
-zig build android-core -Doptimize=ReleaseSafe -Dandroid-ndk=<ndk root>
+zig build android-core        -Doptimize=ReleaseSafe -Dandroid-ndk=<ndk root>
 zig build android-core-x86_64 -Doptimize=ReleaseSafe -Dandroid-ndk=<ndk root>
 ```
 
-The [mobile C ABI](src/mobile.zig) exposes `hoshi_create`, `hoshi_create_system`,
-`hoshi_frame_width`, `hoshi_frame_height`, `hoshi_run_frame`, `hoshi_read_audio`,
-`hoshi_save_type`, `hoshi_save_size`, `hoshi_save_data`, `hoshi_load_save`, and
-`hoshi_destroy`. Creation copies the ROM bytes and returns null on failure.
-`hoshi_create` always builds a GBA machine; `hoshi_create_system` takes 0 GBA,
-1 GB, or 2 GBC and returns null for systems that are not implemented yet.
-`hoshi_frame_width`/`hoshi_frame_height` report the frame size (240x160 today),
-so hosts size their buffers from the machine instead of assuming it. A handle is
-single-threaded and destroyed once. A frame call takes a buffer of at least
-`width * height` `uint16_t` elements and a ten-bit pressed-key mask in GBA
-KEYINPUT order, writes row-major RGB555 (red in bits 0-4) at VBlank, and returns
-0 on success, 1 for invalid arguments, or 2 for a guest execution fault, leaving
-the output unchanged on failure. `hoshi_read_audio` copies interleaved stereo
-16-bit samples at 32768 Hz and returns how many it wrote. The `hoshi_save_*`
-calls describe, copy out, and restore the cartridge save device.
+[src/mobile.zig](src/mobile.zig) exposes `hoshi_create`, `hoshi_create_system`,
+`hoshi_frame_width`, `hoshi_frame_height`, `hoshi_run_frame`,
+`hoshi_read_audio`, `hoshi_save_type`, `hoshi_save_size`, `hoshi_save_data`,
+`hoshi_load_save`, and `hoshi_destroy`. A handle is single-threaded and
+destroyed once; `hoshi_run_frame` writes row-major RGB555 at VBlank and returns
+0 on success, 1 for invalid arguments, or 2 for a guest fault.
 
-## Project layout
+## Layout
 
 | Path | Purpose |
-|---|---|
-| `src/core/` | CPU, bus, DMA, timers, video, audio, and saves. |
+| --- | --- |
+| `src/core/` | CPU, bus, DMA, timers, video, audio, saves, HLE BIOS. |
 | `src/emulator.zig` | GBA frame loop wiring the modules together. |
 | `src/machine.zig` | System-neutral `Machine`/`System` used by hosts. |
 | `src/mobile.zig` | C ABI for the Android shell. |
 | `mobile/` | Flutter handheld shell. |
-| `tools/` | Frame dump and test-suite runner. |
+| `tools/` | Frame dump and test-suite runners. |
 | `tests/` | Deterministic fixtures and integration tests. |
-| `docs/` | Architecture, timing baselines, and host boundary notes. |
-
-## Validation
-
-| Suite section | Score |
-|---|---:|
-| BIOS math | 615/615 |
-| I/O read | 130/130 |
-| DMA | 1244/1244 |
-| Timer count-up | 534/936 |
-| Timer IRQ | 84/90 |
-| Memory | 1552/1552 |
-| Video | 0 failures |
-| Shifter | 0 failures |
-| Carry | 0 failures |
-| Multiply long | 0 failures |
-| Misc edge | 6 failures |
-| SIO read | 0 failures |
-| SIO timing | 2 failures |
-| Timing | 777 failures |
-
-The first six rows have a fixed result count; the rest report failures because
-those sections keep running until their own counters settle.
-
-Scores are measured with the public GBA test suite; the timing notes and
-remaining gaps live in [the timing model](docs/timing-model.md).
+| `docs/` | Architecture and timing notes. |
 
 ## Docs
 
@@ -120,8 +96,5 @@ remaining gaps live in [the timing model](docs/timing-model.md).
 - [Changelog](CHANGELOG.md)
 - [License](LICENSE): Mozilla Public License 2.0
 
-## License
-
-Copyright (c) 2026 LeafEvans. HoshiGBA is released under the
-[Mozilla Public License 2.0](LICENSE). Third-party code keeps its original
-notice; see [THIRD_PARTY.md](THIRD_PARTY.md).
+Copyright (c) 2026 LeafEvans. Third-party code keeps its original notice; see
+[THIRD_PARTY.md](THIRD_PARTY.md).
