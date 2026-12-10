@@ -140,7 +140,7 @@ pub const Timers = struct {
                 const ticks: u32 = @intCast(total >> shift);
                 ch.prescaler_cycles = @truncate(total & ((@as(u64, 1) << shift) - 1));
                 const to_wrap = ticksToWrap(ch.counter);
-                if (ticks >= to_wrap and ch.irqEnabled() and !ch.cascade()) {
+                if (ticks >= to_wrap and ch.irqEnabled()) {
                     if (deadlines) |at| {
                         if (at[idx] == 0) {
                             const offset = @max(1, (to_wrap << shift) -| phase);
@@ -219,6 +219,16 @@ test "phased reads see prescaler carry and cascade without mutating timers" {
     _ = timers.advance(63);
     try std.testing.expectEqual(@as(u16, 13), timers.readHalfPhase(0, false, 1));
     try std.testing.expectEqual(@as(u16, 12), timers.readHalf(0, false));
+}
+
+test "TM0 uses the direct IRQ deadline even with the cascade bit set" {
+    var timers: Timers = .{};
+    var deadlines: [4]u64 = @splat(0);
+    timers.writeReload(0, 0xffff);
+    timers.writeControl(0, 0x00c4);
+    try std.testing.expectEqual(@as(u16, 0x00c4), timers.readHalf(0, true));
+    try std.testing.expectEqual(irq_mod.timer0, timers.advanceTimed(1, 0, 100, &deadlines));
+    try std.testing.expectEqual(@as(u64, 101), deadlines[0]);
 }
 
 test "Timer cascade increments only on previous channel overflow" {

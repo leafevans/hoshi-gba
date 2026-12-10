@@ -433,7 +433,7 @@ pub const Bus = struct {
                         // (0x10000 - reload) ticks; after that the request needs the
                         // fixed delivery latency before the CPU can take it.
                         const ch = self.timers.channels[idx];
-                        if (ch.irqEnabled() and !ch.cascade()) {
+                        if (ch.irqEnabled() and (idx == 0 or !ch.cascade())) {
                             const ticks = (@as(u64, 0x1_0000) - ch.reload) << ch.prescalerShift();
                             self.timer_irq_at[idx] = self.now +% ticks +% irq_delivery_cycles;
                         }
@@ -844,7 +844,7 @@ test "a timer IRQ is scheduled from the channel's first overflow" {
     bus.now = 1000;
     // TM0: reload 0xFFFB, prescaler 1, IRQ and enable. The first overflow comes
     // five ticks later; the request needs the delivery latency after that.
-    try bus.write(u32, 0x0400_0100, 0x00c0fffb);
+    try bus.write(u32, 0x0400_0100, 0x00c4fffb); // TM0 has no cascade input.
     try std.testing.expectEqual(1000 + 5 + irq_delivery_cycles, bus.timer_irq_at[0]);
     // Stopping the channel withdraws the pending request.
     try bus.write(u16, 0x0400_0102, 0x0000);
