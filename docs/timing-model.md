@@ -12,7 +12,7 @@ How guest cycles are counted and where the model still misses.
   stops the timer, and returns the low half.
 - A calibration routine is measured before every test and subtracted, so only
   the incremental cost of the code under test matters.
-- Current score: 1595 of 2020 slots pass. The headless tool reads every result
+- Current score: 1662 of 2020 slots pass. The headless tool reads every result
   from the suite's debug console, so the score is the full matrix, not the
   truncated 32 KiB SRAM summary.
 
@@ -39,10 +39,11 @@ How guest cycles are counted and where the model still misses.
 
 ## Gaps
 
-1. The prefetch+sequential slots still miss: the stall's dependence on the
-   code region's sequential timing is only fitted for the plain slots.
-2. DMA transfers that touch ROM still miss their per-unit timing, and bursts
-   that cross a memory region need their own accounting.
+1. The 16-bit slow-sequential slots still miss by a few cycles across many
+   tests; the ARM side is down to a handful of prefetch+sequential cases.
+2. BIOS services and CpuSet still overrun the N/S slots, and DMA transfers that
+   touch ROM miss their per-unit timing; region-crossing bursts need their own
+   accounting.
 3. Interrupts land on instruction boundaries rather than cycle by cycle, which
    also shows in the timer sections.
 

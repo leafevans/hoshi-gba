@@ -335,6 +335,12 @@ pub const Cpu = struct {
         return wait;
     }
 
+    /// True in the WAITCNT slots that shorten the cartridge's sequential time
+    /// (WS0 seq = 1), where the prefetch buffer covers fewer multiply cycles.
+    fn slowSequentialSlot(bus: *const Bus) bool {
+        return bus.waitstates.prefetch and (bus.waitstates.raw & 0x10) != 0;
+    }
+
     fn isCartridgeRom(address: u32) bool {
         return address >> 24 >= 0x08 and address >> 24 <= 0x0d;
     }
@@ -367,8 +373,15 @@ pub const Cpu = struct {
         // A load pays one cycle for the non-sequential start; a store streams
         // immediately.
         if (!store) total += 1;
-        // The stalled wait also covers each unit's internal cycle.
-        _ = self.creditPrefetch(bus, @intCast(total + (count - 1)));
+        // The stalled wait also covers each unit's internal cycle. In the slow
+        // sequential slots the buffer saturates quickly: it covers the first
+        // few sequential units and no more.
+        const raw: i32 = @intCast(total + (count - 1));
+        if (slowSequentialSlot(bus)) {
+            self.prefetch_credit +|= @intCast(@min(raw + 4, 6));
+        } else {
+            _ = self.creditPrefetch(bus, raw);
+        }
         return total;
     }
 
@@ -844,7 +857,10 @@ pub const Cpu = struct {
         // added by the caller.
         const internal = multiplyCycles(rs_val, true) + @intFromBool(accumulate);
         _ = self.creditPrefetch(bus, @intCast(internal));
-        return 1 + internal;
+        // The cartridge cannot prefetch past the buffer during a long multiply;
+        // the internal cycles beyond the covered ones stay visible.
+        const extra: u32 = if (slowSequentialSlot(bus) and internal > 3) internal - 3 else 0;
+        return 1 + internal + extra;
     }
 
     fn armMulLong(self: *Cpu, bus: *Bus, word: u32) Error!u32 {
@@ -884,7 +900,8 @@ pub const Cpu = struct {
         // 1S + m internal cycles, plus one more when accumulating.
         const internal = multiplyCycles(s_val, signed) + if (accumulate) @as(u32, 2) else 1;
         _ = self.creditPrefetch(bus, @intCast(internal));
-        return 1 + internal;
+        const extra: u32 = if (slowSequentialSlot(bus) and internal > 3) internal - 3 else 0;
+        return 1 + internal + extra;
     }
 
     fn armSingleTransfer(self: *Cpu, bus: *Bus, word: u32) Error!u32 {
@@ -1487,7 +1504,10 @@ pub const Cpu = struct {
                 // The destination register is the multiplier operand.
                 const mul_internal = multiplyCycles(a, true);
                 _ = self.creditPrefetch(bus, @intCast(mul_internal));
-                cycles = 1 + mul_internal;
+                // The 16-bit fetch leaves two fewer cycles for the cartridge to
+                // prefetch during the multiply.
+                const extra: u32 = if (bus.waitstates.prefetch and mul_internal > 2) mul_internal - 2 else 0;
+                cycles = 1 + mul_internal + extra;
                 self.next_fetch_nonseq = true;
             },
             14 => {
