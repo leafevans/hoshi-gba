@@ -12,7 +12,9 @@ How guest cycles are counted and where the model still misses.
   stops the timer, and returns the low half.
 - A calibration routine is measured before every test and subtracted, so only
   the incremental cost of the code under test matters.
-- Current score: 777 failing results.
+- Current score: 1123 of 2020 slots pass. The headless tool reads every result
+  from the suite's debug console, so the score is the full matrix, not the
+  truncated 32 KiB SRAM summary.
 
 ## Current model
 
@@ -24,17 +26,22 @@ How guest cycles are counted and where the model still misses.
   refill.
 - WAITCNT follows the hardware derivations
   (`nonseq32 = nonseq16 + 1 + seq16`, `seq32 = 2 * seq16 + 1`).
-- The prefetch buffer fills during executed cycles (eight halfwords, one per
-  `seq16 + 1` cycles); a window hit makes the fetch free, and a data-access
-  stall refunds the sequential part the cartridge covered.
+- Instruction fetches always pay the code region's wait. While the CPU is busy
+  the cartridge prefetches ahead: the covered sequential loads shorten the
+  access, and the saving is credited against the instruction's total.
+- A multi-cycle instruction (multiply, block transfer) leaves the next fetch
+  non-sequential, and its own internal cycles are subject to the same prefetch
+  credit.
 
 ## Gaps
 
 1. Phase: the calibration routine's timer read sees the fetch phase but not the
-   instruction's data cycles (5 against 7 for ARM/ROM).
-2. Prefetch: the window model still hides too much; a nop with prefetch on
-   measures 1 where it should measure 6.
-3. Interrupts land on instruction boundaries rather than cycle by cycle, which
+   instruction's data cycles.
+2. DMA timing tests: a timed transfer is still charged atomically instead of
+   beat by beat, so the whole DMA block fails.
+3. BIOS service costs are close but per-slot calibration still misses a few
+   cycles, and bursts that cross a memory region need their own accounting.
+4. Interrupts land on instruction boundaries rather than cycle by cycle, which
    also shows in the timer sections.
 
 ## Plan
@@ -44,4 +51,5 @@ How guest cycles are counted and where the model still misses.
 2. Replace the window with refill/stall accounting that only hides what the
    cartridge could have loaded.
 3. Gate every step on the calibrated fixtures (for example the 469-cycle DMA
-   probe) and the timer sections; the timing score should fall from 777.
+   probe) and the timer sections, and keep the full-matrix score trending up.
+4. Model a timed DMA beat by beat so the DMA block can start matching.

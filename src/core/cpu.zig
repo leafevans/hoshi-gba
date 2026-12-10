@@ -86,6 +86,12 @@ pub const Cpu = struct {
     /// Multi-cycle instructions do not fetch ahead, so the next instruction
     /// fetch is non-sequential instead of sequential.
     next_fetch_nonseq: bool = false,
+    /// Cycles the prefetcher covered during this instruction; subtracted from
+    /// the instruction's total so a stall can also make an access cheaper.
+    prefetch_credit: u32 = 0,
+    /// PC value the pipeline exposes while the instruction executes (current
+    /// instruction plus the pipeline offset); the prefetcher tracks it.
+    pipeline_pc: u32 = 0,
 
     const flag_n: u32 = 1 << 31;
     const flag_z: u32 = 1 << 30;
@@ -198,6 +204,7 @@ pub const Cpu = struct {
 
     pub fn step(self: *Cpu, bus: *Bus) Error!u32 {
         bus.timer_phase = 0;
+        self.prefetch_credit = 0;
         const irq_ready = (self.cpsr & flag_i) == 0 and (bus.ime & 1) != 0 and (bus.ie & bus.irq_flags) != 0;
         if (!irq_ready) {
             self.irq_latency = 0;
@@ -248,6 +255,7 @@ pub const Cpu = struct {
         self.step_was_busy = false;
         self.fetch_addr = pc;
         if (self.isThumb()) {
+            self.pipeline_pc = pc +% 4;
             const half = try bus.read(u16, pc);
             self.instruction = half;
             // The pipeline holds the instruction two slots ahead, which is what
@@ -256,8 +264,11 @@ pub const Cpu = struct {
             const fetch_wait = self.fetchWait(bus, pc, 2, false);
             chargeFetch(bus, fetch_wait);
             const cycles = try thumb_table[half >> 6](self, bus, half);
-            return cycles + fetch_wait;
+            const total = (cycles + fetch_wait) -| self.prefetch_credit;
+            self.prefetch_credit = 0;
+            return total;
         }
+        self.pipeline_pc = pc +% 8;
         const word = try bus.read(u32, pc);
         bus.open_bus = @truncate(bus.read(u32, pc +% prefetch_arm_bytes) catch @as(u32, bus.open_bus));
         self.instruction = word;
@@ -269,15 +280,35 @@ pub const Cpu = struct {
         }
         const idx = (((word >> 20) & 0xff) << 4) | ((word >> 4) & 0xf);
         const cycles = try arm_table[idx](self, bus, word);
-        return cycles + fetch_wait;
+        const total = (cycles + fetch_wait) -| self.prefetch_credit;
+        self.prefetch_credit = 0;
+        return total;
     }
 
     fn fetchWait(self: *Cpu, bus: *Bus, pc: u32, bytes: u32, wide: bool) u32 {
+        _ = bytes;
         if (self.next_fetch_nonseq) {
             self.next_fetch_nonseq = false;
             return bus.waitstates.nonseq(pc, wide);
         }
-        return bus.prefetch.fetchCost(pc, bytes, bus.waitstates.seq(pc, wide));
+        return bus.waitstates.seq(pc, wide);
+    }
+
+    /// Let the cartridge prefetch cover part of a wait: while the CPU is busy the
+    /// cartridge fetches ahead, so the effective wait can be shorter than the
+    /// region's timing. The saving is credited against the instruction total.
+    fn creditPrefetch(self: *Cpu, bus: *Bus, raw: i32) u32 {
+        if (!bus.waitstates.prefetch or !isCartridgeRom(self.fetch_addr)) return 0;
+        const adjusted = bus.prefetch.stallData(
+            self.pipeline_pc,
+            raw,
+            bus.waitstates.seq(self.fetch_addr, false),
+            bus.waitstates.nonseq(self.fetch_addr, false),
+        );
+        if (adjusted >= raw) return 0;
+        const saving: u32 = @intCast(raw - adjusted);
+        self.prefetch_credit +|= saving;
+        return saving;
     }
 
     /// Extra cycles a data access by the current instruction costs on top of
@@ -286,15 +317,12 @@ pub const Cpu = struct {
     /// cartridge with prefetch enabled, the buffer hides the sequential part.
     fn dataWait(self: *Cpu, bus: *Bus, address: u32, wide: bool) u32 {
         const wait = bus.waitstates.data(self.fetch_addr, address, wide);
-        if (bus.waitstates.prefetch and isCartridgeRom(self.fetch_addr)) {
-            const adjusted = bus.prefetch.stallData(
-                self.fetch_addr,
-                wait,
-                bus.waitstates.seq(self.fetch_addr, false),
-                bus.waitstates.nonseq(self.fetch_addr, false),
-            );
-            return if (adjusted > 0) @intCast(adjusted) else 0;
-        }
+        // A cartridge access keeps the bus busy, so it does not benefit from
+        // the cartridge's own prefetching; other targets do. The stalled wait
+        // counts two internal cycles plus the target region's first access.
+        if (address >= bus_mod.rom_base) return wait;
+        const raw = bus.waitstates.nonseq(address, wide) + 2;
+        _ = self.creditPrefetch(bus, @intCast(raw));
         return wait;
     }
 
@@ -312,8 +340,25 @@ pub const Cpu = struct {
     fn burstWait(self: *Cpu, bus: *Bus, address: u32, count: u32) u32 {
         if (count == 0) return 0;
         const waits = bus.waitstates;
-        return waits.nonseq(address, true) + (count - 1) * waits.seq(address, true) +
-            (waits.nonseq(self.fetch_addr, true) - waits.seq(self.fetch_addr, true));
+        // Each unit pays its own region's timing; crossing into another region
+        // restarts the non-sequential access.
+        var total = waits.nonseq(address, true);
+        var previous = address >> 24;
+        var i: u32 = 1;
+        while (i < count) : (i += 1) {
+            const next = address +% i * 4;
+            const region = next >> 24;
+            if (region == previous) {
+                total += waits.seq(next, true);
+            } else {
+                total += waits.nonseq(next, true);
+                previous = region;
+            }
+        }
+        total += waits.nonseq(self.fetch_addr, true) - waits.seq(self.fetch_addr, true);
+        // The burst's stalled wait also counts each unit's internal cycle.
+        _ = self.creditPrefetch(bus, @intCast(total + (count - 1)));
+        return total;
     }
 
     /// BIOS IntrWait/VBlankIntrWait. The handler acknowledges sources by setting
@@ -740,7 +785,7 @@ pub const Cpu = struct {
         return 4;
     }
 
-    fn armMul(self: *Cpu, _: *Bus, word: u32) Error!u32 {
+    fn armMul(self: *Cpu, bus: *Bus, word: u32) Error!u32 {
         const accumulate = word & (1 << 21) != 0;
         const set_flags = word & (1 << 20) != 0;
         const rd: u4 = @truncate(word >> 16);
@@ -765,10 +810,12 @@ pub const Cpu = struct {
         self.next_fetch_nonseq = true;
         // 1S + (m + 1 for an accumulate) internal cycles; the fetch charge is
         // added by the caller.
-        return 1 + multiplyCycles(rs_val, true) + @intFromBool(accumulate);
+        const internal = multiplyCycles(rs_val, true) + @intFromBool(accumulate);
+        _ = self.creditPrefetch(bus, @intCast(internal));
+        return 1 + internal;
     }
 
-    fn armMulLong(self: *Cpu, _: *Bus, word: u32) Error!u32 {
+    fn armMulLong(self: *Cpu, bus: *Bus, word: u32) Error!u32 {
         const signed = word & (1 << 22) != 0;
         const accumulate = word & (1 << 21) != 0;
         const set_flags = word & (1 << 20) != 0;
@@ -803,7 +850,9 @@ pub const Cpu = struct {
         self.regs[15] +%= 4;
         self.next_fetch_nonseq = true;
         // 1S + m internal cycles, plus one more when accumulating.
-        return 1 + multiplyCycles(s_val, signed) + if (accumulate) @as(u32, 2) else 1;
+        const internal = multiplyCycles(s_val, signed) + if (accumulate) @as(u32, 2) else 1;
+        _ = self.creditPrefetch(bus, @intCast(internal));
+        return 1 + internal;
     }
 
     fn armSingleTransfer(self: *Cpu, bus: *Bus, word: u32) Error!u32 {
@@ -1294,7 +1343,7 @@ pub const Cpu = struct {
         return 1;
     }
 
-    fn thumbAlu(self: *Cpu, _: *Bus, op: u16) Error!u32 {
+    fn thumbAlu(self: *Cpu, bus: *Bus, op: u16) Error!u32 {
         const alu_op: u4 = @truncate(op >> 6);
         const rs: u3 = @truncate(op >> 3);
         const rd: u3 = @truncate(op);
@@ -1400,7 +1449,9 @@ pub const Cpu = struct {
                 self.regs[rd] = a *% b;
                 self.setNz(self.regs[rd]);
                 // The destination register is the multiplier operand.
-                cycles = 1 + multiplyCycles(a, true);
+                const mul_internal = multiplyCycles(a, true);
+                _ = self.creditPrefetch(bus, @intCast(mul_internal));
+                cycles = 1 + mul_internal;
                 self.next_fetch_nonseq = true;
             },
             14 => {
@@ -1709,26 +1760,21 @@ pub const Cpu = struct {
     }
 };
 
-test "a prefetched ROM fetch costs no wait" {
+test "prefetch does not shorten instruction fetches" {
     // movs r0, #1; movs r0, #2, executed from the mirrored ROM window.
     var rom: [0xc0]u8 = @splat(0);
     rom[0..4].* = .{ 0x01, 0x20, 0x02, 0x20 };
     var bus: Bus = .{ .rom = &rom };
-    // Prefetch on, and the ROM2 window left at 8 sequential wait cycles.
+    // Prefetch on, ROM2 left at 8 sequential wait cycles.
     bus.waitstates.adjust(0x4000);
     bus.prefetch.enabled = true;
     var cpu = Cpu.init();
     cpu.regs[15] = 0x0c00_0000;
     cpu.cpsr |= 1 << 5; // Thumb
 
-    // Cold buffer: the fetch pays the region's sequential wait.
-    const first = try cpu.step(&bus);
-    try std.testing.expectEqual(@as(u32, 9), first);
-    bus.prefetch.advance(cpu.regs[15], first, bus.waitstates.seq(cpu.regs[15], false));
-
-    // The cartridge prefetched the next halfword during those cycles.
-    const second = try cpu.step(&bus);
-    try std.testing.expectEqual(@as(u32, 1), second);
+    // Both fetches pay the sequential wait; prefetch only helps long operations.
+    try std.testing.expectEqual(@as(u32, 9), try cpu.step(&bus));
+    try std.testing.expectEqual(@as(u32, 9), try cpu.step(&bus));
 }
 
 test "ARM ADD wraps and sets flags followed by a conditional MOV" {

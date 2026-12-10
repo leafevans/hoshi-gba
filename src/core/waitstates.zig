@@ -109,33 +109,29 @@ pub const Waitstates = struct {
     }
 };
 
-/// Cartridge prefetch buffer (WAITCNT bit 14). The cartridge fetches
-/// sequentially ahead while the CPU executes; a fetch that lands inside the
-/// buffered window costs no wait cycles. The window holds at most eight
-/// halfwords ahead of the next fetch address, which bounds how much a long
-/// instruction can pre-load.
+/// Cartridge prefetch (WAITCNT bit 14). Instruction fetches always pay their
+/// region's wait; the cartridge uses the cycles of multi-cycle instructions and
+/// data accesses to fetch ahead, which shortens those accesses. The model keeps
+/// the address up to which it has fetched and derives the stall from it.
 pub const Prefetcher = struct {
     enabled: bool = false,
-    /// Cartridge addresses the buffer holds; a fetch inside this half-open
-    /// window costs no wait.
-    ready_start: u32 = 0,
-    ready_end: u32 = 0,
-    /// Cartridge address up to which sequential loads have been prefetched,
-    /// used by the data-access stall below.
+    /// Cartridge address up to which sequential loads have been prefetched.
     last_prefetched_pc: u32 = 0,
 
     pub fn reset(self: *Prefetcher) void {
-        self.ready_start = 0;
-        self.ready_end = 0;
         self.last_prefetched_pc = 0;
     }
 
-    /// Adjust a data access's wait while the cartridge prefetches. The
-    /// cartridge only hides sequential loads, so the access pays the
-    /// non-sequential cost minus what the buffer covered.
-    /// `seq16`/`nonseq16` are the executing code region's 16-bit wait cycles.
-    pub fn stallData(self: *Prefetcher, pc: u32, wait: u32, seq16: u32, nonseq16: u32) i32 {
-        if (!self.enabled) return @intCast(wait);
+    /// Adjust a wait while the cartridge prefetches: the cartridge fills its
+    /// buffer during the wait, and the sequential loads it completed then come
+    /// out of the wait entirely. `pc` is the pipeline PC (current instruction
+    /// plus the pipeline offset); `seq16`/`nonseq16` are the executing code
+    /// region's 16-bit wait cycles. Returns the adjusted wait, which can be
+    /// negative because the prefetched loads also cancel the instruction's own
+    /// non-sequential cycle.
+    pub fn stallData(self: *Prefetcher, pc: u32, wait_input: i32, seq16: u32, nonseq16: u32) i32 {
+        if (!self.enabled) return wait_input;
+        var wait = wait_input;
         const dist = self.last_prefetched_pc -% pc;
         var previous_loads: i32 = 0;
         var max_loads: i32 = 8;
@@ -146,108 +142,34 @@ pub const Prefetcher = struct {
         const s: i32 = @intCast(seq16);
         var stall: i32 = s + 1;
         var loads: i32 = 1;
-        const target: i32 = @intCast(wait);
-        while (stall < target and loads < max_loads) {
+        while (stall < wait and loads < max_loads) {
             stall += s;
             loads += 1;
         }
         self.last_prefetched_pc = pc +% (@as(u32, @intCast(loads + previous_loads - 1)) * 2);
-        var result = target;
-        if (stall > result) result = stall;
-        result -= @as(i32, @intCast(nonseq16)) - s;
-        result -= stall;
-        return result;
+        if (stall > wait) wait = stall;
+        wait -= @as(i32, @intCast(nonseq16)) - s;
+        wait -= stall;
+        return wait;
     }
 
-    /// Wait cycles for fetching `bytes` at `pc`, given the region's sequential
-    /// timing. A hit needs no wait: the cartridge loaded it during the previous
-    /// instruction.
-    pub fn fetchCost(self: *const Prefetcher, pc: u32, bytes: u32, seq: u32) u32 {
-        if (self.enabled and pc >= self.ready_start and pc +| bytes <= self.ready_end) return 0;
-        return seq;
-    }
-
-    /// Let the cartridge prefetch during `cycles` of execution, starting at the
-    /// next fetch address `pc`: one halfword every `seq16 + 1` cycles, capped at
-    /// eight halfwords. A fetch outside the current window refills from `pc`.
-    pub fn advance(self: *Prefetcher, pc: u32, cycles: u32, seq16: u32) void {
-        if (!self.enabled) return;
-        if (!isCartridgeRom(pc)) {
-            self.reset();
-            return;
-        }
-        // The buffer only ever holds data ahead of the next fetch, so stale
-        // bytes before it are dropped even when the window covers them.
-        if (pc < self.ready_start or pc > self.ready_end) self.ready_end = pc;
-        self.ready_start = pc;
-        // The suite runs WAITCNT and the program counter at their extremes, so
-        // every step saturates: the window still never exceeds eight halfwords.
-        const per_slot: u64 = @max(@as(u64, seq16) + 1, 1);
-        const slots: u64 = @min(@as(u64, cycles) / per_slot, 8);
-        const span: u32 = @intCast(slots * 2);
-        self.ready_end = @min(self.ready_end +| span, self.ready_start +| 16);
-    }
-
-    fn isCartridgeRom(address: u32) bool {
-        return address >> 24 >= 0x08 and address >> 24 <= 0x0d;
-    }
 };
 
-test "the prefetch stall refunds the sequential part a data access covered" {
+test "the prefetch stall takes the covered sequential loads off the wait" {
     var prefetcher = Prefetcher{ .enabled = true };
-    // A 32-bit cartridge read at WAITCNT 0: nine wait cycles, with sequential
-    // and non-sequential 16-bit cycles of two and four.
-    try std.testing.expectEqual(@as(i32, -2), prefetcher.stallData(0x0800_0000, 9, 2, 4));
-    try std.testing.expectEqual(@as(u32, 0x0800_0006), prefetcher.last_prefetched_pc);
+    // A two-cycle wait with two-cycle sequential code timing: the cartridge has
+    // one load in flight, so the wait becomes the internal cycle minus the
+    // non-sequential penalty and the covered load.
+    try std.testing.expectEqual(@as(i32, -2), prefetcher.stallData(0x0800_0008, 2, 2, 4));
+    try std.testing.expectEqual(@as(u32, 0x0800_0008), prefetcher.last_prefetched_pc);
 }
 
 test "the prefetch stall leaves the wait alone when disabled" {
     var prefetcher: Prefetcher = .{};
-    try std.testing.expectEqual(@as(i32, 9), prefetcher.stallData(0x0800_0000, 9, 2, 4));
+    try std.testing.expectEqual(@as(i32, 2), prefetcher.stallData(0x0800_0008, 2, 2, 4));
 }
 
-test "prefetch serves sequential ROM fetches from the buffer" {
-    var prefetcher = Prefetcher{ .enabled = true };
-    // No buffer yet: the first fetch pays the region's sequential wait.
-    try std.testing.expectEqual(@as(u32, 2), prefetcher.fetchCost(0x0800_0000, 2, 2));
-    prefetcher.advance(0x0800_0000, 6, 2);
-    // Six cycles at 3 cycles per halfword buffer two halfwords: 0x08000000..04.
-    try std.testing.expectEqual(@as(u32, 0), prefetcher.fetchCost(0x0800_0000, 2, 2));
-    try std.testing.expectEqual(@as(u32, 0), prefetcher.fetchCost(0x0800_0002, 2, 2));
-    try std.testing.expectEqual(@as(u32, 2), prefetcher.fetchCost(0x0800_0004, 2, 2));
-}
 
-test "prefetch never serves non-ROM code and resets after leaving it" {
-    var prefetcher = Prefetcher{ .enabled = true };
-    prefetcher.advance(0x0800_0000, 6, 2);
-    try std.testing.expectEqual(@as(u32, 0), prefetcher.fetchCost(0x0800_0000, 2, 2));
-    prefetcher.advance(0x0300_0000, 32, 0);
-    try std.testing.expectEqual(@as(u32, 5), prefetcher.fetchCost(0x0800_0000, 2, 5));
-}
-
-test "prefetch does not serve an address below the window" {
-    var prefetcher = Prefetcher{ .enabled = true };
-    prefetcher.advance(0x0800_0000, 6, 2);
-    prefetcher.advance(0x0800_0004, 6, 2);
-    try std.testing.expectEqual(@as(u32, 2), prefetcher.fetchCost(0x0800_0000, 2, 2));
-}
-
-test "prefetch survives extreme cycle and timing inputs" {
-    var prefetcher = Prefetcher{ .enabled = true };
-    // The timing suite runs WAITCNT and the program counter at their extremes;
-    // the window must clamp instead of overflowing.
-    prefetcher.advance(0x0800_0000, 0xffff_ffff, 0xffff_ffff);
-    try std.testing.expect(prefetcher.ready_end - prefetcher.ready_start <= 16);
-    // Leaving the cartridge window resets instead of carrying stale slots.
-    prefetcher.advance(0xffff_fffe, 0xffff_ffff, 0);
-    try std.testing.expectEqual(@as(u32, 0), prefetcher.ready_start);
-}
-
-test "prefetch stays off until WAITCNT enables it" {
-    var prefetcher = Prefetcher{};
-    prefetcher.advance(0x0800_0000, 64, 2);
-    try std.testing.expectEqual(@as(u32, 2), prefetcher.fetchCost(0x0800_0000, 2, 2));
-}
 
 test "WAITCNT programs the ROM windows and the save bus" {
     var waitstates = Waitstates{};
