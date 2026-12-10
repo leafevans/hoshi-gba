@@ -16,6 +16,11 @@ const waitstates_mod = @import("waitstates.zig");
 pub const rom_base: u32 = 0x0800_0000;
 pub const Error = error{UnmappedAddress};
 
+/// Cycles between a timer overflow and the point where the CPU may enter the
+/// interrupt. The request has to cross the bus and the ARM pipeline before it
+/// becomes visible at an instruction boundary.
+pub const irq_delivery_cycles: u64 = 7;
+
 /// Cartridge ROM is mirrored across the 32 MiB window above its base.
 const rom_mirror_mask: u32 = 0x01ff_ffff;
 const vram_bytes: usize = 0x18000;
@@ -101,6 +106,11 @@ pub const Bus = struct {
     /// A timer register write lands after the store's first cycle, so one
     /// cycle is charged before the write and the rest after it.
     timer_write_charge: u32 = 0,
+    /// Absolute emulator cycle at the start of the current instruction.
+    now: u64 = 0,
+    /// Absolute cycle at which each channel's pending timer interrupt becomes
+    /// deliverable (zero when that channel has no request in flight).
+    timer_irq_at: [4]u64 = @splat(0),
 
     /// The EEPROM owns 0x0D000000 unless a cartridge marker named another
     /// device, which is how a markerless ROM still autodetects.
@@ -392,6 +402,16 @@ pub const Bus = struct {
                     }
                     if (!was_enabled and self.timers.channels[idx].enabled()) {
                         self.timers.advanceChannel(idx, self.timerStartOffset());
+                        // A freshly started channel raises its first interrupt after
+                        // (0x10000 - reload) ticks; after that the request needs the
+                        // fixed delivery latency before the CPU can take it.
+                        const ch = self.timers.channels[idx];
+                        if (ch.irqEnabled() and !ch.cascade()) {
+                            const ticks = (@as(u64, 0x1_0000) - ch.reload) << ch.prescalerShift();
+                            self.timer_irq_at[idx] = self.now +% ticks +% irq_delivery_cycles;
+                        }
+                    } else if (was_enabled and !self.timers.channels[idx].enabled()) {
+                        self.timer_irq_at[idx] = 0;
                     }
                     return;
                 },
@@ -791,6 +811,18 @@ test "IME supports the IRQ handler's word read" {
     var bus: Bus = .{ .rom = &.{} };
     try bus.write(u32, 0x0400_0208, 0xffff_ffff);
     try std.testing.expectEqual(@as(u32, 1), try bus.read(u32, 0x0400_0208));
+}
+
+test "a timer IRQ is scheduled from the channel's first overflow" {
+    var bus: Bus = .{ .rom = &.{} };
+    bus.now = 1000;
+    // TM0: reload 0xFFFB, prescaler 1, IRQ and enable. The first overflow comes
+    // five ticks later; the request needs the delivery latency after that.
+    try bus.write(u32, 0x0400_0100, 0x00c0fffb);
+    try std.testing.expectEqual(1000 + 5 + irq_delivery_cycles, bus.timer_irq_at[0]);
+    // Stopping the channel withdraws the pending request.
+    try bus.write(u16, 0x0400_0102, 0x0000);
+    try std.testing.expectEqual(@as(u64, 0), bus.timer_irq_at[0]);
 }
 
 test "cartridge SRAM mirrors an erased 32 KiB byte bus" {

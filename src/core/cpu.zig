@@ -229,19 +229,20 @@ pub const Cpu = struct {
             self.irq_latency = 0;
             self.irq_armed = false;
         }
-        if (irq_ready and self.irq_armed and self.irq_latency == 0) {
-            self.irq_armed = false;
-            self.instruction = null;
-            // The BIOS IRQ handler records the acknowledged sources in 0x03007FF8,
-            // which is what IntrWait polls after the guest handler clears REG_IF.
-            self.bios_irq_ack = bus.ie & bus.irq_flags;
-            const bios_if = try bus.read(u16, bios_flag_word);
-            try bus.write(u16, bios_flag_word, bios_if | self.bios_irq_ack);
-            self.raiseIrq();
-            self.step_was_busy = true;
-            return 3;
+        // A timer interrupt is delivered at an absolute cycle: the request
+        // reaches the CPU after a fixed latency, and the first instruction
+        // boundary at or after that cycle takes it.
+        const timer_due = if (irq_ready) timerIrqDue(bus) else null;
+        if (timer_due) |index| {
+            bus.timer_irq_at[index] = 0;
+            return self.enterIrq(bus);
         }
-        if (irq_ready and !self.irq_armed) {
+        const timer_pending = irq_ready and timerIrqPending(bus);
+        if (irq_ready and !timer_pending and self.irq_armed and self.irq_latency == 0) {
+            self.irq_armed = false;
+            return self.enterIrq(bus);
+        }
+        if (irq_ready and !timer_pending and !self.irq_armed) {
             self.irq_armed = true;
             // A request still pending when the previous step retired no guest
             // instruction (the BIOS handler tail) is entered at once; a request
@@ -251,6 +252,43 @@ pub const Cpu = struct {
         const cycles = try self.stepInstruction(bus);
         if (self.irq_latency > 0) self.irq_latency -|= cycles;
         return cycles;
+    }
+
+    /// Channel whose timer request is due at the current instruction boundary.
+    fn timerIrqDue(bus: *const Bus) ?u2 {
+        for (bus.timer_irq_at, 0..) |at, index| {
+            if (at == 0 or bus.now < at) continue;
+            const channel: u2 = @intCast(index);
+            if ((bus.ie & bus.irq_flags & timerIrqBit(channel)) != 0) return channel;
+        }
+        return null;
+    }
+
+    /// True when a channel's timer request is scheduled but not due yet.
+    fn timerIrqPending(bus: *const Bus) bool {
+        for (bus.timer_irq_at, 0..) |at, index| {
+            const channel: u2 = @intCast(index);
+            if (at != 0 and (bus.ie & bus.irq_flags & timerIrqBit(channel)) != 0) return true;
+        }
+        return false;
+    }
+
+    fn timerIrqBit(channel: u2) u16 {
+        const shift: u4 = @intCast(3 + @as(u32, channel));
+        return @as(u16, 1) << shift;
+    }
+
+    /// Enter the emulated BIOS interrupt dispatcher.
+    fn enterIrq(self: *Cpu, bus: *Bus) Error!u32 {
+        self.instruction = null;
+        // The BIOS IRQ handler records the acknowledged sources in 0x03007FF8,
+        // which is what IntrWait polls after the guest handler clears REG_IF.
+        self.bios_irq_ack = bus.ie & bus.irq_flags;
+        const bios_if = try bus.read(u16, bios_flag_word);
+        try bus.write(u16, bios_flag_word, bios_if | self.bios_irq_ack);
+        self.raiseIrq();
+        self.step_was_busy = true;
+        return 3;
     }
 
     fn stepInstruction(self: *Cpu, bus: *Bus) Error!u32 {
@@ -2170,6 +2208,29 @@ test "CPU ignores IRQ when IME is zero or I flag is set" {
     cpu.setFlag(Cpu.flag_i, true);
     _ = try cpu.step(&bus);
     try std.testing.expectEqual(Mode.system, cpu.currentMode());
+}
+
+test "a pending timer IRQ is entered at its delivery deadline" {
+    var rom: [0x40]u8 = @splat(0);
+    for (0..rom.len / 4) |i| {
+        rom[i * 4 ..][0..4].* = .{ 0, 0, 0xa0, 0xe1 }; // ARM nop
+    }
+    var bus: Bus = .{ .rom = &rom, .ime = 1, .ie = 1 << 3, .irq_flags = 1 << 3 };
+    var cpu = Cpu.init();
+    cpu.setFlag(Cpu.flag_i, false);
+    cpu.regs[15] = bus_mod.rom_base;
+
+    // Before the deadline the CPU keeps executing instructions; at the deadline
+    // boundary the request is taken. The fitted entry latency does not apply.
+    bus.timer_irq_at[0] = 100;
+    bus.now = 99;
+    _ = try cpu.step(&bus);
+    try std.testing.expectEqual(Mode.system, cpu.currentMode());
+
+    bus.now = 100;
+    _ = try cpu.step(&bus);
+    try std.testing.expectEqual(Mode.irq, cpu.currentMode());
+    try std.testing.expectEqual(@as(u64, 0), bus.timer_irq_at[0]);
 }
 
 test "BIOS IRQ stub dispatches to 0x03007FFC handler and restores state" {
