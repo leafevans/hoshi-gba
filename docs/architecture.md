@@ -157,7 +157,7 @@ The public GBA test suite runs under the headless harness;
 | Timer count-up | 521/936 |
 | Timer IRQ | 84/90 |
 | DMA | 1244/1244 |
-| Memory | 1484/1552 |
+| Memory | 1552/1552 |
 | Video | 0 failures |
 | Shifter | 0 failures |
 | Carry | 0 failures |
@@ -168,9 +168,11 @@ The public GBA test suite runs under the headless harness;
 | Timing | 2020/2020 slots pass |
 
 The math cases check exact registers and flags after `ArcTan`, `ArcTan2`,
-`Sqrt`, `Div`, and `DivArm`. The memory score has an environmental ceiling:
-102 results read BIOS contents, which needs a real BIOS image, and 44 bake in
-the suite ROM's data layout.
+`Sqrt`, `Div`, and `DivArm`. The memory section passes fully: reads with no
+memory unit behind them report the pipeline's prefetched word or, in the BIOS
+window without an image, the service's word; the cartridge past the chip
+returns the Game Pak address pattern; and the copy services reject a source
+below EWRAM.
 
 ## Known limitations
 

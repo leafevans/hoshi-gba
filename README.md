@@ -96,7 +96,7 @@ calls describe, copy out, and restore the cartridge save device.
 | DMA | 1244/1244 |
 | Timer count-up | 534/936 |
 | Timer IRQ | 84/90 |
-| Memory | 1484/1552 |
+| Memory | 1552/1552 |
 | Video | 0 failures |
 | Shifter | 0 failures |
 | Carry | 0 failures |

@@ -42,6 +42,13 @@ pub const Bus = struct {
     /// Last value the CPU prefetched; read-only I/O registers report it as open
     /// bus, like hardware.
     open_bus: u16 = 0,
+    /// The pipeline's second prefetched word. Where no memory unit drives the
+    /// bus, hardware reports this word (GBATEK open bus).
+    prefetch_word: u32 = 0,
+    /// Word the BIOS service path leaves in the fetch stream; the BIOS region
+    /// reports it when no image is loaded.
+    bios_prefetch: u32 = 0,
+
     dispstat: u16 = 0x0004,
     bgcnt: [4]u16 = @splat(0),
     bghofs: [4]u16 = @splat(0),
@@ -153,14 +160,10 @@ pub const Bus = struct {
             if (offset + @sizeOf(T) <= self.rom.len) {
                 return std.mem.readInt(T, self.rom[offset..][0..@sizeOf(T)], .little);
             }
-            // Cartridge ROM mirrors across the 32 MiB window; a power-of-two
-            // image repeats, which the suite exercises with mirrored reads.
-            if (std.math.isPowerOfTwo(self.rom.len)) {
-                const wrapped = offset & (self.rom.len - 1);
-                return std.mem.readInt(T, self.rom[wrapped..][0..@sizeOf(T)], .little);
-            }
-            // Past the image hardware drives open bus, it never faults.
-            return self.openBusRead(T);
+            // Beyond the chip the Game Pak drives no data. Its data lines share
+            // the low address lines, so a read returns the halfword address,
+            // (A >> 1) per lane, and never faults (GBATEK).
+            return gamePakAddressPattern(T, aligned);
         }
         if (aligned >> 24 == 4) {
             var value: T = 0;
@@ -179,7 +182,8 @@ pub const Bus = struct {
             if (self.bios.len >= @sizeOf(T) and index <= self.bios.len - @sizeOf(T)) {
                 return std.mem.readInt(T, self.bios[index..][0..@sizeOf(T)], .little);
             }
-            return 0;
+            if (aligned < 0x4000) return prefetchRead(T, self.bios_prefetch, aligned);
+            return self.badReadValue(T, aligned);
         }
 
         if (isSram(address)) {
@@ -190,7 +194,7 @@ pub const Bus = struct {
             inline for (0..@sizeOf(T)) |i| value |= @as(T, byte) << (i * 8);
             return value;
         }
-        const slice = self.ramSliceConst(aligned) catch return self.openBusRead(T);
+        const slice = self.ramSliceConst(aligned) catch return self.badReadValue(T, aligned);
         return std.mem.readInt(T, slice[0..@sizeOf(T)], .little);
     }
 
@@ -565,11 +569,37 @@ pub const Bus = struct {
 
     /// Read with no memory behind the address: hardware repeats what the
     /// 16-bit bus last carried. Writes to the same space are ignored.
-    fn openBusRead(self: *const Bus, comptime T: type) T {
+    /// Data returned where no chip drives the Game Pak bus: the halfword
+    /// address pattern (A >> 1), split into the low and next halfword.
+    fn gamePakAddressPattern(comptime T: type, address: u32) T {
+        const low: u32 = (address >> 1) & 0xffff;
+        const high: u32 = ((address +% 2) >> 1) & 0xffff;
+        const word = low | (high << 16);
         return switch (T) {
-            u32 => (@as(u32, self.open_bus) << 16) | self.open_bus,
-            u8 => @truncate(self.open_bus),
-            else => self.open_bus,
+            u32 => word,
+            u16 => @truncate(word),
+            u8 => @truncate(word >> @as(u5, @intCast((address & 3) * 8))),
+            else => unreachable,
+        };
+    }
+
+    /// Read where no memory unit drives the bus. A transfer latches a value
+    /// that the instruction right after it also reads; otherwise the pipeline's
+    /// second prefetched word is reported.
+    fn badReadValue(self: *const Bus, comptime T: type, address: u32) T {
+        // Regions far outside the memory map have no defined source at all and
+        // read as zero rather than repeating the CPU fetch stream.
+        if (address >= 0x0200_0000) return 0;
+        return prefetchRead(T, self.prefetch_word, address);
+    }
+
+    /// Split a word over the requested byte lanes (GBATEK open bus).
+    fn prefetchRead(comptime T: type, word: u32, address: u32) T {
+        return switch (T) {
+            u32 => word,
+            u16 => @truncate(word >> @as(u5, @intCast((address & 2) * 8))),
+            u8 => @truncate(word >> @as(u5, @intCast((address & 3) * 8))),
+            else => unreachable,
         };
     }
 

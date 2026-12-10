@@ -217,6 +217,9 @@ pub const Cpu = struct {
     /// I/O reports that slot as open bus.
     const prefetch_thumb_bytes: u32 = 4;
     const prefetch_arm_bytes: u32 = 8;
+    /// The service path rejoins the caller through a short stub; its last
+    /// fetched word stays in the BIOS fetch stream.
+    const bios_service_prefetch: u32 = 0xE3A0_2004;
 
     pub fn step(self: *Cpu, bus: *Bus) Error!u32 {
         bus.timer_phase = 0;
@@ -271,7 +274,8 @@ pub const Cpu = struct {
             self.instruction = half;
             // The pipeline holds the instruction two slots ahead, which is what
             // read-only I/O reports as open bus.
-            bus.open_bus = bus.read(u16, pc +% prefetch_thumb_bytes) catch bus.open_bus;
+            bus.prefetch_word = bus.read(u16, pc +% prefetch_thumb_bytes) catch @truncate(bus.prefetch_word);
+            bus.open_bus = @truncate(bus.prefetch_word);
             var fetch = self.fetchWait(bus, pc, false);
             // After an internal load, the prefetch buffer serves the next ALU
             // instruction in the slow slots, so its fetch costs one cycle less.
@@ -282,7 +286,8 @@ pub const Cpu = struct {
         }
         self.pipeline_pc = pc +% 8;
         const word = try bus.read(u32, pc);
-        bus.open_bus = @truncate(bus.read(u32, pc +% prefetch_arm_bytes) catch @as(u32, bus.open_bus));
+        bus.prefetch_word = bus.read(u32, pc +% prefetch_arm_bytes) catch bus.prefetch_word;
+        bus.open_bus = @truncate(bus.prefetch_word);
         self.instruction = word;
         const fetch = self.fetchWait(bus, pc, true);
         bus.timer_phase = fetch;
@@ -489,6 +494,9 @@ pub const Cpu = struct {
 
     /// BIOS CpuSet: copy or fill control[0..20] units, 16- or 32-bit.
     fn biosCpuSet(self: *Cpu, bus: *Bus) Error!u32 {
+        // The service refuses a source below EWRAM (BIOS and unmapped space)
+        // and returns without touching the destination.
+        if (self.regs[0] < 0x0200_0000) return 0;
         const control = self.regs[2];
         const count: u32 = control & 0x1f_ffff;
         // Control bit 26 selects 32-bit units; bit 24 selects fill.
@@ -507,7 +515,9 @@ pub const Cpu = struct {
             }
             cycles += 3;
             if (word) {
-                const value: u32 = if (fill) src else try bus.read(u32, src);
+                // The copy engine reads across the bus, so an address no unit
+                // drives returns its latch instead of the CPU prefetch.
+                const value: u32 = if (fill) src else try bus.readDma(u32, src);
                 try bus.write(u32, dst, value);
                 if (!fill) src +%= 4;
                 dst +%= 4;
@@ -517,9 +527,9 @@ pub const Cpu = struct {
                 const value: u16 = if (fill)
                     @truncate(src)
                 else if (src & 1 != 0)
-                    try bus.read(u8, src)
+                    try bus.readDma(u8, src)
                 else
-                    try bus.read(u16, src);
+                    try bus.readDma(u16, src);
                 try bus.write(u16, dst, value);
                 if (!fill) src +%= 2;
                 dst +%= 2;
@@ -531,6 +541,8 @@ pub const Cpu = struct {
     /// BIOS CpuFastSet: 32-bit copy of control[0..20] words, rounded up to
     /// a multiple of eight; bit 24 fills instead of copying.
     fn biosCpuFastSet(self: *Cpu, bus: *Bus) Error!u32 {
+        // See biosCpuSet: a source below EWRAM is rejected.
+        if (self.regs[0] < 0x0200_0000) return 0;
         const control = self.regs[2];
         const requested = control & 0x1f_ffff;
         const count = (requested + 7) & ~@as(u32, 7);
@@ -548,7 +560,7 @@ pub const Cpu = struct {
                 cycles += bus.waitstates.seq(src, true) + bus.waitstates.seq(dst, true);
             }
             cycles += 3;
-            const value: u32 = if (fill) src else try bus.read(u32, src);
+            const value: u32 = if (fill) src else try bus.readDma(u32, src);
             try bus.write(u32, dst, value);
             if (!fill) src +%= 4;
             dst +%= 4;
@@ -1252,12 +1264,16 @@ pub const Cpu = struct {
 
     fn armSwi(self: *Cpu, bus: *Bus, word: u32) Error!u32 {
         const comment: u8 = @truncate(word >> 16);
-        return try self.callBiosSwi(bus, comment, 4);
+        const cycles = try self.callBiosSwi(bus, comment, 4);
+        bus.bios_prefetch = bios_service_prefetch;
+        return cycles;
     }
 
     fn thumbSwi(self: *Cpu, bus: *Bus, op: u16) Error!u32 {
         const comment: u8 = @truncate(op);
-        return try self.callBiosSwi(bus, comment, 2);
+        const cycles = try self.callBiosSwi(bus, comment, 2);
+        bus.bios_prefetch = bios_service_prefetch;
+        return cycles;
     }
 
     /// SWI 0x00. This core does not execute the BIOS boot code, so the reset
