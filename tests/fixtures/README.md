@@ -97,3 +97,22 @@ not copied from the preceding composited row. This is an emulator
 observation, not a hardware result.
 
 The HoshiGBA instruction trace places the reopen stores at scanline cycles 50, 51, 52, 53, 54, 55, 56, 57, 58, 59 with no intervening disabled scanline, and 50, 51, 53, 54, 55, 56, 57, 58 with one. These are instruction-start timestamps, not MMIO bus phases. The two histories cover overlapping phases; the current renderer shows the same two-pixel prefix in both.
+
+## Timer prescaler start probe
+
+[timer_prescale.s](<timer_prescale.s>) starts TM0 at eight TM1 phases (0, 8,
+..., 56 modulo 64). It runs /1 first (reload `0xFFC0`), then /64 (reload
+`0xFFFE`). Each three-byte SRAM record contains the low byte of TM1 before
+enabling TM0, then the elapsed cycles when polling observes the first
+increment and the overflow flag. Byte 48 is `0x5A` on completion. These
+measurements include polling and timer-read overhead.
+
+```powershell
+zig cc -target arm-freestanding-eabi -mcpu=arm7tdmi -nostdlib '-Wl,-T,tests/fixtures/gba_rom.ld' tests/fixtures/timer_prescale.s -o .zig-cache/timer-prescale.elf
+zig objcopy -O binary -j .text .zig-cache/timer-prescale.elf .zig-cache/timer-prescale.gba
+./zig-out/bin/hoshi_dump_frame.exe --sram .zig-cache/timer-prescale.gba .zig-cache/timer-prescale.sav 0 0 0
+```
+
+The ROM has a zero-filled logo. SHA-256: `8a527345c8c25a8519f53110f2141bd0b5582902f2589c1205049f008c9d74e2`.
+HoshiGBA observes the first increment and overflow after 21 and 78 cycles
+for /1, and 84 and 148 cycles for /64, at every sampled phase.
