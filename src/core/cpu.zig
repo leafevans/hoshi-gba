@@ -10,6 +10,8 @@ const std = @import("std");
 const arm_mul = @import("arm_mul.zig");
 const bus_mod = @import("bus.zig");
 const bios_mod = @import("bios.zig");
+const irq_mod = @import("irq.zig");
+const video_mod = @import("video.zig");
 const Bus = bus_mod.Bus;
 
 pub const Error = bus_mod.Error || error{UnsupportedInstruction};
@@ -203,16 +205,13 @@ pub const Cpu = struct {
         self.regs[15] = 0x0000_0018;
     }
 
-    /// Interrupt entry cost: the fitted value that reproduces the measured
-    /// peripheral timing in the regression fixtures (see the suite baselines).
-    /// Interrupt path costs fitted against the timer suites: the pipeline delay
-    /// before the exception is entered, then the BIOS prologue and epilogue the
-    /// HLE stub stands in for.
+    // Fallback delay for sources without a timestamp.
     const irq_entry_cycles: u32 = 5;
     /// Halt exit: BIOS halt loop unwinds through the BIOS return path.
     const halt_exit_cycles: u32 = 32;
     const bios_entry_cycles: u32 = 17;
-    const bios_exit_cycles: u32 = 12;
+    // Six stack reads plus LDM setup/internal cycles, then a PC refill.
+    const bios_exit_cycles: u32 = 8 + 3;
     /// Instructions the pipeline holds ahead of the one executing; read-only
     /// I/O reports that slot as open bus.
     const prefetch_thumb_bytes: u32 = 4;
@@ -222,60 +221,43 @@ pub const Cpu = struct {
     const bios_service_prefetch: u32 = 0xE3A0_2004;
 
     pub fn step(self: *Cpu, bus: *Bus) Error!u32 {
+        defer bus.dma_bus_pending = false;
         bus.timer_phase = 0;
         self.prefetch_credit = 0;
-        const irq_ready = (self.cpsr & flag_i) == 0 and (bus.ime & 1) != 0 and (bus.ie & bus.irq_flags) != 0;
-        if (!irq_ready) {
+        const pending = if ((self.cpsr & flag_i) == 0 and (bus.ime & 1) != 0) bus.ie & bus.irq_flags else 0;
+        var deferred = false;
+        var timers: u4 = @truncate(pending >> 3);
+        while (timers != 0) {
+            const index = @ctz(timers);
+            const at = bus.timer_irq_at[index];
+            if (at != 0) {
+                if (bus.now >= at) {
+                    bus.timer_irq_at[index] = 0;
+                    return self.enterIrq(bus);
+                }
+                deferred = true;
+            }
+            timers &= timers - 1;
+        }
+        if (pending == 0) {
             self.irq_latency = 0;
             self.irq_armed = false;
-        }
-        // A timer interrupt is delivered at an absolute cycle: the request
-        // reaches the CPU after a fixed latency, and the first instruction
-        // boundary at or after that cycle takes it.
-        const timer_due = if (irq_ready) timerIrqDue(bus) else null;
-        if (timer_due) |index| {
-            bus.timer_irq_at[index] = 0;
-            return self.enterIrq(bus);
-        }
-        const timer_pending = irq_ready and timerIrqPending(bus);
-        if (irq_ready and !timer_pending and self.irq_armed and self.irq_latency == 0) {
-            self.irq_armed = false;
-            return self.enterIrq(bus);
-        }
-        if (irq_ready and !timer_pending and !self.irq_armed) {
-            self.irq_armed = true;
-            // A request still pending when the previous step retired no guest
-            // instruction (the BIOS handler tail) is entered at once; a request
-            // raised by a retiring instruction first drains the pipeline.
-            self.irq_latency = if (self.step_was_busy) 0 else irq_entry_cycles;
+        } else if (!deferred) {
+            if (self.irq_armed and self.irq_latency == 0) {
+                self.irq_armed = false;
+                return self.enterIrq(bus);
+            }
+            if (!self.irq_armed) {
+                self.irq_armed = true;
+                // A request still pending when the previous step retired no guest
+                // instruction (the BIOS handler tail) is entered at once; a request
+                // raised by a retiring instruction first drains the pipeline.
+                self.irq_latency = if (self.step_was_busy) 0 else irq_entry_cycles;
+            }
         }
         const cycles = try self.stepInstruction(bus);
         if (self.irq_latency > 0) self.irq_latency -|= cycles;
         return cycles;
-    }
-
-    /// Channel whose timer request is due at the current instruction boundary.
-    fn timerIrqDue(bus: *const Bus) ?u2 {
-        for (bus.timer_irq_at, 0..) |at, index| {
-            if (at == 0 or bus.now < at) continue;
-            const channel: u2 = @intCast(index);
-            if ((bus.ie & bus.irq_flags & timerIrqBit(channel)) != 0) return channel;
-        }
-        return null;
-    }
-
-    /// True when a channel's timer request is scheduled but not due yet.
-    fn timerIrqPending(bus: *const Bus) bool {
-        for (bus.timer_irq_at, 0..) |at, index| {
-            const channel: u2 = @intCast(index);
-            if (at != 0 and (bus.ie & bus.irq_flags & timerIrqBit(channel)) != 0) return true;
-        }
-        return false;
-    }
-
-    fn timerIrqBit(channel: u2) u16 {
-        const shift: u4 = @intCast(3 + @as(u32, channel));
-        return @as(u16, 1) << shift;
     }
 
     /// Enter the emulated BIOS interrupt dispatcher.
@@ -284,6 +266,7 @@ pub const Cpu = struct {
         // The BIOS IRQ handler records the acknowledged sources in 0x03007FF8,
         // which is what IntrWait polls after the guest handler clears REG_IF.
         self.bios_irq_ack = bus.ie & bus.irq_flags;
+        bus.irq_guest_ack = 0;
         const bios_if = try bus.read(u16, bios_flag_word);
         try bus.write(u16, bios_flag_word, bios_if | self.bios_irq_ack);
         self.raiseIrq();
@@ -626,8 +609,9 @@ pub const Cpu = struct {
             }
             return bios_entry_cycles;
         }
-        // The BIOS dispatcher acknowledges the serviced sources on exit.
-        bus.irq_flags &= ~self.bios_irq_ack;
+        // Keep the HLE fallback for unacknowledged sources, but preserve
+        // requests raised again after the guest cleared the old flag.
+        bus.irq_flags &= ~(self.bios_irq_ack & ~bus.irq_guest_ack);
         self.bios_irq_ack = 0;
         var sp = self.regs[13];
         const restore_regs = [_]u4{ 0, 1, 2, 3, 12, 14 };
@@ -1323,6 +1307,7 @@ pub const Cpu = struct {
         bus.ime = 0;
         bus.dma = .{};
         bus.timers = .{};
+        bus.timer_irq_at = @splat(0);
         self.regs = @splat(0);
         self.banked_sp = @splat(0);
         self.banked_lr = @splat(0);
@@ -1385,7 +1370,24 @@ pub const Cpu = struct {
                 // BIOS halt loop notices the request and unwinds its BIOS
                 // frame before returning; that exit is much slower than an
                 // ordinary SWI epilogue.
-                if (bus.ie & bus.irq_flags == 0) return 3;
+                if (bus.ie & bus.irq_flags == 0) {
+                    // A serial completion can wake Halt between two polls.
+                    var poll: u32 = 3;
+                    if (comment == 0x02) {
+                        if (bus.ie & irq_mod.serial != 0) {
+                            if (bus.sio.cyclesUntilIrq()) |remaining| poll = @min(poll, remaining -| bus.timer_phase);
+                        }
+                        if (bus.ie & irq_mod.hblank != 0 and bus.dispstat & 0x10 != 0) {
+                            const line_cycle: u32 = @intCast(bus.now % video_mod.cycles_per_line);
+                            const remaining = if (line_cycle < video_mod.hblank_start)
+                                video_mod.hblank_start - line_cycle
+                            else
+                                video_mod.cycles_per_line - line_cycle + video_mod.hblank_start;
+                            poll = @min(poll, remaining -| bus.timer_phase);
+                        }
+                    }
+                    return poll;
+                }
                 return self.retireCycles(insn_size, halt_exit_cycles);
             },
             0x04 => { // IntrWait
@@ -2269,6 +2271,42 @@ test "BIOS IRQ stub dispatches to 0x03007FFC handler and restores state" {
     try std.testing.expectEqual(@as(u32, 0x42), cpu.regs[4]);
 }
 
+test "IRQ return preserves a timer request raised after the guest ack" {
+    var bus: Bus = .{ .rom = &.{}, .ie = irq_mod.timer0, .irq_flags = irq_mod.timer0 };
+    var cpu = Cpu.init();
+    _ = try cpu.enterIrq(&bus);
+    _ = try cpu.stepBiosIrqStub(&bus, 0x18);
+
+    try bus.write(u16, 0x0400_0202, irq_mod.timer0);
+    bus.timers.writeReload(0, 0xffff);
+    bus.timers.writeControl(0, 0x00c0);
+    bus.advanceTimers(30, 1, 0);
+    _ = try cpu.stepBiosIrqStub(&bus, 0x20);
+    try std.testing.expectEqual(irq_mod.timer0, bus.irq_flags);
+    try std.testing.expectEqual(@as(u64, 38), bus.timer_irq_at[0]);
+}
+
+test "IRQ epilogue instruction timing in internal memory" {
+    const base = 0x0300_0100;
+    const stack = 0x0300_0200;
+    var bus: Bus = .{ .rom = &.{} };
+    try bus.write(u32, base, 0xe8bd_500f); // ldmia sp!, {r0-r3, r12, lr}
+    try bus.write(u32, base + 4, 0xe25e_f004); // subs pc, lr, #4
+    try bus.write(u32, stack + 20, base + 12);
+    var cpu = Cpu.init();
+    cpu.setMode(.irq);
+    cpu.spsr = @backingInt(Mode.system);
+    cpu.regs[13] = stack;
+    cpu.regs[15] = base;
+
+    const restore = try cpu.step(&bus);
+    const refill = try cpu.step(&bus);
+    try std.testing.expectEqual(@as(u32, 8), restore);
+    try std.testing.expectEqual(@as(u32, 3), refill);
+    try std.testing.expectEqual(@as(u32, base + 8), cpu.regs[15]);
+    try std.testing.expectEqual(Mode.system, cpu.currentMode());
+}
+
 test "CpuSet copies and fills, CpuFastSet rounds to eight words" {
     var bus: Bus = .{ .rom = &.{} };
     var cpu = Cpu.init();
@@ -2351,6 +2389,49 @@ test "Halt wakes after the BIOS halt exit latency" {
     try std.testing.expectEqual(bus_mod.rom_base + 2, cpu.regs[15]);
     // The ROM fetch adds its sequential wait on top of the BIOS exit cost.
     try std.testing.expect(cycles >= Cpu.halt_exit_cycles);
+}
+
+test "the next instruction sees the DMA latch instead of open bus" {
+    const rom = [_]u8{ 0x08, 0x68, 0x08, 0x68, 0x00, 0x20, 0x00, 0x40 }; // ldr twice
+    var bus: Bus = .{ .rom = &rom };
+    var cpu = Cpu.init();
+    cpu.setFlag(Cpu.flag_t, true);
+    cpu.regs[1] = 0x1000_0000;
+    bus.dma_bus = 0xdead_0000;
+    bus.dma_bus_pending = true;
+
+    _ = try cpu.step(&bus);
+    try std.testing.expectEqual(@as(u32, 0xdead_0000), cpu.regs[0]);
+    _ = try cpu.step(&bus);
+    try std.testing.expectEqual(@as(u32, 0x4000_4000), cpu.regs[0]);
+}
+
+test "Halt polls no later than an enabled HBlank edge" {
+    var bus: Bus = .{ .rom = &.{}, .ie = irq_mod.hblank, .dispstat = 0x10 };
+    bus.now = video_mod.cycles_per_line * 3 + video_mod.hblank_start - 2;
+    var cpu = Cpu.init();
+    cpu.regs[15] = 0x0300_0000;
+    try bus.write(u32, cpu.regs[15], 0xef02_0000);
+    try std.testing.expectEqual(@as(u32, 2), try cpu.step(&bus));
+    try std.testing.expectEqual(@as(u32, 0x0300_0000), cpu.regs[15]);
+}
+
+test "Halt stops polling when an enabled serial IRQ becomes due" {
+    const pc = 0x0300_0000;
+    var bus: Bus = .{ .rom = &.{}, .ie = irq_mod.serial };
+    var cpu = Cpu.init();
+    cpu.regs[15] = pc;
+    try bus.write(u32, pc, 0xef02_0000); // swi Halt
+    try bus.write(u16, 0x0400_0128, 0x4083);
+    bus.sio.advance(63);
+
+    try std.testing.expectEqual(@as(u32, 1), try cpu.step(&bus));
+    try std.testing.expectEqual(@as(u32, pc), cpu.regs[15]);
+    bus.sio.advance(1);
+    try std.testing.expect(bus.sio.takeIrq());
+    bus.irq_flags = irq_mod.serial;
+    _ = try cpu.step(&bus);
+    try std.testing.expectEqual(@as(u32, pc + 4), cpu.regs[15]);
 }
 
 test "IntrWait discards the stale acknowledgement once and enables IME" {

@@ -82,19 +82,12 @@ pub const Emulator = struct {
                     return err;
                 };
             self.total_cycles += cycles;
-            // A timer register write already charged its first cycle before the
-            // write landed; the rest of the instruction ticks afterwards. A
-            // newly enabled channel starts after that instruction, so its
-            // remaining cycles are not counted.
+            // Timer writes charge their first cycle before changing registers.
             const charge = self.bus.timer_write_charge;
             self.bus.timer_write_charge = 0;
             self.bus.timer_phase = 0;
             const started = self.bus.timers.enabledMask() & ~enabled_before;
-            // Timer reads during the instruction saw the fetch phase virtually;
-            // the channels advance once, by the instruction's real total.
-            const remaining = cycles -| charge;
-            self.bus.scheduleTimerIrqs(self.bus.now + charge, remaining);
-            self.bus.irq_flags |= self.bus.timers.advanceSkipping(remaining, started);
+            self.bus.advanceTimers(self.bus.now + charge, cycles -| charge, started);
             // Direct sound plays one FIFO sample per selected timer overflow.
             if (self.bus.timers.last_overflows & 1 != 0) self.bus.sound.timerOverflow(0);
             if (self.bus.timers.last_overflows & 2 != 0) self.bus.sound.timerOverflow(1);

@@ -17,6 +17,7 @@ const usage =
     "  hoshi_dump_frame --sram-debug <rom.gba> <out.sav> <log> <key-mask>...\n" ++
     "  hoshi_dump_frame --trace-pc <rom.gba> <key-mask>...\n" ++
     "  hoshi_dump_frame --trace-timer <rom.gba> <key-mask>...\n" ++
+    "  hoshi_dump_frame --trace-sio <rom.gba> <key-mask>...\n" ++
     "  hoshi_dump_frame --trace-timing <steps> <rom.gba> <key-mask>...\n";
 
 /// Debug-console and save-bus capture used by the test harnesses.
@@ -106,6 +107,13 @@ pub fn main(init: std.process.Init) !void {
         }
         return;
     }
+    if (is(args[1], "--trace-sio")) {
+        if (args.len < 3) return error.InvalidArguments;
+        const emu = try loadRom(init, args[2], null);
+        emu.hook = traceSio;
+        try runKeyed(emu, args[3..]);
+        return;
+    }
     if (is(args[1], "--trace-timer")) {
         if (args.len < 3) return error.InvalidArguments;
         const emu = try loadRom(init, args[2], null);
@@ -186,6 +194,37 @@ fn dumpFrame(
     var bytes: [gba.screen_width * gba.screen_height * 2]u8 = undefined;
     for (emu.framebuffer(), 0..) |pixel, i| std.mem.writeInt(u16, bytes[i * 2 ..][0..2], pixel, .little);
     try writeOut(init, output, &bytes);
+}
+
+var serial_trace: struct {
+    cycle: u64 = 0,
+    remaining: u32 = 0,
+    measuring: bool = false,
+} = .{};
+
+fn traceSio(emu: *const gba.Emulator) void {
+    const cycle = emu.total_cycles;
+    const pc = emu.cpu.regs[15];
+    const sio = &emu.bus.sio;
+    const timer = emu.bus.timers.channels[0];
+    const irq = emu.bus.irq_flags & 0x80 != 0;
+    var measuring = serial_trace.measuring;
+    if (sio.remaining > serial_trace.remaining) {
+        measuring = timer.enabled();
+        std.debug.print("serial start={d} pc={x:0>8} control={x:0>4} remaining={d}\n", .{ serial_trace.cycle, pc, sio.siocnt, sio.remaining });
+    }
+    if (serial_trace.remaining != 0 and sio.remaining == 0) {
+        std.debug.print("serial completion={d} observed={d} pc={x:0>8} if={}\n", .{ serial_trace.cycle + serial_trace.remaining, cycle, pc, irq });
+    }
+    if (irq and pc == 0x18) std.debug.print("serial IRQ vector={d}\n", .{cycle});
+    if (irq and !emu.cpu.isThumb() and emu.cpu.instruction == 0xef02_0000 and sio.remaining == 0 and cycle - serial_trace.cycle > 3) {
+        std.debug.print("halt returns={d} pc={x:0>8} cost={d}\n", .{ cycle, pc, cycle - serial_trace.cycle });
+    }
+    if (measuring and !timer.enabled()) {
+        std.debug.print("timer stopped by={d} pc={x:0>8} count={x}\n", .{ cycle, pc, timer.counter });
+        measuring = false;
+    }
+    serial_trace = .{ .cycle = cycle, .remaining = sio.remaining, .measuring = measuring };
 }
 
 var last_control: u16 = 0;

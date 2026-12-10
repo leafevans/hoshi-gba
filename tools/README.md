@@ -30,24 +30,29 @@ Modes, in the order the tool dispatches them:
 - `--sram-debug <rom> <out.sav> <log> <keys...>`: also captures the debug console
   to `<log>` and the guest's numeric log to `<log>.log`. The numeric sidecar is
   the complete, untruncated result list, so it is what the timing harness reads.
-- `--trace-pc`, `--trace-timer`, `--trace-timing <steps>`: print the guest PC per
-  frame, timer/IRQ changes, or per-instruction fetch/body/credit accounting. The
-  last two are the quickest way to localise a hang or a timing mismatch.
+- `--trace-pc`, `--trace-timer`, `--trace-timing <steps>`: print frame PCs,
+  timer/IRQ changes, or per-instruction cycle accounting.
+- `--trace-sio`: compare serial completion with the boundary that observes it;
+  report the ARM Halt return, IRQ vector, and TM0 stop when observed.
 
 ## Suite baselines
 
-The test ROM is rebuilt outside the repository and is not committed: clone the
-public [GBA test suite](https://github.com/mgba-emu/suite) and run `make` in
-the `devkitpro/devkitarm` image. `run_suite.ps1` drives the menu (20 idle frames, one
-Down press per suite, A to start, then idle frames) and reads the section's
-result log:
+The ROM is not vendored. Build a pinned revision of the public
+[GBA test suite](https://github.com/mgba-emu/suite) with `make` in the
+`devkitpro/devkitarm` image. `run_suite.ps1` drives the menu and counts
+explicit results in the debug console. It rejects incomplete captures and
+leaves video unscored:
 
 ```powershell
 zig build frame-dump
 .\tools\run_suite.ps1 -Suite 4 -Frames 200 -Rom path\to\suite.gba
 ```
 
-The baseline table below was measured with the same navigation:
+The baseline uses the [official r94 archive](https://s3.amazonaws.com/mgba/tests/suite-v0-r94.zip),
+source revision `e6942030d25ffe3ba76c72b73a86da073ec857cc`. The extracted ROM
+SHA-256 is `8cf68cd31c5468a70aca8a1c5b63dc372fe755c40b446cf6aa6d0fc6e3a1f035`.
+Misc Edge's numeric failure log prints expected before actual; the pass/fail
+counts are unaffected.
 
 | Suite | Result |
 | --- | --- |
@@ -57,10 +62,11 @@ The baseline table below was measured with the same navigation:
 | BIOS math | 615/615 pass |
 | Timer IRQ | 90/90 pass |
 | I/O read | 130/130 pass |
-| Timer count-up | 549/936 pass |
-| Video / Shifter / Carry / Multiply long / SIO read | 0 failures |
-| SIO timing | 4 failures |
-| Misc edge | 7 failures |
+| Timer count-up | 691/936 pass |
+| Shifter / Carry / Multiply long / SIO read | All pass |
+| Video | Visual comparison required |
+| SIO timing | 4/4 pass |
+| Misc edge | 7/12 pass |
 
 Scores are read from the suite's full debug-console matrix, not the truncated
 32 KiB SRAM summary. See the [timing model](../docs/timing-model.md) for what

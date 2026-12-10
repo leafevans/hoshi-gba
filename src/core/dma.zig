@@ -240,6 +240,7 @@ pub const Dma = struct {
                 try transferUnit(bus, ch, src_ctrl, dst_ctrl, ch.internal_count - i);
             }
 
+            if (units != 0) bus.dma_bus_pending = true;
             if (ch.irqEnabled()) {
                 result.irq_mask |= irq_mod.dma(@intCast(idx));
             }

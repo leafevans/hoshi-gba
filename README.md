@@ -22,11 +22,12 @@ fixtures. Commercial ROM compatibility is not claimed.
 | DMA | 1244/1244 |
 | BIOS math | 615/615 |
 | I/O read | 130/130 |
-| Timer count-up | 549/936 |
+| Timer count-up | 691/936 |
 | Timer IRQ | **90/90** |
-| Video / Shifter / Carry / Multiply long / SIO read | 0 failures |
-| Misc edge | 7 failures |
-| SIO timing | 4 failures |
+| Shifter / Carry / Multiply long / SIO read | All pass |
+| Video | Visual comparison required |
+| Misc edge | 7/12 |
+| SIO timing | 4/4 |
 
 The headless harness reads the full matrix from the suite's debug console, so
 scores are not truncated by the 32 KiB SRAM summary. The timing notes live in

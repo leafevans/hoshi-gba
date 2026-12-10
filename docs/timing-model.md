@@ -31,11 +31,13 @@ misses.
 - While the CPU is busy the cartridge prefetches ahead: covered sequential loads
   shorten the access and the saving is credited against the instruction. A
   multi-cycle instruction leaves the next fetch non-sequential.
-- A timer interrupt carries an absolute delivery cycle: the overflow that
-  raises it plus the bus/pipeline latency, and the CPU takes it at the first
-  instruction boundary at or after that cycle. Every overflow while a request
-  is in flight keeps the earliest unserved deadline, and the request stays
-  latched until the guest clears it through `REG_IF`.
+- Directly clocked timer IRQs have per-channel deadlines. Timer advancement
+  records the first wrap in a batch; the CPU checks pending deadlines at
+  instruction boundaries. Cascade IRQs still use the fallback entry delay.
+  IRQ return preserves a new request raised after the guest clears the old IF bit.
+- The HLE IRQ epilogue charges 11 cycles for internal memory: eight to restore
+  six registers and three for the exception return. The serial Halt path ends
+  its poll at transfer completion; normal-mode SIO timing passes 4/4.
 - A timed DMA charges two internal cycles per unit plus source and destination
   timing; CpuSet/CpuFastSet charge their block transfers; BIOS math services pay
   an entry/exit cost on top of the modelled body.
@@ -45,12 +47,8 @@ misses.
 
 ## Gaps
 
-1. **Timer count-up still expects cycle-exact loops.** The deadline model
-   reproduces the timer IRQ section, but the count-up rows compare absolute
-   loop and handler costs, so 387 of 936 results still differ; SIO timing (4)
-   and misc edge (7) remain as well. The misc-edge values come from a suite
-   build older than the public source tree, whose newer expectations the core
-   already reproduces.
-2. The next step is a cycle-stepped CPU and bus for the code the count-up rows
-   measure, validated against the full matrix after each stage; SIO timing is a
-   remaining wake-path fit.
+- **Timer count-up:** 245 of 936 results differ. Trace overflow, IF, IRQ entry,
+  and handler return separately to locate the first cycle mismatch.
+- **Misc edge:** five results differ on the official r94 ROM: the DMA
+  prefetch break position and four HBlank measurements. The r94 SRAM log
+  prints the expected value before the observed value despite its `Got` label.

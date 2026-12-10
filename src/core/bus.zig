@@ -75,6 +75,7 @@ pub const Bus = struct {
     sio: sio_mod.Sio = .{},
     ie: u16 = 0,
     irq_flags: u16 = 0,
+    irq_guest_ack: u16 = 0,
     ime: u16 = 0,
     dma: dma_mod.Dma = .{},
     timers: timers_mod.Timers = .{},
@@ -83,6 +84,8 @@ pub const Bus = struct {
     /// Last value the DMA engine drove onto the 16-bit bus; an unmapped DMA
     /// read repeats it, which is what the suite's open-bus cases expect.
     dma_bus: u32 = 0,
+    /// DMA leaves its final value visible to the first resumed CPU step.
+    dma_bus_pending: bool = false,
     /// mGBA debug console: the guest enables it with 0xC0DE, writes text to
     /// 0x04FFF600 and then a level word to 0x04FFF700. Hosts may install a
     /// sink to receive the completed lines; tools use it to read test results.
@@ -112,26 +115,17 @@ pub const Bus = struct {
     /// deliverable (zero when that channel has no request in flight).
     timer_irq_at: [4]u64 = @splat(0),
 
-    /// Schedule delivery deadlines for timer overflows that happen inside
-    /// `cycles` starting at absolute cycle `start`.
-    pub fn scheduleTimerIrqs(self: *Bus, start: u64, cycles: u32) void {
-        for (0..4) |index| {
-            const idx: u2 = @intCast(index);
-            if (self.timer_irq_at[idx] != 0) continue;
-            const ch = self.timers.channels[idx];
-            if (!ch.irqEnabled() or ch.cascade()) continue;
-            const ticks = self.timers.cyclesToOverflow(idx) orelse continue;
-            if (ticks > cycles) continue;
-            self.timer_irq_at[idx] = start + ticks + irq_delivery_cycles;
-        }
+    pub fn advanceTimers(self: *Bus, start: u64, cycles: u32, skip: u4) void {
+        self.irq_flags |= self.timers.advanceTimed(cycles, skip, start + irq_delivery_cycles, &self.timer_irq_at);
     }
 
-    /// Drop pending timer deadlines whose interrupt source was acknowledged.
-    pub fn clearTimerIrqs(self: *Bus, bits: u16) void {
-        for (0..4) |index| {
-            const idx: u2 = @intCast(index);
-            const bit: u16 = @as(u16, 1) << @as(u4, @intCast(3 + index));
-            if (bits & bit != 0) self.timer_irq_at[idx] = 0;
+    fn acknowledgeIrqs(self: *Bus, bits: u16) void {
+        self.irq_guest_ack |= bits & self.irq_flags;
+        self.irq_flags &= ~bits;
+        var timers: u4 = @truncate(bits >> 3);
+        while (timers != 0) {
+            self.timer_irq_at[@ctz(timers)] = 0;
+            timers &= timers - 1;
         }
     }
 
@@ -362,7 +356,7 @@ pub const Bus = struct {
                 0x0400_0200 => {
                     if (T == u32) {
                         self.ie = @truncate(value);
-                        self.irq_flags &= ~@as(u16, @truncate(value >> 16));
+                        self.acknowledgeIrqs(@truncate(value >> 16));
                     } else if (T == u16) {
                         self.ie = value;
                     } else {
@@ -371,9 +365,11 @@ pub const Bus = struct {
                     return;
                 },
                 0x0400_0202 => {
-                    const clear: u16 = if (T == u8) value else @truncate(value);
-                    self.irq_flags &= ~clear;
-                    self.clearTimerIrqs(clear);
+                    self.acknowledgeIrqs(if (T == u8) value else @truncate(value));
+                    return;
+                },
+                0x0400_0203 => {
+                    self.acknowledgeIrqs(@as(u16, @as(u8, @truncate(value))) << 8);
                     return;
                 },
                 0x0400_0204 => {
@@ -410,10 +406,7 @@ pub const Bus = struct {
                 },
                 0x0400_0100...0x0400_010e => {
                     if (self.timer_write_charge == 0) {
-                        // The store's first cycle is charged before the write lands;
-                        // any overflow in it keeps its own absolute deadline.
-                        self.scheduleTimerIrqs(self.now, 1);
-                        self.irq_flags |= self.timers.advance(1);
+                        self.advanceTimers(self.now, 1, 0);
                         self.timer_write_charge = 1;
                     }
                     const idx: u2 = @truncate((aligned - 0x0400_0100) >> 2);
@@ -634,10 +627,9 @@ pub const Bus = struct {
     /// that the instruction right after it also reads; otherwise the pipeline's
     /// second prefetched word is reported.
     fn badReadValue(self: *const Bus, comptime T: type, address: u32) T {
-        // Regions far outside the memory map have no defined source at all and
-        // read as zero rather than repeating the CPU fetch stream.
-        if (address >= 0x0200_0000) return 0;
-        return prefetchRead(T, self.prefetch_word, address);
+        if (self.dma_bus_pending) return prefetchRead(T, self.dma_bus, address);
+        const word = if (self.code_thumb) self.prefetch_word *% 0x0001_0001 else self.prefetch_word;
+        return prefetchRead(T, word, address);
     }
 
     /// Split a word over the requested byte lanes (GBATEK open bus).
@@ -850,6 +842,25 @@ test "a timer IRQ is scheduled from the channel's first overflow" {
     // Stopping the channel withdraws the pending request.
     try bus.write(u16, 0x0400_0102, 0x0000);
     try std.testing.expectEqual(@as(u64, 0), bus.timer_irq_at[0]);
+}
+
+test "word and halfword IF acknowledgements discard the matching deadline" {
+    var bus: Bus = .{ .rom = &.{} };
+    bus.irq_flags = 0x18;
+    bus.timer_irq_at = .{ 10, 20, 0, 0 };
+    try bus.write(u32, 0x0400_0200, 0x0008_0018);
+    try std.testing.expectEqual(@as(u16, 0x18), bus.ie);
+    try std.testing.expectEqual(@as(u16, 0x10), bus.irq_flags);
+    try std.testing.expectEqual([4]u64{ 0, 20, 0, 0 }, bus.timer_irq_at);
+    try bus.write(u16, 0x0400_0202, 0x10);
+    try std.testing.expectEqual(@as(u16, 0), bus.irq_flags);
+    try std.testing.expectEqual([4]u64{ 0, 0, 0, 0 }, bus.timer_irq_at);
+
+    bus.timers.writeReload(0, 0xffff);
+    bus.timers.writeControl(0, 0x00c0);
+    bus.advanceTimers(30, 1, 0);
+    try std.testing.expectEqual(@as(u16, 8), bus.irq_flags);
+    try std.testing.expectEqual(@as(u64, 38), bus.timer_irq_at[0]);
 }
 
 test "cartridge SRAM mirrors an erased 32 KiB byte bus" {

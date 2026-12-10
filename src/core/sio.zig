@@ -39,10 +39,7 @@ const joycnt_read: u16 = 0x0040;
 const start_bit: u16 = 0x80;
 const internal_clock_bit: u16 = 0x01;
 const irq_enable_bit: u16 = 0x4000;
-const baud_shift: u5 = 1;
-
-/// Cycles per bit for the four normal-mode baud settings.
-const cycles_per_bit = [4]u32{ 64, 8, 32, 2048 };
+const fast_clock_bit: u16 = 0x02;
 
 /// True when the address is one of the serial registers the bus routes here.
 pub fn isRegister(address: u32) bool {
@@ -69,6 +66,11 @@ pub const Sio = struct {
 
     pub fn busy(self: *const Sio) bool {
         return self.remaining != 0;
+    }
+
+    /// Time until an in-flight transfer can raise IF; null if it cannot wake Halt.
+    pub fn cyclesUntilIrq(self: *const Sio) ?u32 {
+        return if (self.busy() and self.siocnt & irq_enable_bit != 0) self.remaining else null;
     }
 
     fn joybus(self: *const Sio) bool {
@@ -149,8 +151,8 @@ pub const Sio = struct {
         if (!start or !internal_clock) return;
         if (selected != .normal8 and selected != .normal32) return;
         const bits: u32 = if (selected == .normal32) 32 else 8;
-        const baud: u2 = @truncate((value >> baud_shift) & 3);
-        self.remaining = bits * cycles_per_bit[baud];
+        const cycles_per_bit: u32 = if (value & fast_clock_bit != 0) 8 else 64;
+        self.remaining = bits * cycles_per_bit;
     }
 
     /// Tick a running transfer. Completion clears the busy bit, latches the
@@ -239,6 +241,14 @@ test "a normal-mode transfer completes after its bit clocks" {
     // Multi-player mode never completes without a cable, so the suite skips it.
     sio.writeHalf(siocnt_addr, 0x6081);
     try std.testing.expectEqual(@as(u32, 0), sio.remaining);
+}
+
+test "the serial input bit does not change the normal-mode clock rate" {
+    var sio: Sio = .{};
+    sio.writeHalf(siocnt_addr, 0x4085); // 8-bit slow, SI high
+    try std.testing.expectEqual(@as(?u32, 512), sio.cyclesUntilIrq());
+    sio.writeHalf(siocnt_addr, 0x5087); // 32-bit fast, SI high
+    try std.testing.expectEqual(@as(?u32, 256), sio.cyclesUntilIrq());
 }
 
 test "the register block predicate matches the bus routing" {

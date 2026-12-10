@@ -85,16 +85,6 @@ pub const Timers = struct {
         }
     }
 
-    /// Cycles until this channel's counter next wraps, or null when it cannot
-    /// overflow on its own (disabled or counting up from another channel).
-    pub fn cyclesToOverflow(self: *const Timers, index: u2) ?u32 {
-        const ch = &self.channels[index];
-        if (!ch.enabled() or ch.cascade()) return null;
-        const period: u32 = @as(u32, 1) << ch.prescalerShift();
-        const ticks_left: u32 = @as(u32, 0x1_0000) - ch.counter;
-        return ticks_left * period - ch.prescaler_cycles;
-    }
-
     pub fn writeControl(self: *Timers, index: u2, value: u16) void {
         const ch = &self.channels[index];
         const was_enabled = ch.enabled();
@@ -115,12 +105,12 @@ pub const Timers = struct {
 
     /// Advance all enabled timers by `cycles` and return the newly raised IRQ mask (bits 3-6).
     pub fn advance(self: *Timers, cycles: u32) u16 {
-        return self.advanceSkipping(cycles, 0);
+        return self.advanceTimed(cycles, 0, 0, null);
     }
 
-    /// Channels in `skip` were enabled by the instruction being retired, so its
-    /// cycles are not counted: hardware starts them after that instruction.
-    pub fn advanceSkipping(self: *Timers, cycles: u32, skip: u4) u16 {
+    /// Advance timers and stamp the first directly clocked IRQ in this window.
+    /// Newly enabled channels in `skip` do not consume the remaining cycles.
+    pub fn advanceTimed(self: *Timers, cycles: u32, skip: u4, delivery_base: u64, deadlines: ?*[4]u64) u16 {
         var irq_mask: u16 = 0;
         var prev_overflows: u32 = 0;
         self.last_overflows = 0;
@@ -139,12 +129,20 @@ pub const Timers = struct {
                 }
             } else {
                 const shift = ch.prescalerShift();
-                const total = ch.prescaler_cycles + elapsed;
-                const ticks = total >> shift;
-                ch.prescaler_cycles = total & ((@as(u32, 1) << shift) - 1);
-                if (ticks > 0) {
-                    overflows = tickChannel(ch, ticks);
+                const phase = ch.prescaler_cycles;
+                const total = @as(u64, phase) + elapsed;
+                const ticks: u32 = @intCast(total >> shift);
+                ch.prescaler_cycles = @truncate(total & ((@as(u64, 1) << shift) - 1));
+                const to_wrap = ticksToWrap(ch.counter);
+                if (ticks >= to_wrap and ch.irqEnabled() and !ch.cascade()) {
+                    if (deadlines) |at| {
+                        if (at[idx] == 0) {
+                            const offset = @max(1, (to_wrap << shift) -| phase);
+                            at[idx] = delivery_base + offset;
+                        }
+                    }
                 }
+                overflows = tickChannel(ch, ticks);
             }
 
             if (overflows > 0) {
@@ -157,21 +155,24 @@ pub const Timers = struct {
         return irq_mask;
     }
 
+    fn ticksToWrap(counter: u16) u32 {
+        return 0x1_0000 - @as(u32, counter);
+    }
+
     fn tickChannel(ch: *Channel, ticks: u32) u32 {
-        var remaining = ticks;
-        var overflows: u32 = 0;
-        while (remaining > 0) {
-            const to_overflow: u32 = 0x1_0000 - @as(u32, ch.counter);
-            if (remaining >= to_overflow) {
-                remaining -= to_overflow;
-                ch.counter = ch.reload;
-                overflows += 1;
-            } else {
-                ch.counter += @as(u16, @intCast(remaining));
-                remaining = 0;
-            }
+        const first = ticksToWrap(ch.counter);
+        if (ticks < first) {
+            ch.counter += @intCast(ticks);
+            return 0;
         }
-        return overflows;
+        const remaining = ticks - first;
+        const period = ticksToWrap(ch.reload);
+        if (remaining < period) {
+            ch.counter = ch.reload + @as(u16, @intCast(remaining));
+            return 1;
+        }
+        ch.counter = ch.reload + @as(u16, @intCast(remaining % period));
+        return 1 + remaining / period;
     }
 };
 
@@ -223,20 +224,39 @@ test "Timer cascade propagates multiple overflows and raises each enabled IRQ" {
     try std.testing.expectEqual(@as(u16, 0xffff), timers.readHalf(2, false));
 }
 
-test "cycles-to-overflow follows the counter and prescaler phase" {
+test "timed advance records the first overflow and preserves its deadline" {
     var timers: Timers = .{};
-    timers.writeReload(0, 0xfff0);
-    timers.writeControl(0, 0x0080); // Enable, /1
-    try std.testing.expectEqual(@as(?u32, 0x10), timers.cyclesToOverflow(0));
-    _ = timers.advance(5);
-    try std.testing.expectEqual(@as(?u32, 0x0b), timers.cyclesToOverflow(0));
+    var deadlines: [4]u64 = @splat(0);
+    timers.writeReload(0, 0xfffe);
+    timers.writeControl(0, 0x00c1);
+    _ = timers.advance(63);
+    try std.testing.expectEqual(@as(u16, irq_mod.timer0), timers.advanceTimed(400, 0, 1007, &deadlines));
+    try std.testing.expectEqual(@as(u64, 1072), deadlines[0]);
+    _ = timers.advanceTimed(400, 0, 1407, &deadlines);
+    try std.testing.expectEqual(@as(u64, 1072), deadlines[0]);
+}
 
-    // Disabled and cascade channels never overflow on their own clock.
-    timers.writeControl(0, 0x0000);
-    try std.testing.expectEqual(@as(?u32, null), timers.cyclesToOverflow(0));
+test "a faster prescaler cannot backdate a timer IRQ before the current window" {
+    var timers: Timers = .{};
+    var deadlines: [4]u64 = @splat(0);
+    timers.writeReload(0, 0xffff);
+    timers.writeControl(0, 0x00c3);
+    _ = timers.advance(2);
+    timers.writeControl(0, 0x00c0);
+    try std.testing.expectEqual(irq_mod.timer0, timers.advanceTimed(1, 0, 107, &deadlines));
+    try std.testing.expectEqual(@as(u64, 108), deadlines[0]);
+}
+
+test "large timer advances propagate every overflow through cascades" {
+    var timers: Timers = .{};
+    timers.writeReload(0, 0xffff);
+    timers.writeControl(0, 0x0080);
     timers.writeReload(1, 0xfff0);
-    timers.writeControl(1, 0x0084); // Enable, cascade
-    try std.testing.expectEqual(@as(?u32, null), timers.cyclesToOverflow(1));
+    timers.writeControl(1, 0x0084);
+    timers.writeControl(2, 0x0084);
+    _ = timers.advance(65539);
+    try std.testing.expectEqual(@as(u16, 0xfff3), timers.readHalf(1, false));
+    try std.testing.expectEqual(@as(u16, 4096), timers.readHalf(2, false));
 }
 
 test "Timer reload write while running takes effect on next overflow" {
