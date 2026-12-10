@@ -10,6 +10,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 - Timed DMA transfers charge per-unit cycles from the source and destination wait states instead of one hard-coded path, and CpuSet/CpuFastSet charge their block copies.
 - The timer fetch phase is virtual: timer reads inside an instruction see it, while the channels advance once by the instruction's real total, so prefetch credits no longer leave the timer ahead of the CPU.
 - BIOS math services pay a fixed entry/exit cost on top of the modelled body. The timing suite rises from 1123 to 1343 of 2020 passing slots.
+- Loads and stores use different internal-cycle counts in the prefetch stall (two for loads, one for stores), and block transfers pay one internal cycle for a load but none for a store. The timing suite reaches 1543 of 2020 passing slots; the timer count-up section gives back 13 slots and SIO timing two.
 - The headless tool can capture the test suite's debug console and its numeric result log in full, so scores no longer depend on the truncated 32 KiB SRAM summary.
 - `dump_frame --trace-timing` prints per-instruction fetch, cycle, credit, and total accounting for a fixed number of instructions.
 - The instruction fetch wait is charged to the timers before the instruction executes, so an I/O read inside the instruction sees the cycles spent fetching it; the timing section drops from 779 to 777 failures and the calibration row's ARM/ROM slot moves from 0 to 5 against hardware's 7.

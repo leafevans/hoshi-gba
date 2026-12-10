@@ -333,12 +333,21 @@ pub const Cpu = struct {
     /// region's non-sequential/sequential difference. While executing from the
     /// cartridge with prefetch enabled, the buffer hides the sequential part.
     fn dataWait(self: *Cpu, bus: *Bus, address: u32, wide: bool) u32 {
+        return self.accessWait(bus, address, wide, false);
+    }
+
+    /// Stores use one internal cycle; loads use two.
+    fn storeWait(self: *Cpu, bus: *Bus, address: u32, wide: bool) u32 {
+        return self.accessWait(bus, address, wide, true);
+    }
+
+    fn accessWait(self: *Cpu, bus: *Bus, address: u32, wide: bool, write: bool) u32 {
         const wait = bus.waitstates.data(self.fetch_addr, address, wide);
         // A cartridge access keeps the bus busy, so it does not benefit from
         // the cartridge's own prefetching; other targets do. The stalled wait
-        // counts two internal cycles plus the target region's first access.
+        // counts the internal cycles plus the target region's first access.
         if (address >= bus_mod.rom_base) return wait;
-        const raw = bus.waitstates.nonseq(address, wide) + 2;
+        const raw = bus.waitstates.nonseq(address, wide) + @as(u32, if (write) 1 else 2);
         _ = self.creditPrefetch(bus, @intCast(raw));
         return wait;
     }
@@ -354,7 +363,7 @@ pub const Cpu = struct {
 
     /// Extra cycles for an LDM/STM-style burst: the first transfer is
     /// non-sequential and the rest are sequential, plus the code penalty once.
-    fn burstWait(self: *Cpu, bus: *Bus, address: u32, count: u32) u32 {
+    fn burstWait(self: *Cpu, bus: *Bus, address: u32, count: u32, store: bool) u32 {
         if (count == 0) return 0;
         const waits = bus.waitstates;
         // Each unit pays its own region's timing; crossing into another region
@@ -372,7 +381,10 @@ pub const Cpu = struct {
                 previous = region;
             }
         }
-        total += waits.nonseq(self.fetch_addr, true) - waits.seq(self.fetch_addr, true);
+        // The burst's own cycles already settled the pipeline; a load pays one
+        // extra cycle for the non-sequential start, independent of the code
+        // region. The store form starts streaming immediately.
+        if (!store) total += 1;
         // The burst's stalled wait also counts each unit's internal cycle.
         _ = self.creditPrefetch(bus, @intCast(total + (count - 1)));
         return total;
@@ -920,7 +932,7 @@ pub const Cpu = struct {
         const adjusted = if (up) base +% offset else base -% offset;
         const addr = if (pre) adjusted else base;
         const wide = !byte_mode;
-        const wait = self.dataWait(bus, addr, wide);
+        const wait = if (load) self.dataWait(bus, addr, wide) else self.storeWait(bus, addr, wide);
 
         if (load) {
             const val: u32 = if (byte_mode)
@@ -968,7 +980,7 @@ pub const Cpu = struct {
         const base = self.armReg(rn, 8);
         const adjusted = if (up) base +% offset else base -% offset;
         const addr = if (pre) adjusted else base;
-        const wait = self.dataWait(bus, addr, false);
+        const wait = if (load) self.dataWait(bus, addr, false) else self.storeWait(bus, addr, false);
 
         if (load) {
             const val: u32 = switch (sh) {
@@ -1029,7 +1041,7 @@ pub const Cpu = struct {
         };
 
         var cycles: u32 = 1;
-        const wait = self.burstWait(bus, addr, count);
+        const wait = self.burstWait(bus, addr, count, !load);
         if (empty) {
             if (load) {
                 self.regs[15] = try bus.read(u32, addr) & pc_align_arm;
@@ -1563,7 +1575,7 @@ pub const Cpu = struct {
         const rb: u3 = @truncate(op >> 3);
         const rd: u3 = @truncate(op);
         const addr = self.regs[rb] +% self.regs[ro];
-        const wait = self.dataWait(bus, addr, !byte_mode);
+        const wait = if (load) self.dataWait(bus, addr, !byte_mode) else self.storeWait(bus, addr, !byte_mode);
 
         if (load) {
             self.regs[rd] = if (byte_mode)
@@ -1585,7 +1597,7 @@ pub const Cpu = struct {
         const rb: u3 = @truncate(op >> 3);
         const rd: u3 = @truncate(op);
         const addr = self.regs[rb] +% self.regs[ro];
-        const wait = self.dataWait(bus, addr, false);
+        const wait = if (kind == 0) self.storeWait(bus, addr, false) else self.dataWait(bus, addr, false);
 
         switch (kind) {
             0 => try bus.write(u16, addr, @truncate(self.regs[rd])), // STRH
@@ -1610,7 +1622,7 @@ pub const Cpu = struct {
         const rb: u3 = @truncate(op >> 3);
         const rd: u3 = @truncate(op);
         const addr = self.regs[rb] +% (if (byte_mode) imm5 else imm5 * 4);
-        const wait = self.dataWait(bus, addr, !byte_mode);
+        const wait = if (load) self.dataWait(bus, addr, !byte_mode) else self.storeWait(bus, addr, !byte_mode);
 
         if (load) {
             self.regs[rd] = if (byte_mode)
@@ -1632,7 +1644,7 @@ pub const Cpu = struct {
         const rb: u3 = @truncate(op >> 3);
         const rd: u3 = @truncate(op);
         const addr = self.regs[rb] +% (imm5 * 2);
-        const wait = self.dataWait(bus, addr, false);
+        const wait = if (load) self.dataWait(bus, addr, false) else self.storeWait(bus, addr, false);
 
         if (load) {
             const raw: u32 = try bus.read(u16, addr);
@@ -1648,7 +1660,7 @@ pub const Cpu = struct {
         const load = op & (1 << 11) != 0;
         const rd: u3 = @truncate(op >> 8);
         const addr = self.regs[13] +% (@as(u32, op & 0xff) * 4);
-        const wait = self.dataWait(bus, addr, true);
+        const wait = if (load) self.dataWait(bus, addr, true) else self.storeWait(bus, addr, true);
 
         if (load) {
             const raw = try bus.read(u32, addr);
@@ -1684,7 +1696,7 @@ pub const Cpu = struct {
         var cycles: u32 = 1;
         const total: u32 = @popCount(rlist) + @intFromBool(pc_lr);
         const burst_start = if (load) self.regs[13] else self.regs[13] -% (total * 4);
-        const wait = self.burstWait(bus, burst_start, total);
+        const wait = self.burstWait(bus, burst_start, total, !load);
 
         if (load) {
             var addr = self.regs[13];
@@ -1739,13 +1751,13 @@ pub const Cpu = struct {
                 try bus.write(u32, addr, self.regs[15] +% 6);
                 self.regs[15] +%= 2;
                 self.next_fetch_nonseq = true;
-                return 3 + self.dataWait(bus, addr, true);
+                return 3 + self.storeWait(bus, addr, true);
             }
         }
 
         var addr = self.regs[rb];
         const final_base = addr +% (@as(u32, @popCount(rlist)) * 4);
-        const wait = self.burstWait(bus, addr, @popCount(rlist));
+        const wait = self.burstWait(bus, addr, @popCount(rlist), !load);
         const first_reg: u3 = @intCast(@ctz(rlist));
         var cycles: u32 = 1;
         var i: u4 = 0;

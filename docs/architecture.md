@@ -154,7 +154,7 @@ The public GBA test suite runs under the headless harness;
 | --- | ---: |
 | BIOS math | 615/615 |
 | I/O read | 130/130 |
-| Timer count-up | 534/936 |
+| Timer count-up | 521/936 |
 | Timer IRQ | 84/90 |
 | DMA | 1244/1244 |
 | Memory | 1484/1552 |
@@ -164,8 +164,8 @@ The public GBA test suite runs under the headless harness;
 | Multiply long | 0 failures |
 | Misc edge | 7 failures |
 | SIO read | 0 failures |
-| SIO timing | 2 failures |
-| Timing | 677/2020 slots fail |
+| SIO timing | 4 failures |
+| Timing | 477/2020 slots fail |
 
 The math cases check exact registers and flags after `ArcTan`, `ArcTan2`,
 `Sqrt`, `Div`, and `DivArm`. The memory score has an environmental ceiling:

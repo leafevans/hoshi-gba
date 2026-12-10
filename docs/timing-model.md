@@ -12,7 +12,7 @@ How guest cycles are counted and where the model still misses.
   stops the timer, and returns the low half.
 - A calibration routine is measured before every test and subtracted, so only
   the incremental cost of the code under test matters.
-- Current score: 1343 of 2020 slots pass. The headless tool reads every result
+- Current score: 1543 of 2020 slots pass. The headless tool reads every result
   from the suite's debug console, so the score is the full matrix, not the
   truncated 32 KiB SRAM summary.
 
