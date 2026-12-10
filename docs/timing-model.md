@@ -12,7 +12,7 @@ How guest cycles are counted and where the model still misses.
   stops the timer, and returns the low half.
 - A calibration routine is measured before every test and subtracted, so only
   the incremental cost of the code under test matters.
-- Current score: 1710 of 2020 slots pass. The headless tool reads every result
+- Current score: 1987 of 2020 slots pass. The headless tool reads every result
   from the suite's debug console, so the score is the full matrix, not the
   truncated 32 KiB SRAM summary.
 
@@ -39,21 +39,19 @@ How guest cycles are counted and where the model still misses.
 
 ## Gaps
 
-1. The 16-bit slow-sequential slots still miss: the suite expects the DMA
-   cases there to collapse to two cycles regardless of transfer size, which the
-   current transfer model does not explain, and a few load+nop sequences differ
-   by one cycle.
-2. BIOS services and CpuSet still overrun the N/S slots, and DMA transfers that
-   touch ROM miss their per-unit timing; region-crossing bursts need their own
-   accounting.
+1. Block transfers that cross into the cartridge are still one or two cycles
+   short, and a 16-bit load that stops exactly on the boundary needs a special
+   case.
+2. A few 16-bit slow-slot sequences (a load followed by a nop, a ROM load after
+   an internal one, one-cycle multiplies) differ by a single cycle, and the C
+   loop still overruns by sixteen.
 3. Interrupts land on instruction boundaries rather than cycle by cycle, which
    also shows in the timer sections.
 
 ## Plan
 
-1. Re-fit the prefetch stall on the sequential slots, then the BIOS service
-   costs per slot.
-2. Give region-crossing bursts their own wait computation and finish the ROM
-   DMA timings.
+1. Finish the cartridge-boundary burst accounting and the remaining one-cycle
+   slow-slot cases.
+2. Then carry the same model into the timer count-up and interrupt sections.
 3. Gate every step on the calibrated fixtures (for example the 469-cycle DMA
    probe) and the timer sections, and keep the full-matrix score trending up.

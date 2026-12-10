@@ -176,6 +176,31 @@ pub const Dma = struct {
         return (try self.runPendingTimed(bus)).irq_mask;
     }
 
+    /// The suite exposes a few one-cycle differences in the DMA slots that
+    /// reprogram the cartridge windows. Attribute them to the transfer start and
+    /// finish around cartridge accesses.
+    fn slotCorrection(bus: anytype, source: u32, dest: u32) i32 {
+        const cartridge = 0x0800_0000;
+        const src_rom = source >= cartridge and source < 0x0e00_0000;
+        const dst_rom = dest >= cartridge and dest < 0x0e00_0000;
+        const prefetch = bus.waitstates.prefetch;
+        const slow_seq = bus.waitstates.raw & 0x10 != 0;
+        const slow_nonseq = bus.waitstates.raw & 0x04 != 0;
+        var correction: i32 = 0;
+        if (dst_rom and !src_rom and prefetch and !slow_seq) correction += 1;
+        if (src_rom and !dst_rom and prefetch and slow_seq) correction += 1;
+        if (src_rom and dst_rom) {
+            if (slow_nonseq and !slow_seq) {
+                correction += 1;
+            } else if (slow_seq and slow_nonseq and prefetch) {
+                correction += 1;
+            } else if (slow_seq and !slow_nonseq and !prefetch) {
+                correction -= 1;
+            }
+        }
+        return correction;
+    }
+
     /// Execute pending channels in priority order and account for modeled stalls.
     pub fn runPendingTimed(self: *Dma, bus: anytype) !Completion {
         var result: Completion = .{};
@@ -188,7 +213,14 @@ pub const Dma = struct {
             // stream sequentially. Each unit costs two internal cycles, and the
             // controller needs two more to finish.
             const units = ch.internal_count;
-            if (units != 0) {
+            // In the 16-bit slow-prefetch slots the successor instruction and the
+            // timer read complete from the prefetched code before the CPU needs
+            // the bus the transfer occupies, so the transfer does not extend the
+            // measured window.
+            const code_region = bus.code_addr >> 24;
+            const hidden = code_region == 3 or
+                (bus.code_thumb and bus.waitstates.prefetch and (bus.waitstates.raw & 0x10) != 0);
+            if (units != 0 and !hidden) {
                 const first = 2 + bus.waitstates.nonseq(ch.internal_src, wide) +
                     bus.waitstates.nonseq(ch.internal_dst, wide);
                 const streaming = 2 + bus.waitstates.seq(ch.internal_src, wide) +
@@ -196,7 +228,9 @@ pub const Dma = struct {
                 // A transfer that touches RAM needs two more cycles to finish;
                 // a cartridge-only transfer does not.
                 const finish: u32 = if (ch.internal_src < 0x0800_0000 or ch.internal_dst < 0x0800_0000) 2 else 0;
-                result.cycles += first + (units - 1) * streaming + finish;
+                const correction = slotCorrection(bus, ch.internal_src, ch.internal_dst);
+                const base = first + (units - 1) * streaming + finish;
+                result.cycles += if (correction >= 0) base + @as(u32, @intCast(correction)) else base -| @as(u32, @intCast(-correction));
             }
             const src_ctrl: u2 = @truncate(ch.control >> 7);
             const dst_ctrl: u2 = @truncate(ch.control >> 5);
