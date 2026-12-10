@@ -36,7 +36,8 @@ pub const Emulator = struct {
         if (rom.len < 0xc0 or rom.len > max_rom_size) return error.InvalidRomSize;
         // Assigning a fresh default instance resets every modelled register;
         // only the save device needs the cartridge bytes to pick its type.
-        self.bus = .{ .rom = rom };
+        // HLE skips the BIOS boot code and starts with its post-boot fetch latch.
+        self.bus = .{ .rom = rom, .bios_prefetch = 0xe129_f000 };
         const detected = save_mod.Save.detect(rom);
         self.bus.save = .{ .kind = detected orelse .sram, .marker_hit = detected != null };
         self.cpu = .init();

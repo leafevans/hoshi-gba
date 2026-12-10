@@ -612,6 +612,7 @@ pub const Cpu = struct {
                 self.setFlag(flag_t, thumb);
                 self.regs[15] = handler & (if (thumb) @as(u32, pc_align_thumb) else pc_align_arm);
             }
+            bus.bios_prefetch = 0xe25e_f004;
             return bios_entry_cycles;
         }
         // Keep the HLE fallback for unacknowledged sources, but preserve
@@ -628,6 +629,7 @@ pub const Cpu = struct {
         const ret_pc = self.regs[14] -% 4;
         self.writeCpsr(self.spsr);
         self.regs[15] = ret_pc;
+        bus.bios_prefetch = 0xe55e_c002;
         return bios_exit_cycles;
     }
 
@@ -900,7 +902,8 @@ pub const Cpu = struct {
         if (writes_result) self.regs[rd] = result;
 
         if (set_flags) {
-            if (rd == 15 and writes_result) {
+            if (rd == 15) {
+                // Test/compare encodings can restore SPSR without writing PC.
                 if (self.currentMode() != .user and self.currentMode() != .system) {
                     self.writeCpsr(self.spsr);
                 }
@@ -2289,6 +2292,21 @@ test "IRQ return preserves a timer request raised after the guest ack" {
     _ = try cpu.stepBiosIrqStub(&bus, 0x20);
     try std.testing.expectEqual(irq_mod.timer0, bus.irq_flags);
     try std.testing.expectEqual(@as(u64, 36), bus.timer_irq_at[0]);
+}
+
+test "ARM compare with Rd equal to PC restores SPSR without branching" {
+    const rom = [_]u8{ 0x00, 0xf0, 0x5f, 0xe1 }; // CMP PC, R0 with Rd bits set.
+    var bus: Bus = .{ .rom = &rom };
+    var cpu = Cpu.init();
+    cpu.regs[8] = 32;
+    cpu.setMode(.fiq);
+    cpu.regs[8] = 64;
+    cpu.spsr = @backingInt(Mode.system);
+    _ = try cpu.step(&bus);
+    try std.testing.expectEqual(Mode.system, cpu.currentMode());
+    try std.testing.expectEqual(@as(u32, 32), cpu.regs[8]);
+    try std.testing.expectEqual(bus_mod.rom_base + 4, cpu.regs[15]);
+    try std.testing.expect(!cpu.flagZ());
 }
 
 test "IRQ epilogue instruction timing in internal memory" {

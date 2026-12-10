@@ -53,8 +53,7 @@ pub const Bus = struct {
     /// The pipeline's second prefetched word. Where no memory unit drives the
     /// bus, hardware reports this word (GBATEK open bus).
     prefetch_word: u32 = 0,
-    /// Word the BIOS service path leaves in the fetch stream; the BIOS region
-    /// reports it when no image is loaded.
+    /// Last BIOS fetch word returned by protected reads in HLE mode.
     bios_prefetch: u32 = 0,
 
     dispstat: u16 = 0x0004,
