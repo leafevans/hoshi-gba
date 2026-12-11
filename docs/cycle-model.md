@@ -207,3 +207,11 @@ r94 Timing 2020/2020 and SIO 4/4; alyosha 34 pass / 86 fail / 13 undetermined;
 png183 13 / 37 / 10; hw-test 7 pass / 4 fail / 7 undetermined (Codeberg pin,
 including the new `timer/tick-before-reload` at 0/2). The branch is therefore
 safe to keep as an experimental vehicle without changing default behaviour.
+### Loop probe
+
+`tests/fixtures/probes/loop_probe` runs a five-instruction 16-iteration ROM
+loop with the slow-slot WAITCNT value and times it with TM0. The legacy model
+reads 476 cycles and the cycle model 470, i.e. basic loop fetch throughput is
+already aligned between the two models. The C-loop cluster (410) therefore
+comes from its specific instruction mix (memory operations plus branch), not
+from generic loop fetching.
