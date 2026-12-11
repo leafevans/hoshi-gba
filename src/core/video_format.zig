@@ -10,6 +10,7 @@ const std = @import("std");
 const Bus = @import("bus.zig").Bus;
 
 pub const screen_width = 240;
+pub const screen_height = 160;
 
 pub fn bgMosaicSize(bus: *const Bus, enabled: bool) [2]u32 {
     if (!enabled) return .{ 1, 1 };

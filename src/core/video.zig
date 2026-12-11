@@ -16,7 +16,7 @@ const readHalf = format.readHalf;
 const paletteColor = format.paletteColor;
 
 pub const screen_width = format.screen_width;
-pub const screen_height = 160;
+pub const screen_height = format.screen_height;
 pub const Frame = [screen_width * screen_height]u16;
 pub const cycles_per_line = 1232;
 /// Drawing lasts 1008 cycles (240 pixels plus the PPU's pipeline delay), then
