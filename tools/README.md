@@ -56,7 +56,7 @@ What exists on the branch:
   differences from an r94 run's SRAM log, so the model can be calibrated entry
   by entry.
 
-Current measurements with the switch on: r94 Timing 1353/2020 with 667 failing
+Current measurements with the switch on: r94 Timing 1364/2020 with 656 failing
 entries, deltas concentrated at plus or minus 1-5 cycles; the alyosha prefetcher
 cluster is still 18 failing / 1 passing, and the probe reads 7 cycles with the
 prefetcher off and 0 with it on (hardware's equivalent window is roughly 7 and

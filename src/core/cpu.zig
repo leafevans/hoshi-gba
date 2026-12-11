@@ -469,8 +469,9 @@ pub const Cpu = struct {
             if (unit.hit(pc, true)) {
                 unit.step(1, bus);
                 const blocked = unit.read(bus);
-                const extra = blocked + 1;
-                return if (wide) extra + unit.read(bus) else extra;
+                // Ares advances one cycle before popping a buffered word; a Thumb
+                // halfword read costs no extra step.
+                return if (wide) blocked + 1 + unit.read(bus) else blocked;
             }
             if (unit.wait == 1) unit.step(1, bus);
             const size: u32 = if (wide) 4 else 2;
@@ -481,9 +482,11 @@ pub const Cpu = struct {
             return if (sequential)
                 bus.waitstates.seq(pc, wide)
             else if (wide)
-                bus.waitstates.nonseq(pc, false) + 1 + bus.waitstates.seq(pc, false)
+                // Ares streams a word start as a non-sequential access followed
+                // by a sequential one, without the extra base cycle.
+                bus.waitstates.nonseq(pc, false) + bus.waitstates.seq(pc, false)
             else
-                bus.waitstates.nonseq(pc, false);
+                bus.waitstates.nonseq(pc, false) -| 1;
         }
         if (self.next_fetch_nonseq) {
             self.next_fetch_nonseq = false;
