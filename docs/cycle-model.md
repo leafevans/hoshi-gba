@@ -130,3 +130,15 @@ cycle from every long multiply drops the timing score from 1371/2020 to
 slots show the positive delta; the others are already exact. The multiply
 correction has to be conditional on the wait-state slot (the same
 `slowSequentialSlot` conditions the handler already uses), not global.
+### Phase A progress log
+
+- long multiply: DONE (commit "drop the legacy multiply slot extra");
+  delta total 1958 -> 1848, the umlal/umull/smlal/smull clusters vanish.
+- ldmia diagnostics (delta by config, from the run above): the first ldmia
+  cases are positive under the "P.." / "PN." slots (+1, +2, +4, +8) and
+  negative under "P.S" / "PNS" (-1, -2, -3, -5), plus Thumb "P.." cases at -3/-4.
+  The sign split follows the sequential-wait slot, so the block-transfer
+  correction has to be conditional on the same `slowSequentialSlot` split the
+  multiply path used, and on ARM vs Thumb.
+- remaining phase A clusters after the multiply fix: C (406), BIOS (212),
+  ldmia (191), ldr (134), Trivial (116), mul (95), nop (92).
