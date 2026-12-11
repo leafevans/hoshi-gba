@@ -142,3 +142,13 @@ correction has to be conditional on the wait-state slot (the same
   multiply path used, and on ARM vs Thumb.
 - remaining phase A clusters after the multiply fix: C (406), BIOS (212),
   ldmia (191), ldr (134), Trivial (116), mul (95), nop (92).
+### BIOS cluster diagnostics
+
+All failing BIOS entries are prefetch-on configurations; the prefetch-off
+configurations pass. The delta grows with the SWI body size (division, ArcTan,
+Sqrt loops): -1/-2 for the short calls, -6/-7 for the long ones, with the slow
+sequential slot two cycles closer for Thumb. `PN.` is one cycle worse than
+`P..`, i.e. the missing cycles scale with the BIOS bus accesses that the HLE
+replaces. The fix therefore belongs in the HLE cycle accounting: the unit must
+step through the BIOS internal/bus cycles the real BIOS would spend, not a
+constant offset.
