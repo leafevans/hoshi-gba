@@ -1,4 +1,21 @@
-# Mode 3 ROM fixture
+# Test fixtures
+
+Every ROM here is self-authored and redistributable. No commercial ROM, logo,
+firmware, or assets are included, and the logo fields are zero-filled. The
+committed images are the ones `zig build test` embeds through
+[tests/integration.zig](../integration.zig).
+
+| File | Role |
+| --- | --- |
+| `mode3.s`, `mode3.gba` | ARM Mode 3 ROM: block drawing and input. |
+| `mode0_obj.s`, `mode0_obj.gba` | Mode 0 OAM sprite behind a foreground tile. |
+| `thumb_mode3.s`, `thumb_mode3.c`, `thumb_mode3.gba` | C runtime in Thumb state over a C/Thumb crt0. |
+| `timer_irq.s`, `timer_irq.gba` | Timer overflow, IRQ acknowledge, and mainline resume. |
+| `timing_probe.s`, `timing_probe.gba` | TM0 measurements around a DMA stall. |
+| `bg_reenable.s`, `hblank_handoff.s`, `hblank_dma_priority.s`, `timer_prescale.s` | Manual probes: built and run by hand, not part of `zig build test`. |
+| `gba_rom.ld` | Linker script for the C and manual-probe ROMs. |
+
+## Mode 3 ROM fixture
 
 [mode3.s](<mode3.s>) is the original ARM7TDMI assembly source.
 [mode3.gba](<mode3.gba>) is the checked-in, 572-byte ROM image.
@@ -54,6 +71,23 @@ zig objcopy -O binary -j .text timer_irq.o tests/fixtures/timer_irq.gba
 ```
 
 Expected SHA-256: `54a656780caf8e684fbf8b899cfcc5baa7bbcc0f5c5a788a67a1097bdd217c5a`.
+
+## Thumb C fixture
+
+[thumb_mode3.c](<thumb_mode3.c>) is the C program; [thumb_mode3.s](<thumb_mode3.s>) supplies the
+cartridge header and the Thumb crt0, and [thumb_mode3.gba](<thumb_mode3.gba>) is the checked-in
+image. Building needs the sanitizers disabled because the target is freestanding:
+
+```sh
+zig cc -target arm-freestanding-eabi -mcpu=arm7tdmi -mthumb -nostdlib -fno-sanitize=all \
+    '-Wl,-T,tests/fixtures/gba_rom.ld' \
+    tests/fixtures/thumb_mode3.s tests/fixtures/thumb_mode3.c -o .zig-cache/thumb_mode3.elf
+zig objcopy -O binary -j .text .zig-cache/thumb_mode3.elf tests/fixtures/thumb_mode3.gba
+```
+
+Checked-in SHA-256: `6dc89442803dc85c6607e1eeb7218db5957d7eb1e4067ac01f9da3f875cec131`.
+A different Zig release can produce a different image from the same sources; the
+committed file is the one the tests embed.
 
 ## Timer and DMA timing probe
 
