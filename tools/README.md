@@ -125,6 +125,12 @@ screen with no console text (pixel comparisons) or a menu that waits for input i
 undetermined, not a pass. The Hades cheat-device cases need a cheat engine, which
 the core does not implement.
 
+The eight `LDM` cases in the gba-tests forks exercise the ARM7TDMI user-bank
+erratum, whose timing depends on the console: the suite's own readme says the
+author verified them on a Game Boy Player only. Five pass with the emulator's
+bus-conflict model; the nested-load and long-multiply cases would need a
+console-specific model, so they stay as known gaps rather than guessed passes.
+
 ## Additional coverage
 
 The remaining suites are tracked separately, without assigning unmeasured
