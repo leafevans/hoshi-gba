@@ -229,3 +229,12 @@ The legacy model reads 892 cycles and the cycle model 919 (+3%), still far
 below the C-loop gap (+102 in the slow slot). Before adding more probe shapes,
 check whether the suite executes `CLoop` from IWRAM or EWRAM for some of its
 configurations (the region would change the fetch path entirely).
+### Step 1 result: which configurations fail
+
+The suite macros (`include/macros.s`) run every timing test from four regions:
+ROM text, IWRAM and EWRAM, in ARM and Thumb (`TEST_SINGLE`/`TEST_ARM`/
+`TEST_THUMB`). Checking the SRAM logs shows that all remaining failures - C loop,
+ldmia, BIOS, ldr - are **ROM-region, prefetch-on configurations only**; the
+IWRAM and EWRAM variants of the same tests pass. The gap is therefore in the ROM
+prefetch path, not in RAM instruction fetch, and it is largest in the slow
+sequential slot (C loop +102 there, +18 in the normal slot).
