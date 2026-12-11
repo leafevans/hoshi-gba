@@ -469,7 +469,8 @@ pub const Cpu = struct {
             if (unit.hit(pc, true)) {
                 unit.step(1, bus);
                 const blocked = unit.read(bus);
-                return if (wide) blocked + unit.read(bus) else blocked;
+                const extra = blocked + 1;
+                return if (wide) extra + unit.read(bus) else extra;
             }
             if (unit.wait == 1) unit.step(1, bus);
             const size: u32 = if (wide) 4 else 2;
