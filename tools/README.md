@@ -6,10 +6,7 @@ Development helpers only. Nothing here ships in the Android app or runs as part 
 | File | Purpose |
 | --- | --- |
 | `dump_frame.zig` | Headless ROM runner: frame export, save dumps, test-suite console/numeric logs, and PC/timer/timing traces. Built by `zig build frame-dump`. |
-| `compare_frames.ps1` | Windows: replays the same sequence through HoshiGBA and a libretro core, then diffs the frames pixel by pixel. Needs a locally built `mgba_libretro.dll`; the core is not committed. |
 | `compat/run_baseline.py` | Verifies and replays the complete r94 regression baseline. |
-| `run_suite.ps1` | Boots one test-suite section and prints its pass/total score. |
-| `mgba_frame.c` | The libretro frontend that `compare_frames.ps1` builds. Loads a core, feeds key masks, writes one RGB555 frame. |
 
 ## Compatibility probe
 
@@ -56,8 +53,7 @@ Exit status: 0 for no new regressions, 1 for a regression, 2 for invalid inputs 
 an incomplete run. Existing failures do not fail the baseline gate.
 
 CI runs the bundled Zig and Flutter tests without downloading external ROMs.
-Use the baseline command above for the external suite, or
-`run_suite.ps1 -Suite 2 -Frames 400 -Rom path/to/suite.gba` for a single section.
+Use the baseline command above for the external suite.
 Build instructions for the self-authored probes are in the
 [fixture guide](../tests/fixtures/README.md).
 
@@ -85,43 +81,40 @@ Scores are read from the suite's full debug-console matrix, not the truncated
 32 KiB SRAM summary. See the [timing model](../docs/timing-model.md) for what
 the remaining gaps need.
 
-## Standalone GBA tests
+## Standalone suites
 
-Use the pinned [jsmolka/gba-tests revision](https://github.com/jsmolka/gba-tests/tree/a7113b67e63f83a9b321696ddd7042ccfad6c881).
-The ROMs and glyph data stay in the external checkout. From the repository root:
-
-```powershell
-git clone https://github.com/jsmolka/gba-tests.git .zig-cache/jsmolka
-git -C .zig-cache/jsmolka checkout --detach a7113b67e63f83a9b321696ddd7042ccfad6c881
-zig build frame-dump -Doptimize=ReleaseFast
-python tools/compat/run_jsmolka.py --suite .zig-cache/jsmolka --core zig-out/bin/hoshi_dump_frame.exe --out .zig-cache/jsmolka-check --revision $(git rev-parse HEAD)
-```
-
-Omit the executable suffix on Linux. The runner verifies all input hashes and
-captures one frame after 120 frames with built-in HLE. It recognizes complete
-pass and failure messages, and reports unreadable output as undetermined.
-Use a new output directory; it keeps the RGB555 captures and JSON report.
-Exit status 1 means at least one ROM did not pass; 2 means the run could not
-produce a complete report. These results are separate from the r94 score.
-
-For the full [Alyosha fork](https://github.com/alyosha-tas/gba-tests/tree/66f5f1d60cd7030b600606886c76f5c821ecaf9d), use the same build:
+The same runner supports three pinned gba-tests profiles. Fetch the external
+checkout and check out the revision in the corresponding ROM manifest. The
+runner checks all ROM and font hashes before starting. For example:
 
 ```powershell
-git clone https://github.com/alyosha-tas/gba-tests.git .zig-cache/alyosha
-git -C .zig-cache/alyosha checkout --detach 66f5f1d60cd7030b600606886c76f5c821ecaf9d
-python tools/compat/run_jsmolka.py --profile alyosha --suite .zig-cache/alyosha --core zig-out/bin/hoshi_dump_frame.exe --out .zig-cache/alyosha-check --revision $(git rev-parse HEAD)
+git clone https://github.com/png183/gba-tests.git .zig-cache/png183
+git -C .zig-cache/png183 checkout --detach 87937453b780e7fafc64eef80b89293ead9c636c
+python -B tools/compat/run_jsmolka.py --profile png183 --suite .zig-cache/png183 --core zig-out/bin/hoshi_dump_frame.exe --out .zig-cache/png183-check --revision $(git rev-parse HEAD)
 ```
 
-Each profile runs every tracked ROM in its pinned checkout. Initial full HLE results:
+| Profile | ROM manifest | Pass | Guest fail | Undetermined | Runner error |
+| --- | --- | ---: | ---: | ---: | ---: |
+| [jsmolka](https://github.com/jsmolka/gba-tests) | [13 ROMs](compat/jsmolka-roms.json) | 8 | 2 | 3 | 0 |
+| [Alyosha](https://github.com/alyosha-tas/gba-tests) | [133 ROMs](compat/alyosha-roms.json) | 29 | 91 | 11 | 2 |
+| [png183](https://github.com/png183/gba-tests) | [60 ROMs](compat/png183-roms.json) | 8 | 41 | 7 | 4 |
 
-| Profile | ROMs | Pass | Guest-reported fail | Undetermined | Runner error |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| jsmolka | 13 | 8 | 2 | 3 | 0 |
-| Alyosha | 133 | 27 | 93 | 11 | 2 |
+These are ROM-level results using built-in HLE, not per-instruction scores.
+An unrecognized screen is not a pass. Keep unsafe ROMs in emulation and
+follow the upstream hardware warnings.
 
-The original eight-ROM subset still passes. Visual ROMs without recognizable
-result text are undetermined, not automatically scored. Guest-reported failures
-include the displayed value; its meaning depends on the individual ROM. ROMs
-under `unsafe/` are run in emulation only; see upstream's hardware warning.
+## Additional coverage
+
+The remaining suites are tracked separately, without assigning unmeasured
+results or requiring external ROMs in CI.
+
+| Test | Integration status |
+| --- | --- |
+| NanoBoyAdvance hw-test | Not integrated; pin the cases and verify their expected results first. |
+| Hades-Tests | Not integrated; identify the result protocol for each case. |
+| AGBEEG Aging | Not integrated; requires a locally supplied ROM and diagnostic checklist. |
+| AGS Aging Cart decompilation | Test-logic reference; run a locally supplied diagnostic ROM separately. |
+| CiroteMark | Not integrated; record performance metrics separately from accuracy. |
+| GBA RTC Test | Not integrated; use a defined RTC configuration and record results separately. |
 
 See [Contributing](../CONTRIBUTING.md#tools) for tool formatting and lint checks.

@@ -60,9 +60,8 @@ file or config paths to `zlint`, as those arguments can fail or scan zero files.
 
 See the [tool guide](tools/README.md) for headless runners and ROM setup.
 
-- PowerShell follows the PSScriptAnalyzer formatter.
-- C follows [`.clang-format`](.clang-format) and the checks in [`.clang-tidy`](.clang-tidy). Run `clang-format -i tools/*.c` and `clang-tidy tools/*.c`; both must stay silent, and `zig cc -std=c11 -Wall -Wextra -Wpedantic` must stay warning-free.
-- [`compile_flags.txt`](compile_flags.txt) feeds clangd the same flags, so the editor reports what the gates report. All tool configuration belongs in the repository, never in a user-wide file.
+Run `python -B tools/compat/test_run_baseline.py` to test the r94 result parser
+without an external ROM.
 
 ## Git commits
 
