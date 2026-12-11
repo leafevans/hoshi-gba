@@ -238,3 +238,11 @@ ldmia, BIOS, ldr - are **ROM-region, prefetch-on configurations only**; the
 IWRAM and EWRAM variants of the same tests pass. The gap is therefore in the ROM
 prefetch path, not in RAM instruction fetch, and it is largest in the slow
 sequential slot (C loop +102 there, +18 in the normal slot).
+### Dense loop probe
+
+`tests/fixtures/probes/loop_dense_probe` runs a ten-instruction body with no
+data accesses in the slow slot: legacy 796, cycle model 785. The cycle model is
+not slower on dense sequential fetch, so the C-loop gap is not explained by
+instruction count alone either. The remaining difference is likely that the
+compiled C body is far longer per iteration (30+ instructions) and mixes the
+literal loads, which is the next probe shape to try (a 24-32 instruction body).
