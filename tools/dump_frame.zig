@@ -66,6 +66,7 @@ pub fn main(init: std.process.Init) !void {
     // The suite runners only take a core path, so the same switch is reachable
     // through the environment.
     if (init.environ_map.get("HOSHI_CYCLE_MODEL") != null) cycle_model = true;
+    if (init.environ_map.get("HOSHI_CYCLE_CORE") != null) cycle_core = true;
     if (args.len > 2 and is(args[1], "--cheats")) {
         cheat_path = args[2];
         args = args[2..];
@@ -179,6 +180,7 @@ fn loadRom(init: std.process.Init, rom_path: []const u8, bios_path: ?[]const u8)
     const emu = try allocator.create(gba.Emulator);
     try emu.init(rom);
     emu.bus.use_fetch_unit = cycle_model;
+    if (cycle_core) emu.enableCycleCore();
     if (cheat_path) |path| {
         const text = try std.Io.Dir.cwd().readFileAlloc(init.io, path, allocator, .limited(1 << 20));
         try emu.loadCheats(text);
@@ -261,6 +263,9 @@ var cycle_model = false;
 
 /// Code list from --cheats, loaded into every emulator the tool creates.
 var cheat_path: ?[]const u8 = null;
+
+/// Run the cycle-stepped core instead of the aggregate CPU (HOSHI_CYCLE_CORE).
+var cycle_core = false;
 
 var store_r0_pc: u32 = 0;
 

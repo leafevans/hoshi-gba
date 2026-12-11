@@ -105,7 +105,7 @@ pub const Emulator = struct {
             self.bus.scheduler.now = self.total_cycles;
             const old_line = self.bus.vcount;
             const enabled_before = self.bus.timers.enabledMask();
-            const pc = self.cpu.regs[15];
+            const pc = if (self.use_cycle_core) self.cycle_core.regs[15] else self.cpu.regs[15];
             const stalled = self.dma_stall != 0;
             const cycles = if (stalled)
                 @min(self.dma_stall, video_mod.cycles_per_line - self.video.cycle % video_mod.cycles_per_line)

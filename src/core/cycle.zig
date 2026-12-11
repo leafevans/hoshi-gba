@@ -756,11 +756,16 @@ pub const Core = struct {
     }
 
     fn thumbMisc(self: *Core, op: u16, cycles: *u32) Error!void {
-        if (op & 0x0e00 == 0x0c00) { // add sp, #imm
-            self.regs[13] +%= @as(u32, op & 0x7f) * 4;
+        if (op & 0xff00 == 0xb000) { // add/sub sp, #imm
+            const amount: u32 = @as(u32, op & 0x7f) * 4;
+            if (op & 0x80 != 0) {
+                self.regs[13] -%= amount;
+            } else {
+                self.regs[13] +%= amount;
+            }
             return;
         }
-        if (op & 0x0f00 == 0x0b00) { // push
+        if (op & 0xfe00 == 0xb400) { // push
             const list: u8 = @truncate(op);
             const lr = op & 0x0100 != 0;
             const count: u32 = @popCount(list) + @as(u32, @intFromBool(lr));
@@ -783,7 +788,7 @@ pub const Core = struct {
             }
             return;
         }
-        if (op & 0x0f00 == 0x0d00) { // pop
+        if (op & 0xfe00 == 0xbc00) { // pop
             const list: u8 = @truncate(op);
             const pc_bit = op & 0x0100 != 0;
             const count: u32 = @popCount(list) + @as(u32, @intFromBool(pc_bit));
