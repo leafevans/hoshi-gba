@@ -20,6 +20,7 @@
 //! guessing.
 const std = @import("std");
 const bus_mod = @import("bus.zig");
+const bios_mod = @import("bios.zig");
 const Bus = bus_mod.Bus;
 
 pub const Error = bus_mod.Error || error{UnsupportedInstruction};
@@ -102,9 +103,10 @@ pub const Core = struct {
             try self.halfTransfer(word, &cycles);
             return cycles;
         }
-        // SWI enters the supervisor mode through the 0x08 vector.
+        // SWI runs the BIOS service directly; without a BIOS image the vector
+        // would fault.
         if (word & 0x0f00_0000 == 0x0f00_0000) {
-            self.enterException(0x08, self.regs[15], 0x13, &cycles);
+            try self.biosCall(@truncate(word & 0xff), &cycles);
             return cycles;
         }
         // BX and BLX share the data-processing space.
@@ -367,6 +369,39 @@ pub const Core = struct {
         } else if (word & (1 << 21) != 0) {
             self.regs[rn] = address;
         }
+    }
+
+    /// Run a BIOS service and return to the caller. Only the services the core
+    /// can execute are accepted; anything else is reported instead of guessed.
+    fn biosCall(self: *Core, comment: u8, cycles: *u32) Error!void {
+        // The SWI link register is the instruction after the call.
+        self.regs[14] = self.regs[15];
+        switch (comment) {
+            0x06, 0x07 => { // Div / DivArm
+                const num: i32 = if (comment == 0x07) @bitCast(self.regs[1]) else @bitCast(self.regs[0]);
+                const den: i32 = if (comment == 0x07) @bitCast(self.regs[0]) else @bitCast(self.regs[1]);
+                const result = bios_mod.div(num, den);
+                self.regs[0] = @bitCast(result.quot);
+                self.regs[1] = @bitCast(result.rem);
+                self.regs[3] = result.magnitude;
+                self.charge(cycles, result.cycles);
+            },
+            0x08 => { // Sqrt
+                const result = bios_mod.sqrt(self.regs[0]);
+                self.regs[0] = result.value;
+                self.charge(cycles, result.cycles);
+            },
+            0x0d => { // GetBiosChecksum
+                self.regs[0] = 0xbaae_187f;
+                self.regs[1] = 1;
+                self.regs[3] = 0x4000;
+                self.charge(cycles, 3);
+            },
+            else => return error.UnsupportedInstruction,
+        }
+        self.regs[15] = self.regs[14] & ~@as(u32, 1);
+        self.setThumb(self.regs[14] & 1 != 0);
+        self.sequential_fetch = false;
     }
 
     /// Enter an exception: bank the current mode's stack and link registers,
@@ -727,7 +762,10 @@ pub const Core = struct {
 
     fn thumbConditionalBranch(self: *Core, op: u16, cycles: *u32) Error!void {
         const cond: u4 = @truncate((op >> 8) & 0xf);
-        if (cond == 0xf) return error.UnsupportedInstruction; // SWI
+        if (cond == 0xf) {
+            try self.biosCall(@truncate(op & 0xff), cycles);
+            return;
+        }
         if (!self.condition(cond)) return;
         const raw: i8 = @bitCast(@as(u8, @truncate(op)));
         const target = self.regs[15] +% @as(u32, @bitCast(@as(i32, raw) * 2));
@@ -1009,17 +1047,12 @@ test "an interrupt vectors to 0x18 and banks the status" {
     try std.testing.expectEqual(@as(u32, 0x0800_0104), core.regs[14]);
 }
 
-test "a supervisor call vectors to 0x08" {
-    const rom = [_]u8{ 0x00, 0x00, 0x00, 0xef }; // swi 0
+test "an unimplemented supervisor call is reported" {
+    const rom = [_]u8{ 0xff, 0x00, 0x00, 0xef }; // swi 0xff
     var bus: Bus = .{ .rom = &rom };
     var core = Core.init(&bus);
     core.cpsr = 0x1f;
-    const cycles = try core.step();
-    try std.testing.expectEqual(@as(u32, 0x08), core.regs[15]);
-    try std.testing.expectEqual(@as(u32, 0x13), core.cpsr & 0x1f);
-    try std.testing.expectEqual(@as(u32, 0x0800_0004), core.regs[14]);
-    // The fetch and the internal cycle plus the entry.
-    try std.testing.expect(cycles >= 4);
+    try std.testing.expectError(error.UnsupportedInstruction, core.step());
 }
 
 test "movs pc, lr returns from an interrupt" {
@@ -1042,4 +1075,18 @@ test "movs pc, lr returns from an interrupt" {
     try std.testing.expectEqual(@as(u32, 0x1f), core.cpsr & 0x1f);
     try std.testing.expectEqual(@as(u32, 0x0300_7000), core.regs[13]);
     try std.testing.expectEqual(@as(u32, 0x0800_0104), core.regs[15]);
+}
+
+test "the division service returns through the link register" {
+    const rom = [_]u8{ 0x06, 0x00, 0x00, 0xef }; // swi 6
+    var bus: Bus = .{ .rom = &rom };
+    var core = Core.init(&bus);
+    core.regs[0] = 7;
+    core.regs[1] = 2;
+    const cycles = try core.step();
+    try std.testing.expectEqual(@as(u32, 3), core.regs[0]);
+    try std.testing.expectEqual(@as(u32, 1), core.regs[1]);
+    try std.testing.expectEqual(@as(u32, 0x0800_0004), core.regs[15]);
+    try std.testing.expectEqual(@as(u32, 0x0800_0004), core.regs[14]);
+    try std.testing.expect(cycles >= 4);
 }
