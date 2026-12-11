@@ -87,11 +87,17 @@ pub const Emulator = struct {
                 };
             self.total_cycles += cycles;
             // Timer writes charge their first cycle before changing registers.
+            const ticked = self.bus.ticked;
+            self.bus.ticked = 0;
             const charge = self.bus.timer_write_charge;
             self.bus.timer_write_charge = 0;
             self.bus.timer_phase = 0;
             const started = self.bus.timers.enabledMask() & ~enabled_before;
-            self.bus.advanceTimers(self.bus.now + charge, cycles -| charge, started);
+            if (ticked == 0) {
+                self.bus.advanceTimers(self.bus.now + charge, cycles -| charge, started);
+            } else {
+                self.bus.advanceTimers(self.bus.now + ticked, (cycles -| ticked) -| charge, 0);
+            }
             // Direct sound plays one FIFO sample per selected timer overflow.
             if (self.bus.timers.last_overflows & 1 != 0) self.bus.sound.timerOverflow(0);
             if (self.bus.timers.last_overflows & 2 != 0) self.bus.sound.timerOverflow(1);

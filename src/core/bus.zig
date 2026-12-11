@@ -127,6 +127,9 @@ pub const Bus = struct {
     timer_write_charge: u32 = 0,
     /// Absolute emulator cycle at the start of the current instruction.
     now: u64 = 0,
+    /// Cycles of the current instruction that already reached the timer clock
+    /// and the prefetch burst.
+    ticked: u32 = 0,
     /// Absolute cycle at which each channel's pending timer interrupt becomes
     /// deliverable (zero when that channel has no request in flight).
     timer_irq_at: [4]u64 = @splat(0),
@@ -184,6 +187,25 @@ pub const Bus = struct {
     /// pipeline. The timer counts that refill, so give it the same head start
     /// the real timer receives: the code region's N-minus-S difference, or one
     /// cycle less than sequential when the cartridge prefetches it.
+    /// Start the per-instruction cycle clock.
+    pub fn beginInstruction(self: *Bus) void {
+        self.ticked = 0;
+    }
+
+    /// Advance the timer clock and the prefetch burst by `cycles` relative to
+    /// the start of the current instruction. The emulator subtracts the ticked
+    /// cycles from what it advances when the instruction finishes.
+    pub fn tick(self: *Bus, cycles: u32) void {
+        if (cycles == 0) return;
+        self.advanceTimers(self.now + self.ticked, cycles, 0);
+        self.ticked +|= cycles;
+    }
+
+    /// Instruction cycles that have not been ticked yet.
+    pub fn unticked(self: *const Bus, cycles: u32) u32 {
+        return cycles -| self.ticked;
+    }
+
     fn timerStartOffset(self: *const Bus) i32 {
         const wide = !self.code_thumb;
         const seq = self.waitstates.seq(self.code_addr, wide);

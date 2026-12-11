@@ -318,6 +318,7 @@ pub const Cpu = struct {
     const bios_service_prefetch: u32 = 0xE3A0_2004;
 
     pub fn step(self: *Cpu, bus: *Bus) Error!u32 {
+        bus.beginInstruction();
         bus.cpu_dma_sample = null;
         defer bus.dma_bus_pending = false;
         bus.timer_phase = 0;
