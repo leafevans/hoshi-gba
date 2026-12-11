@@ -295,6 +295,8 @@ pub const Cpu = struct {
     const irq_entry_cycles: u32 = 5;
     /// Halt exit: BIOS halt loop unwinds through the BIOS return path.
     const halt_exit_cycles: u32 = 32;
+    /// Halt entered from a BIOS service and woken by an already pending source.
+    const halt_immediate_cycles: u32 = 45;
     const bios_entry_cycles: u32 = 17;
     // Six stack reads plus LDM setup/internal cycles, then a PC refill.
     const bios_exit_cycles: u32 = 8 + 3;
@@ -1474,6 +1476,18 @@ pub const Cpu = struct {
     }
 
     fn callBiosSwi(self: *Cpu, bus: *Bus, comment: u8, insn_size: u32) Error!u32 {
+        bus.in_bios_service = true;
+        const cycles = try self.biosService(bus, comment, insn_size);
+        bus.in_bios_service = false;
+        if (!bus.halt_request) return cycles;
+        bus.halt_request = false;
+        // The halt loop leaves as soon as an enabled source is pending; the BIOS
+        // frame costs more than an ordinary service epilogue (hw-test haltcnt).
+        if (bus.ie & bus.irq_flags != 0) return cycles + halt_immediate_cycles;
+        return cycles;
+    }
+
+    fn biosService(self: *Cpu, bus: *Bus, comment: u8, insn_size: u32) Error!u32 {
         switch (comment) {
             0x00 => { // SoftReset
                 self.softReset(bus);

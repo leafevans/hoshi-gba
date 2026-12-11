@@ -118,6 +118,10 @@ pub const Bus = struct {
     /// Absolute cycle at which each channel's pending timer interrupt becomes
     /// deliverable (zero when that channel has no request in flight).
     timer_irq_at: [4]u64 = @splat(0),
+    /// True while a high-level BIOS service runs, which gates the halt registers.
+    in_bios_service: bool = false,
+    /// A BIOS-service write asked the CPU to halt.
+    halt_request: bool = false,
 
     pub fn advanceTimers(self: *Bus, start: u64, cycles: u32, skip: u4) void {
         self.irq_flags |= self.timers.advanceTimed(cycles, skip, start + timer_repeat_irq_cycles, &self.timer_irq_at);
@@ -408,9 +412,20 @@ pub const Bus = struct {
                     self.ime = @as(u16, @truncate(value)) & 1;
                     return;
                 },
-                // The boot flag stays set, and HALTCNT is ignored until the halt
-                // loop is modelled for register writes.
-                0x0400_0300, 0x0400_0301 => return,
+                0x0400_0300, 0x0400_0301 => {
+                    if (self.in_bios_service) {
+                        // A service that writes zero to HALTCNT asks for a halt;
+                        // bit 7 would request stop instead.
+                        const halt_cnt: ?u8 = switch (T) {
+                            u8 => if (aligned == 0x0400_0301) @truncate(value) else null,
+                            else => @truncate(@as(u32, @truncate(value)) >> 8),
+                        };
+                        if (halt_cnt) |byte| {
+                            if (byte & 0x80 == 0) self.halt_request = true;
+                        }
+                    }
+                    return;
+                },
                 0x0400_00b0...0x0400_00de => {
                     const rel = aligned - 0x0400_00b0;
                     const idx: u2 = @truncate(rel / 12);
@@ -831,6 +846,19 @@ test "the post boot flag reads as set and cannot be cleared" {
     try std.testing.expectEqual(@as(u16, 1), try bus.read(u16, 0x0400_0300));
     try bus.write(u16, 0x0400_0300, 0);
     try std.testing.expectEqual(@as(u16, 1), try bus.read(u16, 0x0400_0300));
+}
+
+test "only a BIOS service can request a halt through its registers" {
+    var bus: Bus = .{ .rom = &.{} };
+    try bus.write(u16, 0x0400_0300, 0);
+    try std.testing.expect(!bus.halt_request);
+    bus.in_bios_service = true;
+    try bus.write(u32, 0x0400_0300, 0);
+    try std.testing.expect(bus.halt_request);
+    // Bit 7 selects stop, which this model leaves alone.
+    bus.halt_request = false;
+    try bus.write(u16, 0x0400_0300, 0x8000);
+    try std.testing.expect(!bus.halt_request);
 }
 
 test "unimplemented I/O reads as open bus and ignores writes" {
