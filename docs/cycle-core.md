@@ -1,0 +1,132 @@
+# Cycle-accurate core
+
+The default timing model charges each instruction one aggregate cost. That is
+enough for the published suite scores but not for the clusters that depend on
+per-cycle ordering. This note records the target design, what is already in
+place, and the measurements that drive the conversion.
+
+## Status
+
+| model | r94 Timing | SIO timing | delta total |
+| --- | --- | --- | --- |
+| default (`Bus.use_fetch_unit = false`) | 2020/2020 | 4/4 | - |
+| cycle model (`Bus.use_fetch_unit = true`) | 1373/2020 | 4/4 | 1841 |
+
+With the switch off the core reproduces the main line exactly (r94, jsmolka,
+Alyosha, png183, hw-test), so the experimental path is carried behind the switch
+and never changes default behaviour.
+
+## Why the aggregate model cannot be patched
+
+mGBA, ares, NanoBoyAdvance, MesenCE, and GBAHawk pass these timing tests because
+their CPU cores decompose an instruction into N/S/I bus cycles, every access
+calls the bus one cycle at a time, and one scheduler advances timers, DMA, the
+prefetch unit, and the PPU on the same clock. The tests were partly written
+against those implementations, so they encode that exact ordering. Porting a
+component model into an instruction-aggregate skeleton loses that ordering:
+a full NanoBoyAdvance prefetch port scored 2865 delta against 2066 for the ares
+unit, and ticking waits from inside `Bus.read`/`Bus.write` while the handler
+still returned them counted cycles twice (7946).
+
+## Target design
+
+One absolute clock, no component keeping its own "now", and every observation
+(timer read, IRQ sample) made at the cycle it is requested.
+
+```
+Scheduler (u64 clock, ordered events)
+  ├── Cpu      (cycle-driven ARM7TDMI/Thumb pipeline)
+  ├── Bus      (wait states, prefetch, open bus, DMA arbitration)
+  ├── Timer    (absolute prescaler phase, cascade)
+  ├── Dma      (start delay, latch, bus stealing)
+  ├── Ppu      (line based, already close)
+  └── Apu/Sio  (timer-driven, consume scheduler cycles)
+```
+
+Per-handler cycle counts are the ARM7TDMI sequences: ARM ALU `1S + 1I`, Thumb
+ALU `1S + 1I`, LDR/STR `1S + 1N + 1I`, LDM/STM `1S + N + (count-1)S + 1I`,
+MUL `1S + mI`, long multiply `1S + mI + 1I`, and B/BL `1S + 1N + 2S` refill.
+Bus responsibilities are per-region wait tables, a prefetch buffer drained during
+internal cycles, open bus, and DMA stealing accesses.
+
+## In place
+
+- `src/core/scheduler.zig`: an absolute cycle clock with deadline helpers. The
+  emulator stamps `bus.now` and `bus.scheduler.now` from `total_cycles` each
+  step.
+- `src/core/fetch.zig`: a port of ares' prefetch state machine (`stopped`,
+  `ahead`, `load`, `addr`, `wait`, eight halfword slots) with sequential
+  refill, boundary pause, and blocking reads.
+- Cartridge burst modelling: only the first access after another bus access or a
+  branch pays non-sequential timing; a stream continues sequentially.
+- Timers read `Bus.clock()` instead of `bus.now`, so a per-cycle conversion can
+  move them without touching the handlers.
+- Long-multiply slot extras and the prefetch credit ledger are retired under the
+  cycle model (delta total 1958 -> 1841).
+
+## Migration order
+
+1. **Fetch.** `fetchWait` returns the not-yet-ticked cycles and ticks its first
+   access itself, so the prefetch countdown advances between the two halfword
+   fetches. Callers tick the remainder.
+2. **Data access.** LDR/STR then LDM/STM emit N/S/I cycles; the `ldr` and
+   `ldmia` clusters go to zero.
+3. **Multiply, BIOS, SWI.** Internal cycles per handler, then HLE BIOS cycles
+   emitted as bus and internal cycles rather than a constant offset.
+4. **Timer phase and DMA arbitration.** Absolute prescaler phase and DMA start
+   delay as scheduler events.
+5. **Switch the default**, delete the aggregate model, re-run every suite, and
+   merge.
+
+Each step is gated on `zig build test`, the default suite comparison, the probe
+readings below, and a falling `timing-deltas.py --score`.
+
+## Probe readings
+
+The probes in `tests/fixtures/probes/` time fixed instruction sequences with
+TM0; [the fixture guide](../tests/fixtures/README.md) has the build commands.
+
+| probe | default | cycle model | note |
+| --- | ---: | ---: | --- |
+| `fetch_probe` (off/on) | not recorded | 7 / 2 | hardware's equivalent window is about 7 / 4 |
+| `c_loop_probe` | 263 | 291 | compiler-generated C loop; the next gate |
+| `loop_probe` | 476 | 470 | plain 5-instruction loop |
+| `loop_mem_probe` | 604 | 613 | one IWRAM load and store added |
+| `loop_lit_probe` | 892 | 919 | two ROM constants per iteration |
+| `loop_dense_probe` | 796 | 785 | ten instructions, no data access |
+| `loop_long_probe` | 1756 | 1730 | 24-instruction body |
+
+## Open clusters (cycle model, r94)
+
+| cluster | delta total | note |
+| --- | ---: | --- |
+| C loop | 410 | ROM only; worst in the slow slot |
+| BIOS | 212 | all prefetch-on; deficit scales with the SWI body |
+| ldmia | 182 | ROM only; the sign splits on burst crossing |
+| ldr | 134 | - |
+| nop / Trivial / mul | ~300 | residual phase errors |
+
+All remaining failures are ROM-region configurations with prefetch on; the IWRAM
+and EWRAM variants of the same tests pass.
+
+## Rejected experiments
+
+Do not retry these without new evidence.
+
+| experiment | result |
+| --- | --- |
+| full NanoBoyAdvance prefetch port | 2865 delta total; needs a per-cycle scheduler |
+| waits ticked from `Bus.read`/`Bus.write` | 7946, cycles double-counted |
+| global long-multiply minus one cycle | 1163/2020; the correction must be slot-dependent |
+| `burstWait` `count`-based correction | 1897 and SIO 0/4 |
+| empty-buffer hit rejection | probe unchanged, unit test broke |
+| timer start tail (all variants) | probe 7/4, r94 worse (1852+) |
+| cartridge-crossing burst +3 | 1897 (+3 on 52 entries) |
+| uniform branch streaming in the slow slot | no change |
+| load-use interlock | 2000/2020 Timing, 69/90 Timer IRQ, 0/4 SIO |
+
+## Non-goals
+
+- No accuracy feature beyond what the suites measure.
+- No behavioural change for the default model during the migration.
+- No component keeps its own clock.
