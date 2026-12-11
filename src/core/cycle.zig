@@ -32,6 +32,17 @@ pub const Core = struct {
     sequential_fetch: bool = false,
     /// BL's first-half target, until the second half completes the branch.
     bl_base: ?u32 = null,
+    /// Saved program status of the current mode.
+    spsr: u32 = 0,
+    /// Banked stack and link registers for the two modes the core enters.
+    irq_sp: u32 = 0x0300_7fa0,
+    irq_lr: u32 = 0,
+    irq_spsr: u32 = 0,
+    svc_sp: u32 = 0x0300_7fe0,
+    svc_lr: u32 = 0,
+    svc_spsr: u32 = 0,
+    /// Pending interrupt sample, so the entry is not taken twice.
+    irq_pending_entry: bool = false,
     bus: *Bus,
 
     pub fn init(bus: *Bus) Core {
@@ -43,6 +54,15 @@ pub const Core = struct {
 
     /// Execute one instruction and return the cycles it took.
     pub fn step(self: *Core) Error!u32 {
+        // An interrupt is sampled between instructions; the entry costs its
+        // three cycles and redirects the fetch.
+        if (self.cpsr & 0x80 == 0 and self.bus.ime != 0 and self.bus.ie & self.bus.irq_flags != 0 and !self.irq_pending_entry) {
+            var cycles: u32 = 0;
+            self.irq_pending_entry = true;
+            self.enterException(0x18, self.regs[15] +% 4, 0x12, &cycles);
+            return cycles;
+        }
+        self.irq_pending_entry = false;
         if (self.cpsr & 0x20 != 0) return self.thumbStep();
         const pc = self.regs[15] & 0xffff_fffc;
         var cycles: u32 = 0;
@@ -76,6 +96,11 @@ pub const Core = struct {
         }
         if (word & 0x0e00_0000 == 0 and word & 0x90 == 0x90) {
             try self.halfTransfer(word, &cycles);
+            return cycles;
+        }
+        // SWI enters the supervisor mode through the 0x08 vector.
+        if (word & 0x0f00_0000 == 0x0f00_0000) {
+            self.enterException(0x08, self.regs[15], 0x13, &cycles);
             return cycles;
         }
         // BX and BLX share the data-processing space.
@@ -330,6 +355,34 @@ pub const Core = struct {
         } else if (word & (1 << 21) != 0) {
             self.regs[rn] = address;
         }
+    }
+
+    /// Enter an exception: bank the current mode's stack and link registers,
+    /// save the status, switch mode with interrupts disabled, and vector.
+    fn enterException(self: *Core, vector: u32, return_address: u32, target_mode: u5, cycles: *u32) void {
+        const saved = self.cpsr;
+        const from = saved & 0x1f;
+        if (from == 0x12) {
+            self.irq_sp = self.regs[13];
+            self.irq_lr = self.regs[14];
+            self.irq_spsr = self.spsr;
+        } else if (from == 0x13) {
+            self.svc_sp = self.regs[13];
+            self.svc_lr = self.regs[14];
+            self.svc_spsr = self.spsr;
+        }
+        self.cpsr = (saved & ~@as(u32, 0x1f)) | target_mode | 0x80;
+        self.spsr = saved;
+        if (target_mode == 0x12) {
+            self.regs[13] = self.irq_sp;
+        } else if (target_mode == 0x13) {
+            self.regs[13] = self.svc_sp;
+        }
+        self.regs[14] = return_address;
+        self.regs[15] = vector;
+        self.sequential_fetch = false;
+        self.setThumb(false);
+        self.charge(cycles, 3);
     }
 
     fn setThumb(self: *Core, thumb: bool) void {
@@ -890,4 +943,35 @@ test "thumb arithmetic and a conditional branch" {
     try std.testing.expectEqual(@as(u32, 0), core.regs[2]);
     _ = try core.step();
     try std.testing.expectEqual(@as(u32, 8), core.regs[3]);
+}
+
+test "an interrupt vectors to 0x18 and banks the status" {
+    var rom = [_]u8{ 0, 0, 0, 0 };
+    var bus: Bus = .{ .rom = &rom };
+    var core = Core.init(&bus);
+    core.regs[15] = 0x0800_0100;
+    core.cpsr = 0x1f;
+    bus.ime = 1;
+    bus.ie = 0x1;
+    bus.irq_flags = 0x1;
+    const cycles = try core.step();
+    try std.testing.expectEqual(@as(u32, 3), cycles);
+    try std.testing.expectEqual(@as(u32, 0x18), core.regs[15]);
+    try std.testing.expectEqual(@as(u32, 0x12), core.cpsr & 0x1f);
+    try std.testing.expect(core.cpsr & 0x80 != 0);
+    try std.testing.expectEqual(@as(u32, 0x1f), core.spsr);
+    try std.testing.expectEqual(@as(u32, 0x0800_0104), core.regs[14]);
+}
+
+test "a supervisor call vectors to 0x08" {
+    const rom = [_]u8{ 0x00, 0x00, 0x00, 0xef }; // swi 0
+    var bus: Bus = .{ .rom = &rom };
+    var core = Core.init(&bus);
+    core.cpsr = 0x1f;
+    const cycles = try core.step();
+    try std.testing.expectEqual(@as(u32, 0x08), core.regs[15]);
+    try std.testing.expectEqual(@as(u32, 0x13), core.cpsr & 0x1f);
+    try std.testing.expectEqual(@as(u32, 0x0800_0004), core.regs[14]);
+    // The fetch and the internal cycle plus the entry.
+    try std.testing.expect(cycles >= 4);
 }
