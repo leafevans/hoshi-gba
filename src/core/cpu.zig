@@ -65,6 +65,10 @@ pub const Cpu = struct {
     banked_spsr: [6]u32 = @splat(0),
     banked_r8_r12_usr: [5]u32 = @splat(0),
     banked_r8_r12_fiq: [5]u32 = @splat(0),
+    /// ARM7TDMI erratum: the instruction after an LDM^ (a user-bank load whose
+    /// list has no PC) reads the OR of the user and current bank for the banked
+    /// registers. The glitch lasts exactly one instruction.
+    ldm_glitch_pending: bool = false,
     instruction: ?u32 = null,
     /// IRQ sources latched for the current BIOS handler invocation; the stub
     /// acknowledges them on return so a handler that never writes REG_IF
@@ -194,6 +198,53 @@ pub const Cpu = struct {
         self.cpsr = (value & ~@as(u32, 0x1f)) | (self.cpsr & 0x1f);
     }
 
+    /// Transient register values the LDM^ erratum exposes for one instruction.
+    const LdmGlitch = struct {
+        mode: Mode,
+        count: usize = 0,
+        indices: [5]u4 = undefined,
+        before: [5]u32 = undefined,
+        after: [5]u32 = undefined,
+    };
+
+    fn applyLdmGlitch(self: *Cpu) LdmGlitch {
+        var glitch: LdmGlitch = .{ .mode = self.currentMode() };
+        switch (glitch.mode) {
+            .fiq => for (0..5) |i| {
+                const index: u4 = @intCast(8 + i);
+                glitch.indices[i] = index;
+                glitch.before[i] = self.regs[index];
+                glitch.after[i] = self.regs[index] | self.banked_r8_r12_usr[i];
+                self.regs[index] = glitch.after[i];
+                glitch.count += 1;
+            },
+            .user, .system => {},
+            else => {
+                // Outside FIQ the banked pair is r13/r14.
+                glitch.indices[0] = 13;
+                glitch.before[0] = self.regs[13];
+                glitch.after[0] = self.regs[13] | self.banked_sp[0];
+                self.regs[13] = glitch.after[0];
+                glitch.indices[1] = 14;
+                glitch.before[1] = self.regs[14];
+                glitch.after[1] = self.regs[14] | self.banked_lr[0];
+                self.regs[14] = glitch.after[1];
+                glitch.count = 2;
+            },
+        }
+        return glitch;
+    }
+
+    fn restoreLdmGlitch(self: *Cpu, glitch: LdmGlitch) void {
+        // A mode change swapped the banks, so the transient values are gone.
+        if (self.currentMode() != glitch.mode) return;
+        for (0..glitch.count) |i| {
+            const index = glitch.indices[i];
+            // A value the instruction wrote stays; an untouched OR is transient.
+            if (self.regs[index] == glitch.after[i]) self.regs[index] = glitch.before[i];
+        }
+    }
+
     /// Enter the undefined-instruction exception. ARM7TDMI vectors to 0x04 in
     /// ARM state with IRQ disabled, and LR holds the instruction after the
     /// faulting one: BLX and coprocessor accesses are undefined on ARMv4T.
@@ -279,6 +330,8 @@ pub const Cpu = struct {
     /// Enter the emulated BIOS interrupt dispatcher.
     fn enterIrq(self: *Cpu, bus: *Bus) Error!u32 {
         self.instruction = null;
+        // An interrupt between the load and the next instruction drops the glitch.
+        self.ldm_glitch_pending = false;
         // The BIOS IRQ handler records the acknowledged sources in 0x03007FF8,
         // which is what IntrWait polls after the guest handler clears REG_IF.
         self.bios_irq_ack = bus.ie & bus.irq_flags;
@@ -333,6 +386,14 @@ pub const Cpu = struct {
             return 1 + fetch;
         }
         const idx = (((word >> 20) & 0xff) << 4) | ((word >> 4) & 0xf);
+        const glitched = self.ldm_glitch_pending;
+        self.ldm_glitch_pending = false;
+        if (glitched) {
+            const glitch = self.applyLdmGlitch();
+            const cycles = try arm_table[idx](self, bus, word);
+            self.restoreLdmGlitch(glitch);
+            return self.finish(pc, word, fetch, cycles);
+        }
         const cycles = try arm_table[idx](self, bus, word);
         return self.finish(pc, word, fetch, cycles);
     }
@@ -1221,6 +1282,12 @@ pub const Cpu = struct {
 
         if (writeback and (!load or (rlist & (@as(u16, 1) << rn) == 0))) {
             self.regs[rn] = final_base;
+        }
+
+        if (load and psr_user and rlist & (1 << 15) == 0 and
+            saved_mode != .user and saved_mode != .system)
+        {
+            self.ldm_glitch_pending = true;
         }
 
         if (load and (rlist & (1 << 15) != 0)) {
@@ -2470,6 +2537,33 @@ test "the next instruction sees the DMA latch instead of open bus" {
     try std.testing.expectEqual(@as(u32, 0xdead_0000), cpu.regs[0]);
     _ = try cpu.step(&bus);
     try std.testing.expectEqual(@as(u32, 0x4000_4000), cpu.regs[0]);
+}
+
+test "the instruction after LDM^ reads the OR of user and banked registers" {
+    // ldm r1!, {r8, r9} ^ ; mla r2, r8, r9, r10 ; data
+    const rom = [_]u8{
+        0x00, 0x03, 0xf1, 0xe8, // ldmia r1!, {r8, r9}^
+        0x98, 0xa9, 0x22, 0xe0, // mla r2, r8, r9, r10
+        0x81, 0x24, 0, 0, // user r8 = 0x2481
+        0x18, 0x42, 0, 0, // user r9 = 0x4218
+    };
+    var bus: Bus = .{ .rom = &rom };
+    var cpu = Cpu.init();
+    cpu.setMode(.fiq);
+    cpu.regs[1] = bus_mod.rom_base + 8;
+    cpu.regs[8] = 0x1248;
+    cpu.regs[9] = 0x8421;
+    cpu.regs[10] = 0x0f;
+    _ = try cpu.step(&bus);
+    try std.testing.expectEqual(@as(u32, 0x2481), cpu.banked_r8_r12_usr[0]);
+    _ = try cpu.step(&bus);
+    try std.testing.expectEqual(
+        @as(u32, 0x36c9 * 0xc639 + 0x0f),
+        cpu.regs[2],
+    );
+    // The glitch is transient: the banked values come back untouched.
+    try std.testing.expectEqual(@as(u32, 0x1248), cpu.regs[8]);
+    try std.testing.expectEqual(@as(u32, 0x8421), cpu.regs[9]);
 }
 
 test "an ARMv5 doubleword store raises the undefined exception" {
