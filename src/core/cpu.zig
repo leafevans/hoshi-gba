@@ -69,6 +69,8 @@ pub const Cpu = struct {
     /// list has no PC) reads the OR of the user and current bank for the banked
     /// registers. The glitch lasts exactly one instruction.
     ldm_glitch_pending: bool = false,
+    /// Active transient values while the glitched instruction executes.
+    ldm_glitch: ?LdmGlitch = null,
     instruction: ?u32 = null,
     /// IRQ sources latched for the current BIOS handler invocation; the stub
     /// acknowledges them on return so a handler that never writes REG_IF
@@ -198,41 +200,59 @@ pub const Cpu = struct {
         self.cpsr = (value & ~@as(u32, 0x1f)) | (self.cpsr & 0x1f);
     }
 
+    /// Banked registers the erratum reaches: FIQ keeps r8-r12 in its own bank,
+    /// every other privileged mode banks only r13/r14.
+    const first_fiq_banked = 8;
+    const fiq_banked_count = 5;
+    const register_sp = 13;
+    const register_lr = 14;
+    /// Index of the user/system bank in banked_sp and banked_lr.
+    const user_bank_index = 0;
+
     /// Transient register values the LDM^ erratum exposes for one instruction.
     const LdmGlitch = struct {
         mode: Mode,
         count: usize = 0,
-        indices: [5]u4 = undefined,
-        before: [5]u32 = undefined,
-        after: [5]u32 = undefined,
+        indices: [fiq_banked_count]u4 = undefined,
+        before: [fiq_banked_count]u32 = undefined,
+        after: [fiq_banked_count]u32 = undefined,
+
+        fn expose(self: *LdmGlitch, cpu: *Cpu, index: u4, user_value: u32) void {
+            self.indices[self.count] = index;
+            self.before[self.count] = cpu.regs[index];
+            self.after[self.count] = cpu.regs[index] | user_value;
+            cpu.regs[index] = self.after[self.count];
+            self.count += 1;
+        }
     };
 
     fn applyLdmGlitch(self: *Cpu) LdmGlitch {
         var glitch: LdmGlitch = .{ .mode = self.currentMode() };
         switch (glitch.mode) {
-            .fiq => for (0..5) |i| {
-                const index: u4 = @intCast(8 + i);
-                glitch.indices[i] = index;
-                glitch.before[i] = self.regs[index];
-                glitch.after[i] = self.regs[index] | self.banked_r8_r12_usr[i];
-                self.regs[index] = glitch.after[i];
-                glitch.count += 1;
+            .fiq => for (0..fiq_banked_count) |i| {
+                glitch.expose(
+                    self,
+                    @intCast(first_fiq_banked + i),
+                    self.banked_r8_r12_usr[i],
+                );
             },
             .user, .system => {},
             else => {
-                // Outside FIQ the banked pair is r13/r14.
-                glitch.indices[0] = 13;
-                glitch.before[0] = self.regs[13];
-                glitch.after[0] = self.regs[13] | self.banked_sp[0];
-                self.regs[13] = glitch.after[0];
-                glitch.indices[1] = 14;
-                glitch.before[1] = self.regs[14];
-                glitch.after[1] = self.regs[14] | self.banked_lr[0];
-                self.regs[14] = glitch.after[1];
-                glitch.count = 2;
+                glitch.expose(self, register_sp, self.banked_sp[user_bank_index]);
+                glitch.expose(self, register_lr, self.banked_lr[user_bank_index]);
             },
         }
         return glitch;
+    }
+
+    /// A register value from before the transient OR was applied.
+    fn glitchFree(self: *const Cpu, index: u4) u32 {
+        if (self.ldm_glitch) |glitch| {
+            for (0..glitch.count) |i| {
+                if (glitch.indices[i] == index) return glitch.before[i];
+            }
+        }
+        return self.regs[index];
     }
 
     fn restoreLdmGlitch(self: *Cpu, glitch: LdmGlitch) void {
@@ -389,9 +409,10 @@ pub const Cpu = struct {
         const glitched = self.ldm_glitch_pending;
         self.ldm_glitch_pending = false;
         if (glitched) {
-            const glitch = self.applyLdmGlitch();
+            self.ldm_glitch = self.applyLdmGlitch();
             const cycles = try arm_table[idx](self, bus, word);
-            self.restoreLdmGlitch(glitch);
+            self.restoreLdmGlitch(self.ldm_glitch.?);
+            self.ldm_glitch = null;
             return self.finish(pc, word, fetch, cycles);
         }
         const cycles = try arm_table[idx](self, bus, word);
@@ -1311,8 +1332,9 @@ pub const Cpu = struct {
         const rd: u4 = @truncate(word >> 12);
         const rm: u4 = @truncate(word);
         if (rn == 15 or rd == 15) return self.raiseUndefined();
-        // Rm reads the pipeline value, so SWP may store PC+8 like a data op.
-        const value: u32 = self.armReg(rm, 8);
+        // The address is read first and glitched; the stored value comes from the
+        // bank the instruction was entered with, so it is not.
+        const value: u32 = if (rm == 15) self.armReg(rm, 8) else self.glitchFree(rm);
 
         const addr = self.regs[rn];
         if (byte_mode) {
@@ -2564,6 +2586,31 @@ test "the instruction after LDM^ reads the OR of user and banked registers" {
     // The glitch is transient: the banked values come back untouched.
     try std.testing.expectEqual(@as(u32, 0x1248), cpu.regs[8]);
     try std.testing.expectEqual(@as(u32, 0x8421), cpu.regs[9]);
+}
+
+test "swap after LDM^ swaps through the glitched address and value" {
+    // ldm r1, {r8, r9, r10} ^ ; swp r10, r9, [r8]
+    const rom = [_]u8{
+        0x00, 0x07, 0xf1, 0xe8, // ldmia r1, {r8, r9, r10}^
+        0x99, 0xa0, 0x08, 0xe1, // swp r10, r9, [r8]
+        0x04, 0, 0, 0, // user r8 = 4
+        0x08, 0, 0, 0, // user r9 = 8
+        0x0c, 0, 0, 0, // user r10 = 0x0c
+    };
+    var bus: Bus = .{ .rom = &rom };
+    var cpu = Cpu.init();
+    try bus.write(u32, 0x0300_0000, 1);
+    try bus.write(u32, 0x0300_0004, 2);
+    cpu.setMode(.fiq);
+    cpu.regs[1] = bus_mod.rom_base + 8;
+    cpu.regs[8] = 0x0300_0000;
+    cpu.regs[9] = 3;
+    cpu.regs[10] = 0x0300_0000;
+    _ = try cpu.step(&bus);
+    _ = try cpu.step(&bus);
+    try std.testing.expectEqual(@as(u32, 1), try bus.read(u32, 0x0300_0000));
+    try std.testing.expectEqual(@as(u32, 3), try bus.read(u32, 0x0300_0004));
+    try std.testing.expectEqual(@as(u32, 2), cpu.regs[10]);
 }
 
 test "an ARMv5 doubleword store raises the undefined exception" {
