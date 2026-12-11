@@ -117,7 +117,7 @@ python -B tools/compat/run_screen_suite.py --profile hw-test --suite .zig-cache/
 
 | Profile | ROM manifest | Pass | Guest fail | Undetermined | Runner error |
 | --- | --- | ---: | ---: | ---: | ---: |
-| [NanoBoyAdvance hw-test](https://github.com/nba-emu/hw-test) | [17 ROMs](compat/screen-suite-roms.json) | 4 | 6 | 7 | 0 |
+| [NanoBoyAdvance hw-test](https://github.com/nba-emu/hw-test) | [17 ROMs](compat/screen-suite-roms.json) | 5 | 5 | 7 | 0 |
 | [Hades-Tests](https://github.com/hades-emu/Hades-Tests) | [10 ROMs](compat/screen-suite-roms.json) | 1 | 9 | 0 | 0 |
 
 Superseded cases live in hw-test's `archive` directory and are not scored. A

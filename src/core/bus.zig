@@ -245,6 +245,7 @@ pub const Bus = struct {
             inline for (0..@sizeOf(T)) |i| value |= @as(T, byte) << (i * 8);
             return value;
         }
+        if (aligned >> 24 == 6 and self.vramUnmapped(aligned)) return 0;
         const slice = self.ramSliceConst(aligned) catch return self.badReadValue(T, aligned);
         return std.mem.readInt(T, slice[0..@sizeOf(T)], .little);
     }
@@ -568,6 +569,7 @@ pub const Bus = struct {
                     return;
                 },
                 6 => {
+                    if (self.vramUnmapped(aligned)) return;
                     const offset = vramOffset(aligned) & ~@as(usize, 1);
                     // A byte write duplicates into both halves of the BG
                     // halfword; the OBJ span ignores byte writes entirely.
@@ -583,6 +585,7 @@ pub const Bus = struct {
         }
 
         // Unmapped space ignores the store; hardware does not fault.
+        if (region == 6 and self.vramUnmapped(aligned)) return;
         const slice = self.ramSlice(aligned) catch return;
         std.mem.writeInt(T, slice[0..@sizeOf(T)], value, .little);
     }
@@ -717,6 +720,13 @@ pub const Bus = struct {
         return if (offset >= 0x18000) offset - 0x8000 else offset;
     }
 
+    /// In the bitmap modes the 0x18000-0x1BFFF span is not connected; the
+    /// 0x1C000-0x1FFFF span still mirrors the object tiles (hw-test
+    /// vram-mirror, and the mapping mGBA applies through DISPCNT mode).
+    fn vramUnmapped(self: *const Bus, address: u32) bool {
+        return self.dispcnt & 7 >= 3 and (address & 0x1c000) == 0x18000;
+    }
+
     fn ramSliceConst(self: *const Bus, address: u32) Error![]const u8 {
         return switch (address >> 24) {
             2 => self.ewram[address & 0x3ffff ..],
@@ -794,6 +804,20 @@ test "SRAM reads replicate the byte selected by the address" {
     try std.testing.expectEqual(@as(u32, 0x4747_4747), try bus.read(u32, 0x0e00_0000));
     try std.testing.expectEqual(@as(u32, 0x6d6d_6d6d), try bus.read(u32, 0x0e00_0002));
     try std.testing.expectEqual(@as(u16, 0x6d6d), try bus.read(u16, 0x0e00_0002));
+}
+
+test "bitmap modes leave the 0x18000 span unconnected" {
+    var bus: Bus = .{ .rom = &.{} };
+    // Text mode: the whole 0x18000-0x1FFFF range mirrors the object tiles.
+    try bus.write(u32, 0x0601_8000, 0xabad_1dea);
+    try std.testing.expectEqual(@as(u32, 0xabad_1dea), try bus.read(u32, 0x0601_0000));
+    // Mode 3: 0x18000 reads zero and drops writes; 0x1C000 still mirrors.
+    try bus.write(u16, 0x0400_0000, 3);
+    try bus.write(u32, 0x0601_8000, 0xdead_beef);
+    try std.testing.expectEqual(@as(u32, 0), try bus.read(u32, 0x0601_8000));
+    try std.testing.expectEqual(@as(u32, 0xabad_1dea), try bus.read(u32, 0x0601_0000));
+    try bus.write(u32, 0x0601_c000, 0x8765_4321);
+    try std.testing.expectEqual(@as(u32, 0x8765_4321), try bus.read(u32, 0x0601_4000));
 }
 
 test "a loaded BIOS image supplies the BIOS region" {
