@@ -414,7 +414,7 @@ pub const Cpu = struct {
             if (self.previous_internal_load and slowSequentialSlot(bus) and !thumbUsesMemory(half)) fetch -|= 1;
             bus.timer_phase = fetch;
             const cycles = try thumb_table[half >> 6](self, bus, half);
-            return self.finish(pc, half, fetch, cycles);
+            return self.finish(bus, pc, half, fetch, cycles);
         }
         self.pipeline_pc = pc +% 8;
         const word = try bus.read(u32, pc);
@@ -435,17 +435,20 @@ pub const Cpu = struct {
             const cycles = try arm_table[idx](self, bus, word);
             self.restoreLdmGlitch(self.ldm_glitch.?);
             self.ldm_glitch = null;
-            return self.finish(pc, word, fetch, cycles);
+            return self.finish(bus, pc, word, fetch, cycles);
         }
         const cycles = try arm_table[idx](self, bus, word);
-        return self.finish(pc, word, fetch, cycles);
+        return self.finish(bus, pc, word, fetch, cycles);
     }
 
     /// Apply the prefetch credit and trace the final accounting.
-    fn finish(self: *Cpu, pc: u32, opcode: u32, fetch: u32, cycles: u32) u32 {
+    fn finish(self: *Cpu, bus: *Bus, pc: u32, opcode: u32, fetch: u32, cycles: u32) u32 {
         const credit = self.prefetch_credit;
         self.prefetch_credit = 0;
         const total = (cycles + fetch) -| credit;
+        if (bus.use_fetch_unit and bus.waitstates.prefetch and self.fetch_addr >= bus_mod.rom_base) {
+            bus.fetch_unit.advance(bus.now + total, bus.waitstates.seq(self.fetch_addr, false));
+        }
         if (self.trace_steps > 0 and (self.trace_lo == 0 or (pc >= self.trace_lo and pc < self.trace_hi))) {
             self.trace_steps -= 1;
             std.debug.print("T pc={x:0>8} op={x:0>8} fetch={d} body={d} credit={d} total={d}\n", .{ pc, opcode, fetch, cycles, credit, total });
@@ -454,6 +457,11 @@ pub const Cpu = struct {
     }
 
     fn fetchWait(self: *Cpu, bus: *Bus, pc: u32, wide: bool) u32 {
+        if (bus.use_fetch_unit and bus.waitstates.prefetch and isCartridgeRom(pc)) {
+            const seq16 = bus.waitstates.seq(pc, false);
+            const nonseq16 = bus.waitstates.nonseq(pc, false);
+            return bus.fetch_unit.fetchWait(pc, !wide, bus.now, seq16, nonseq16);
+        }
         if (self.next_fetch_nonseq) {
             self.next_fetch_nonseq = false;
             const discount = self.next_fetch_discount;

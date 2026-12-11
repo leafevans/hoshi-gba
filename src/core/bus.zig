@@ -12,6 +12,7 @@ const sio_mod = @import("sio.zig");
 const sound_mod = @import("sound.zig");
 const save_mod = @import("save.zig");
 const waitstates_mod = @import("waitstates.zig");
+const fetch_mod = @import("fetch.zig");
 
 pub const rom_base: u32 = 0x0800_0000;
 pub const Error = error{UnmappedAddress};
@@ -82,6 +83,11 @@ pub const Bus = struct {
     dma: dma_mod.Dma = .{},
     timers: timers_mod.Timers = .{},
     waitstates: waitstates_mod.Waitstates = .{},
+    /// Cycle-level cartridge fetch unit used while WAITCNT prefetch is on.
+    fetch_unit: fetch_mod.FetchUnit = .{},
+    /// Experimental switch: route cartridge instruction fetches through
+    /// fetch_unit instead of the heuristic credit model.
+    use_fetch_unit: bool = false,
     prefetch: waitstates_mod.Prefetcher = .{},
     /// Last value the DMA engine drove onto the 16-bit bus; an unmapped DMA
     /// read repeats it, which is what the suite's open-bus cases expect.
@@ -423,6 +429,7 @@ pub const Bus = struct {
                     self.waitstates.adjust(@truncate(value));
                     self.prefetch.enabled = self.waitstates.prefetch;
                     self.prefetch.reset();
+                    self.fetch_unit = .{};
                     return;
                 },
                 0x0400_0208 => {
