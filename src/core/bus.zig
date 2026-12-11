@@ -248,7 +248,7 @@ pub const Bus = struct {
     /// Halfword and word reads align the address down; ARM7TDMI rotates
     /// unaligned word reads (handled by the CPU for LDR, or here if needed).
     pub fn read(self: *Bus, comptime T: type, address: u32) Error!T {
-        if (self.use_fetch_unit and self.in_execution and self.waitstates.prefetch and isRamAddress(address)) self.tick(1);
+        if (self.use_fetch_unit and self.in_execution and self.waitstates.prefetch and (isRamAddress(address) or isIoAddress(address))) self.tick(1);
         const aligned = address & ~@as(u32, @sizeOf(T) - 1);
         if (self.routesEeprom(aligned)) return @truncate(try self.readEepromHalf());
         if (aligned >= rom_base and aligned < 0x0e00_0000) {
@@ -635,6 +635,10 @@ pub const Bus = struct {
         const slice = self.ramSlice(aligned) catch return;
         std.mem.writeInt(T, slice[0..@sizeOf(T)], value, .little);
     }
+    fn isIoAddress(address: u32) bool {
+        return address >> 24 == 4;
+    }
+
     fn isRamAddress(address: u32) bool {
         const region = address >> 24;
         return region == 2 or region == 3;
