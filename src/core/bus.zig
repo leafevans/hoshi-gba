@@ -868,6 +868,39 @@ test "the post boot flag reads as set and cannot be cleared" {
     try std.testing.expectEqual(@as(u16, 1), try bus.read(u16, 0x0400_0300));
 }
 
+test "a prescaled timer starts and overflows on the documented cycles" {
+    const cases = [_]struct { prescale: u2, div: u32 }{
+        .{ .prescale = 0, .div = 1 },
+        .{ .prescale = 1, .div = 64 },
+        .{ .prescale = 2, .div = 256 },
+        .{ .prescale = 3, .div = 1024 },
+    };
+    for (cases) |case| {
+        var bus: Bus = .{ .rom = &.{} };
+        const period: u32 = 0x1000;
+        try bus.write(u16, 0x0400_0100, @intCast(0x1_0000 - period));
+        try bus.write(u16, 0x0400_0102, 0x0080 | @as(u16, case.prescale));
+        const channel = &bus.timers.channels[0];
+        try std.testing.expectEqual(@as(u16, 0x1_0000 - period), channel.counter);
+        var first_tick: u32 = 0;
+        var overflow: u32 = 0;
+        var cycles: u32 = 0;
+        while (cycles < case.div * (period + 2)) : (cycles += 1) {
+            bus.advanceTimers(bus.now, 1, 0);
+            bus.now += 1;
+            if (first_tick == 0 and channel.counter != 0x1_0000 - period) first_tick = cycles + 1;
+            if (first_tick != 0 and channel.counter == 0x1_0000 - period) {
+                overflow = cycles + 1;
+                break;
+            }
+        }
+        // The first tick lands one prescaler period after enable, and the wrap
+        // after a full period of counts.
+        try std.testing.expectEqual(case.div, first_tick);
+        try std.testing.expectEqual(case.div * period, overflow);
+    }
+}
+
 test "the next timer deadline follows the enabled request" {
     var bus: Bus = .{ .rom = &.{}, .ie = (1 << 3) | (1 << 4) };
     bus.timer_irq_at[0] = 500;
