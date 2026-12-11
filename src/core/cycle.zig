@@ -59,7 +59,18 @@ pub const Core = struct {
         const cond: u4 = @truncate(word >> 28);
         if (!self.condition(cond)) return cycles;
 
-        // Halfword transfers share the data-processing encoding.
+        // Halfword transfers, multiplies, and block transfers share the
+        // data-processing encoding and are told apart by their fixed bits.
+        // Multiplies share the bit pattern of halfword transfers and are told
+        // apart by bits 6:5, which are zero for a multiply.
+        if (word & 0x0fc0_00f0 == 0x0000_0090) {
+            try self.multiply(word, &cycles);
+            return cycles;
+        }
+        if (word & 0x0f80_00f0 == 0x0080_0090) {
+            try self.longMultiply(word, &cycles);
+            return cycles;
+        }
         if (word & 0x0e00_0000 == 0 and word & 0x90 == 0x90) {
             try self.halfTransfer(word, &cycles);
             return cycles;
@@ -67,6 +78,7 @@ pub const Core = struct {
         switch ((word >> 25) & 0x7) {
             0, 1 => try self.dataProcessing(word),
             2, 3 => try self.singleTransfer(word, &cycles),
+            4 => try self.blockTransfer(word, &cycles),
             5 => try self.branch(word, &cycles),
             else => return error.UnsupportedInstruction,
         }
@@ -307,6 +319,99 @@ pub const Core = struct {
         }
     }
 
+    /// Block transfer: the first unit pays its region's non-sequential time and
+    /// each following unit the sequential time; a load adds the internal cycle
+    /// after the last unit.
+    fn blockTransfer(self: *Core, word: u32, cycles: *u32) Error!void {
+        const pre = word & (1 << 24) != 0;
+        const up = word & (1 << 23) != 0;
+        const load = word & (1 << 20) != 0;
+        const writeback = word & (1 << 21) != 0;
+        const rn: u4 = @truncate(word >> 16);
+        const list: u16 = @truncate(word);
+        const count: u32 = if (list == 0) 16 else @popCount(list);
+        const base = self.regs[rn];
+        const total = count * 4;
+        const pre_bump: u32 = if (pre) 4 else 0;
+        const post_bump: u32 = if (pre) 0 else 4;
+        var addr: u32 = if (up) base +% pre_bump else base -% total +% post_bump;
+        var first = true;
+        var i: u5 = 0;
+        while (i < 16) : (i += 1) {
+            const bit = @as(u16, 1) << @as(u4, @intCast(i));
+            if (list & bit == 0) continue;
+            const register: u4 = @intCast(i);
+            const wait = if (first) self.bus.waitstates.nonseq(addr, true) else self.bus.waitstates.seq(addr, true);
+            self.charge(cycles, wait);
+            first = false;
+            if (load) {
+                self.regs[register] = try self.bus.read(u32, addr);
+            } else {
+                try self.bus.write(u32, addr, self.regs[register]);
+            }
+            addr +%= 4;
+        }
+        if (load) self.charge(cycles, 1);
+        if (writeback) self.regs[rn] = if (up) base +% total else base -% total;
+    }
+
+    /// Cycles a multiply spends on its multiplier operand: one internal cycle
+    /// per significant byte, plus the accumulate and long-result cycles.
+    fn multiplierCycles(value: u32) u32 {
+        return 1 +
+            @as(u32, @intFromBool(value > 0xff)) +
+            @as(u32, @intFromBool(value > 0xffff)) +
+            @as(u32, @intFromBool(value > 0xffffff));
+    }
+
+    fn multiply(self: *Core, word: u32, cycles: *u32) Error!void {
+        const accumulate = word & (1 << 21) != 0;
+        const set_flags = word & (1 << 20) != 0;
+        const rd: u4 = @truncate(word >> 16);
+        const rn: u4 = @truncate(word >> 12);
+        const rs: u4 = @truncate(word >> 8);
+        const rm: u4 = @truncate(word);
+        const result = self.regs[rm] *% self.regs[rs] +% (if (accumulate) self.regs[rn] else 0);
+        self.regs[rd] = result;
+        if (set_flags) self.setMultiplicationFlags(result, self.cpsr);
+        self.charge(cycles, multiplierCycles(self.regs[rs]) + @as(u32, @intFromBool(accumulate)));
+    }
+
+    fn longMultiply(self: *Core, word: u32, cycles: *u32) Error!void {
+        const signed = word & (1 << 22) != 0;
+        const accumulate = word & (1 << 21) != 0;
+        const set_flags = word & (1 << 20) != 0;
+        const hi: u4 = @truncate(word >> 16);
+        const lo: u4 = @truncate(word >> 12);
+        const rs: u4 = @truncate(word >> 8);
+        const rm: u4 = @truncate(word);
+        var wide: i64 = if (signed)
+            @as(i64, @as(i32, @bitCast(self.regs[rm]))) * @as(i64, @as(i32, @bitCast(self.regs[rs])))
+        else
+            @as(i64, self.regs[rm]) * @as(i64, self.regs[rs]);
+        if (accumulate) {
+            const existing = (@as(u64, self.regs[hi]) << 32) | self.regs[lo];
+            wide +%= @bitCast(existing);
+        }
+        self.regs[lo] = @truncate(@as(u64, @bitCast(wide)));
+        self.regs[hi] = @truncate(@as(u64, @bitCast(wide)) >> 32);
+        if (set_flags) {
+            const negative = self.regs[hi] & 0x8000_0000 != 0;
+            self.setNZ(negative, self.regs[hi] == 0 and self.regs[lo] == 0);
+        }
+        self.charge(cycles, multiplierCycles(self.regs[rs]) + 1 + @as(u32, @intFromBool(accumulate)));
+    }
+
+    fn setNZ(self: *Core, negative: bool, zero: bool) void {
+        self.cpsr = (self.cpsr & ~@as(u32, 0xc000_0000)) |
+            (if (negative) @as(u32, 1) << 31 else 0) |
+            (if (zero) @as(u32, 1) << 30 else 0);
+    }
+
+    fn setMultiplicationFlags(self: *Core, result: u32, _: u32) void {
+        self.setNZ(result & 0x8000_0000 != 0, result == 0);
+    }
+
     fn branch(self: *Core, word: u32, cycles: *u32) Error!void {
         const link = word & (1 << 24) != 0;
         const offset: i32 = @as(i32, @bitCast(word << 8)) >> 6;
@@ -389,4 +494,44 @@ test "mov between registers" {
     core.regs[11] = 0x0600_0000;
     _ = try core.step();
     try std.testing.expectEqual(@as(u32, 0x0600_0000), core.regs[4]);
+}
+
+test "block transfers write and read back in order" {
+    const program = [_]u8{
+        0x03, 0x00, 0x2d, 0xe9, // stmfd sp!, {r0, r1}
+        0x0f, 0x00, 0x00, 0xeb, // (placeholder, replaced below)
+    };
+    _ = program;
+    var rom = [_]u8{
+        0x03, 0x00, 0x2d, 0xe9, // stmfd sp!, {r0, r1}
+        0x03, 0x00, 0xbd, 0xe8, // ldmfd sp!, {r0, r1}
+    };
+    var bus: Bus = .{ .rom = &rom };
+    var core = Core.init(&bus);
+    core.regs[0] = 0x1111_1111;
+    core.regs[1] = 0x2222_2222;
+    core.regs[13] = 0x0300_1000;
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 0x0300_0ff8), core.regs[13]);
+    try std.testing.expectEqual(@as(u32, 0x1111_1111), try bus.read(u32, 0x0300_0ff8));
+    try std.testing.expectEqual(@as(u32, 0x2222_2222), try bus.read(u32, 0x0300_0ffc));
+    core.regs[0] = 0;
+    core.regs[1] = 0;
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 0x1111_1111), core.regs[0]);
+    try std.testing.expectEqual(@as(u32, 0x2222_2222), core.regs[1]);
+    try std.testing.expectEqual(@as(u32, 0x0300_1000), core.regs[13]);
+}
+
+test "multiply and the multiplier cycles" {
+    const rom = [_]u8{ 0x90, 0x01, 0x04, 0xe0 }; // mul r4, r0, r1
+    var bus: Bus = .{ .rom = &rom };
+    var core = Core.init(&bus);
+    core.regs[0] = 7;
+    core.regs[1] = 6;
+    const cycles = try core.step();
+    try std.testing.expectEqual(@as(u32, 42), core.regs[4]);
+    // The first fetch after the reset is non-sequential, then the internal cycle
+    // and one multiplier cycle per significant byte of r1.
+    try std.testing.expectEqual(@as(u32, bus.waitstates.nonseq(0x0800_0000, true) + 1 + 1), cycles);
 }
