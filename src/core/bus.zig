@@ -122,6 +122,9 @@ pub const Bus = struct {
     in_bios_service: bool = false,
     /// A BIOS-service write asked the CPU to halt.
     halt_request: bool = false,
+    /// An IME write unmasked a pending request; the CPU samples it at the next
+    /// instruction boundaries, which hw-test's irq-delay case measures.
+    ime_unmasked: bool = false,
 
     pub fn advanceTimers(self: *Bus, start: u64, cycles: u32, skip: u4) void {
         self.irq_flags |= self.timers.advanceTimed(cycles, skip, start + timer_repeat_irq_cycles, &self.timer_irq_at);
@@ -409,7 +412,11 @@ pub const Bus = struct {
                     return;
                 },
                 0x0400_0208 => {
-                    self.ime = @as(u16, @truncate(value)) & 1;
+                    const next: u16 = @as(u16, @truncate(value)) & 1;
+                    if (self.ime == 0 and next != 0) {
+                        self.ime_unmasked = self.ie & self.irq_flags != 0;
+                    }
+                    self.ime = next;
                     return;
                 },
                 0x0400_0300, 0x0400_0301 => {
@@ -846,6 +853,17 @@ test "the post boot flag reads as set and cannot be cleared" {
     try std.testing.expectEqual(@as(u16, 1), try bus.read(u16, 0x0400_0300));
     try bus.write(u16, 0x0400_0300, 0);
     try std.testing.expectEqual(@as(u16, 1), try bus.read(u16, 0x0400_0300));
+}
+
+test "an IME write remembers a pending unmasked request" {
+    var bus: Bus = .{ .rom = &.{}, .ie = 1 };
+    bus.irq_flags = 1;
+    try bus.write(u16, 0x0400_0208, 1);
+    try std.testing.expect(bus.ime_unmasked);
+    bus.ime = 0;
+    bus.irq_flags = 0;
+    try bus.write(u16, 0x0400_0208, 1);
+    try std.testing.expect(!bus.ime_unmasked);
 }
 
 test "only a BIOS service can request a halt through its registers" {

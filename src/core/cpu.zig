@@ -81,6 +81,9 @@ pub const Cpu = struct {
     /// handler never preempts the instruction stream the instant a peripheral
     /// sets REG_IF.
     irq_latency: u32 = 0,
+    irq_steps: u32 = 0,
+    /// The current entry came from an IME unmask, which uses its own BIOS cost.
+    irq_unmasked_entry: bool = false,
     irq_armed: bool = false,
     /// The BIOS halt loop keeps the SWI instruction resident; the entry-time
     /// flag discard happens once, not on every poll.
@@ -293,11 +296,15 @@ pub const Cpu = struct {
 
     // Fallback delay for sources without a timestamp.
     const irq_entry_cycles: u32 = 5;
+    /// A request that an IME write unmasked is sampled at instruction
+    /// boundaries; hw-test's irq-delay case pins the resulting 92/112/120 cycles.
+    const irq_unmask_steps: u32 = 2;
     /// Halt exit: BIOS halt loop unwinds through the BIOS return path.
     const halt_exit_cycles: u32 = 32;
     /// Halt entered from a BIOS service and woken by an already pending source.
     const halt_immediate_cycles: u32 = 45;
     const bios_entry_cycles: u32 = 17;
+    const bios_entry_cycles_unmasked: u32 = 16;
     // Six stack reads plus LDM setup/internal cycles, then a PC refill.
     const bios_exit_cycles: u32 = 8 + 3;
     /// Instructions the pipeline holds ahead of the one executing; read-only
@@ -330,22 +337,31 @@ pub const Cpu = struct {
         }
         if (pending == 0) {
             self.irq_latency = 0;
+            self.irq_steps = 0;
             self.irq_armed = false;
+            bus.ime_unmasked = false;
         } else if (!deferred) {
-            if (self.irq_armed and self.irq_latency == 0) {
+            if (self.irq_armed and self.irq_latency == 0 and self.irq_steps == 0) {
                 self.irq_armed = false;
                 return self.enterIrq(bus);
             }
             if (!self.irq_armed) {
                 self.irq_armed = true;
-                // A request still pending when the previous step retired no guest
-                // instruction (the BIOS handler tail) is entered at once; a request
-                // raised by a retiring instruction first drains the pipeline.
-                self.irq_latency = if (self.step_was_busy) 0 else irq_entry_cycles;
+                if (bus.ime_unmasked) {
+                    self.irq_steps = irq_unmask_steps;
+                    self.irq_latency = 0;
+                } else {
+                    self.irq_steps = 0;
+                    // A request still pending when the previous step retired no
+                    // guest instruction (the BIOS handler tail) is entered at once;
+                    // a request raised by a retiring instruction drains the pipeline.
+                    self.irq_latency = if (self.step_was_busy) 0 else irq_entry_cycles;
+                }
             }
         }
         const cycles = try self.stepInstruction(bus);
         if (self.irq_latency > 0) self.irq_latency -|= cycles;
+        if (self.irq_steps > 0) self.irq_steps -= 1;
         return cycles;
     }
 
@@ -362,6 +378,8 @@ pub const Cpu = struct {
         try bus.write(u16, bios_flag_word, bios_if | self.bios_irq_ack);
         self.raiseIrq();
         self.step_was_busy = true;
+        self.irq_unmasked_entry = bus.ime_unmasked;
+        bus.ime_unmasked = false;
         return 3;
     }
 
@@ -695,6 +713,7 @@ pub const Cpu = struct {
     }
 
     fn stepBiosIrqStub(self: *Cpu, bus: *Bus, pc: u32) Error!u32 {
+        const entry_cycles = if (self.irq_unmasked_entry) bios_entry_cycles_unmasked else bios_entry_cycles;
         if (pc == 0x0000_0018) {
             const saved = [_]u32{ self.regs[0], self.regs[1], self.regs[2], self.regs[3], self.regs[12], self.regs[14] };
             var sp = self.regs[13] -% @as(u32, saved.len * 4);
@@ -713,7 +732,7 @@ pub const Cpu = struct {
                 self.regs[15] = handler & (if (thumb) @as(u32, pc_align_thumb) else pc_align_arm);
             }
             bus.bios_prefetch = 0xe25e_f004;
-            return bios_entry_cycles;
+            return entry_cycles;
         }
         // Keep the HLE fallback for unacknowledged sources, but preserve
         // requests raised again after the guest cleared the old flag.
