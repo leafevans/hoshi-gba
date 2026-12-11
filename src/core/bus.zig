@@ -408,6 +408,9 @@ pub const Bus = struct {
                     self.ime = @as(u16, @truncate(value)) & 1;
                     return;
                 },
+                // The boot flag stays set, and HALTCNT is ignored until the halt
+                // loop is modelled for register writes.
+                0x0400_0300, 0x0400_0301 => return,
                 0x0400_00b0...0x0400_00de => {
                     const rel = aligned - 0x0400_00b0;
                     const idx: u2 = @truncate(rel / 12);
@@ -612,6 +615,8 @@ pub const Bus = struct {
             // These holes read as zero instead of open bus.
             0x04ff_f780 => if (self.debug_enabled) 0x1dea else 0,
             0x0400_0206, 0x0400_0302 => 0,
+            // POSTFLG reports the boot flag; HALTCNT is write-only.
+            0x0400_0300 => 1,
             // Unimplemented I/O reads as open bus, like hardware.
             else => self.open_bus,
         };
@@ -819,6 +824,13 @@ test "background control reports the writable bits" {
     try std.testing.expectEqual(@as(u16, 0xdfff), try bus.read(u16, 0x0400_0008));
     try bus.write(u16, 0x0400_000c, 0xffff); // affine background
     try std.testing.expectEqual(@as(u16, 0xffff), try bus.read(u16, 0x0400_000c));
+}
+
+test "the post boot flag reads as set and cannot be cleared" {
+    var bus: Bus = .{ .rom = &.{} };
+    try std.testing.expectEqual(@as(u16, 1), try bus.read(u16, 0x0400_0300));
+    try bus.write(u16, 0x0400_0300, 0);
+    try std.testing.expectEqual(@as(u16, 1), try bus.read(u16, 0x0400_0300));
 }
 
 test "unimplemented I/O reads as open bus and ignores writes" {
