@@ -99,6 +99,37 @@ observation, not a hardware result.
 The HoshiGBA instruction trace places the reopen stores at scanline cycles 50, 51, 52, 53, 54, 55, 56, 57, 58, 59 with no intervening disabled scanline, and 50, 51, 53, 54, 55, 56, 57, 58 with one. These are instruction-start timestamps, not MMIO bus phases. The two histories cover overlapping phases; the current renderer shows the same two-pixel prefix in both.
 
 ## Timer prescaler start probe
+## HBlank DMA handoff probes
+
+Both probes are self-contained ARM7TDMI ROMs. Build and run from the repository
+root, using a fresh save each time:
+
+```powershell
+zig build frame-dump -Doptimize=ReleaseFast
+foreach ($kind in 0,1) {
+    $out=".zig-cache/hblank-poll-$kind"
+    zig cc -target arm-freestanding-eabi -mcpu=arm7tdmi -nostdlib '-Wl,-T,tests/fixtures/gba_rom.ld' "-Wa,-defsym,poll_ldm=$kind" tests/fixtures/hblank_handoff.s -o "$out.elf"
+    zig objcopy -O binary -j .text "$out.elf" "$out.gba"
+    ./zig-out/bin/hoshi_dump_frame.exe --sram "$out.gba" "$out.sav" (@('0') * 18)
+}
+zig cc -target arm-freestanding-eabi -mcpu=arm7tdmi -nostdlib '-Wl,-T,tests/fixtures/gba_rom.ld' tests/fixtures/hblank_dma_priority.s -o .zig-cache/priority.elf
+zig objcopy -O binary -j .text .zig-cache/priority.elf .zig-cache/priority.gba
+./zig-out/bin/hoshi_dump_frame.exe --sram .zig-cache/priority.gba .zig-cache/priority.sav 0 0 0 0
+```
+
+[The polling probe](<hblank_handoff.s>) varies loop entry across eight phases.
+It uses LDR (0) or single-register LDMIA (1); the latter advances the address
+within the same unmapped region. Each four-byte SRAM record stores the read
+count (little-endian u16), VCOUNT after leaving the loop (u8), and a hit flag
+(u8). Byte 32 must be 0x5A. The cap is 4096 reads; capped misses are not hits.
+
+[The priority probe](<hblank_dma_priority.s>) arms DMA1 and DMA3 to copy TM0
+on the same eight visible-line HBlanks. Each eight-byte record holds the two
+timer words in priority order. Both high halves must be 0x0080. Subtract the
+low halves modulo 65536 to measure the interval between the two reads;
+byte 64 must be 0x5A. This measures relative sample times, not the duration
+of either transfer in isolation. Both ROMs have zero-filled logo fields.
+
 
 [timer_prescale.s](<timer_prescale.s>) starts TM0 at eight TM1 phases (0, 8,
 ..., 56 modulo 64). It runs /1 first (reload `0xFFC0`), then /64 (reload
