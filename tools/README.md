@@ -192,6 +192,13 @@ prescaler 64/256/1024 configurations, while the matching `1xv`/`16xv` timer
 readings pass; that points at instruction fetch cost inside the measured loop
 rather than at preset-cascade semantics.
 
+Two hw-test cases conflict with the mGBA timing section and stay open for that
+reason. `bus/128kb-boundary` expects an immediate transfer from IWRAM code to
+occupy the bus, while the mGBA suite's `Trivial DMA`/`Short DMA` cases in the
+same code region expect it hidden behind the prefetched slot; `force-nseq-access`
+wants two more cycles on the same shape of transfer. The suite keeps the mGBA
+model and leaves those hw-test cases as known differences.
+
 The remaining suites are tracked separately, without assigning unmeasured
 results or requiring external ROMs in CI.
 
