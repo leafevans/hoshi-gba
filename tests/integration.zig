@@ -221,3 +221,21 @@ test "C/Thumb Mode 3 ROM runs stack calls, moves block, and changes color" {
     try tick(emu);
     try expectColoredBlock(emu.framebuffer(), 42, 60, 0x03e0);
 }
+
+test "the experimental cycle model draws the same frames" {
+    const allocator = std.testing.allocator;
+    const default_emu = try allocator.create(gba.Emulator);
+    defer allocator.destroy(default_emu);
+    const cycle_emu = try allocator.create(gba.Emulator);
+    defer allocator.destroy(cycle_emu);
+
+    try default_emu.init(rom);
+    try cycle_emu.init(rom);
+    // Bus.use_fetch_unit is the only difference, so the guest must not notice.
+    cycle_emu.bus.use_fetch_unit = true;
+    for (0..4) |_| {
+        try tick(default_emu);
+        try tick(cycle_emu);
+    }
+    try std.testing.expectEqualSlices(u16, default_emu.framebuffer(), cycle_emu.framebuffer());
+}
