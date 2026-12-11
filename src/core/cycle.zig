@@ -30,6 +30,8 @@ pub const Core = struct {
     cpsr: u32 = 0x1f,
     /// The fetch after a branch is non-sequential.
     sequential_fetch: bool = false,
+    /// BL's first-half target, until the second half completes the branch.
+    bl_base: ?u32 = null,
     bus: *Bus,
 
     pub fn init(bus: *Bus) Core {
@@ -41,6 +43,7 @@ pub const Core = struct {
 
     /// Execute one instruction and return the cycles it took.
     pub fn step(self: *Core) Error!u32 {
+        if (self.cpsr & 0x20 != 0) return self.thumbStep();
         const pc = self.regs[15] & 0xffff_fffc;
         var cycles: u32 = 0;
         // A fetch right after a branch is non-sequential; otherwise the stream
@@ -73,6 +76,16 @@ pub const Core = struct {
         }
         if (word & 0x0e00_0000 == 0 and word & 0x90 == 0x90) {
             try self.halfTransfer(word, &cycles);
+            return cycles;
+        }
+        // BX and BLX share the data-processing space.
+        if (word & 0x0fff_fff0 == 0x012f_ff10 or word & 0x0fff_fff0 == 0x012f_ff30) {
+            const rm: u4 = @truncate(word);
+            const target = self.regs[rm];
+            self.setThumb(target & 1 != 0);
+            self.charge(&cycles, self.bus.waitstates.branch(target & ~@as(u32, 1), !(target & 1 != 0)));
+            self.regs[15] = target & ~@as(u32, 1);
+            self.sequential_fetch = false;
             return cycles;
         }
         switch ((word >> 25) & 0x7) {
@@ -319,6 +332,328 @@ pub const Core = struct {
         }
     }
 
+    fn setThumb(self: *Core, thumb: bool) void {
+        if (thumb) self.cpsr |= 0x20 else self.cpsr &= ~@as(u32, 0x20);
+    }
+
+    /// Thumb execution: a halfword fetch plus the internal cycle, then the
+    /// format's accesses.
+    fn thumbStep(self: *Core) Error!u32 {
+        const pc = self.regs[15] & 0xffff_fffe;
+        var cycles: u32 = 0;
+        const fetch_wait = if (!self.sequential_fetch and (pc >> 24) >= 0x08)
+            self.bus.waitstates.nonseq(pc, false)
+        else
+            self.bus.waitstates.seq(pc, false);
+        self.charge(&cycles, fetch_wait);
+        const op = try self.bus.read(u16, pc);
+        self.charge(&cycles, 1);
+        self.regs[15] = pc +% 2;
+        self.sequential_fetch = true;
+        try self.thumbExecute(op, &cycles);
+        return cycles;
+    }
+
+    fn thumbExecute(self: *Core, op: u16, cycles: *u32) Error!void {
+        const top5 = op >> 11;
+        switch (top5) {
+            0b00000, 0b00001, 0b00010 => { // shift by immediate
+                const kind: u2 = @truncate(op >> 11);
+                const rd: u4 = @truncate(op & 0x7);
+                const rs: u4 = @truncate((op >> 3) & 0x7);
+                const amount: u5 = @intCast((op >> 6) & 0x1f);
+                const shifted = shift(self.regs[rs], kind, amount, false, self.cpsr & (1 << 29) != 0);
+                self.regs[rd] = shifted.value;
+                self.setFlags(shifted.value, shifted.carry, false);
+            },
+            0b00011 => { // add/subtract
+                const immediate = op & 0x0400 != 0;
+                const sub = op & 0x0200 != 0;
+                const rd: u4 = @truncate(op & 0x7);
+                const rs: u4 = @truncate((op >> 3) & 0x7);
+                const operand = if (immediate) @as(u32, (op >> 6) & 0x7) else self.regs[@as(u4, @truncate((op >> 6) & 0x7))];
+                const a = self.regs[rs];
+                if (sub) {
+                    self.regs[rd] = a -% operand;
+                    self.setFlags(a -% operand, a >= operand, ((a ^ operand) & (a ^ (a -% operand)) & 0x8000_0000) != 0);
+                } else {
+                    const wide = @as(u64, a) + @as(u64, operand);
+                    self.regs[rd] = @truncate(wide);
+                    self.setFlags(@truncate(wide), wide > 0xffff_ffff, (~(a ^ operand) & (a ^ @as(u32, @truncate(wide))) & 0x8000_0000) != 0);
+                }
+            },
+            0b00100, 0b00101, 0b00110, 0b00111 => { // move/compare/add/subtract immediate
+                const kind: u2 = @truncate(op >> 11);
+                const rd: u4 = @truncate((op >> 8) & 0x7);
+                const imm: u32 = op & 0xff;
+                switch (kind) {
+                    0 => {
+                        self.regs[rd] = imm;
+                        self.setFlags(imm, self.cpsr & (1 << 29) != 0, false);
+                    },
+                    1 => {
+                        const difference = self.regs[rd] -% imm;
+                        self.setFlags(difference, self.regs[rd] >= imm, ((self.regs[rd] ^ imm) & (self.regs[rd] ^ difference) & 0x8000_0000) != 0);
+                    },
+                    2 => {
+                        const wide = @as(u64, self.regs[rd]) + imm;
+                        self.regs[rd] = @truncate(wide);
+                        self.setFlags(@truncate(wide), wide > 0xffff_ffff, false);
+                    },
+                    else => {
+                        const wide = self.regs[rd] -% imm;
+                        self.regs[rd] = wide;
+                        self.setFlags(wide, self.regs[rd] >= imm, ((self.regs[rd] ^ imm) & (self.regs[rd] ^ wide) & 0x8000_0000) != 0);
+                    },
+                }
+            },
+            0b01000 => { // ALU operations
+                const subop: u4 = @truncate(op >> 6);
+                const rd: u4 = @truncate(op & 0x7);
+                const rs: u4 = @truncate((op >> 3) & 0x7);
+                const a = self.regs[rd];
+                const b = self.regs[rs];
+                switch (subop) {
+                    0x0 => self.regs[rd] = a & b,
+                    0x1 => self.regs[rd] = a ^ b,
+                    0x2, 0x3, 0x4 => {
+                        const shifted = shift(a, @truncate(subop - 2), @truncate(b), true, self.cpsr & (1 << 29) != 0);
+                        self.regs[rd] = shifted.value;
+                        self.setFlags(shifted.value, shifted.carry, false);
+                    },
+                    0x5 => {
+                        const wide = @as(u64, a) + @as(u64, b) + @as(u64, @intFromBool(self.cpsr & (1 << 29) != 0));
+                        self.regs[rd] = @truncate(wide);
+                        self.setFlags(@truncate(wide), wide > 0xffff_ffff, false);
+                    },
+                    0x6 => {
+                        const borrow: u64 = @intFromBool(self.cpsr & (1 << 29) == 0);
+                        const wide = @as(u64, a) - @as(u64, b) - borrow;
+                        self.regs[rd] = @truncate(wide);
+                        self.setFlags(@truncate(wide), a >= b, false);
+                    },
+                    0x7 => {
+                        const amount: u5 = @intCast(b & 0x1f);
+                        const rotated = std.math.rotr(u32, a, amount);
+                        self.regs[rd] = rotated;
+                        self.setFlags(rotated, rotated >> 31 != 0, false);
+                    },
+                    0x8 => self.setFlags(a & b, self.cpsr & (1 << 29) != 0, false),
+                    0x9 => {
+                        const negative = 0 -% b;
+                        self.regs[rd] = negative;
+                        self.setFlags(negative, b == 0, (b & 0x8000_0000) != 0);
+                    },
+                    0xa => {
+                        const difference = a -% b;
+                        self.setFlags(difference, a >= b, ((a ^ b) & (a ^ difference) & 0x8000_0000) != 0);
+                    },
+                    0xb => {
+                        const wide = @as(u64, a) + @as(u64, b);
+                        self.setFlags(@truncate(wide), wide > 0xffff_ffff, false);
+                    },
+                    0xc => self.regs[rd] = a | b,
+                    0xd => self.regs[rd] = a *% b,
+                    0xe => self.regs[rd] = a & ~b,
+                    else => {
+                        self.regs[rd] = ~b;
+                        self.setFlags(~b, self.cpsr & (1 << 29) != 0, false);
+                    },
+                }
+            },
+            0b01001 => { // ldr rd, [pc, #imm]
+                const rd: u4 = @truncate((op >> 8) & 0x7);
+                const addr = ((self.regs[15] +% 2) & 0xffff_fffc) +% (@as(u32, op & 0xff) * 4);
+                self.charge(cycles, self.bus.waitstates.nonseq(addr, true));
+                self.regs[rd] = try self.bus.read(u32, addr);
+                self.charge(cycles, 1);
+            },
+            0b01010, 0b01011 => try self.thumbLoadStoreRegister(op, cycles),
+            0b01100, 0b01101, 0b01110, 0b01111 => { // ldr/str immediate, word
+                const word_op = op & 0x0800 != 0;
+                const load = op & 0x0800 != 0;
+                const byte_mode = op & 0x1000 == 0;
+                const imm5: u32 = (op >> 6) & 0x1f;
+                const rb: u4 = @truncate((op >> 3) & 0x7);
+                const rd: u4 = @truncate(op & 0x7);
+                const addr = self.regs[rb] +% (if (byte_mode) imm5 else imm5 * 4);
+                const wide = !byte_mode;
+                self.charge(cycles, self.bus.waitstates.nonseq(addr, wide));
+                if (load) {
+                    self.regs[rd] = if (byte_mode) try self.bus.read(u8, addr) else try self.bus.read(u32, addr);
+                    self.charge(cycles, 1);
+                } else {
+                    if (byte_mode) try self.bus.write(u8, addr, @truncate(self.regs[rd])) else try self.bus.write(u32, addr, self.regs[rd]);
+                }
+                _ = word_op;
+            },
+            0b10000, 0b10001 => { // ldrh/strh immediate
+                const load = op & 0x0800 != 0;
+                const imm5: u32 = (op >> 6) & 0x1f;
+                const rb: u4 = @truncate((op >> 3) & 0x7);
+                const rd: u4 = @truncate(op & 0x7);
+                const addr = self.regs[rb] +% (imm5 * 2);
+                self.charge(cycles, self.bus.waitstates.nonseq(addr, false));
+                if (load) {
+                    self.regs[rd] = try self.bus.read(u16, addr);
+                    self.charge(cycles, 1);
+                } else {
+                    try self.bus.write(u16, addr, @truncate(self.regs[rd]));
+                }
+            },
+            0b10010, 0b10011 => { // ldr/str sp-relative
+                const load = op & 0x0800 != 0;
+                const rd: u4 = @truncate((op >> 8) & 0x7);
+                const addr = self.regs[13] +% (@as(u32, op & 0xff) * 4);
+                self.charge(cycles, self.bus.waitstates.nonseq(addr, true));
+                if (load) {
+                    self.regs[rd] = try self.bus.read(u32, addr);
+                    self.charge(cycles, 1);
+                } else {
+                    try self.bus.write(u32, addr, self.regs[rd]);
+                }
+            },
+            0b10100, 0b10101 => { // add rd, pc/sp, #imm
+                const use_sp = op & 0x0800 != 0;
+                const rd: u4 = @truncate((op >> 8) & 0x7);
+                const base = if (use_sp) self.regs[13] else (self.regs[15] +% 2) & 0xffff_fffc;
+                self.regs[rd] = base +% (@as(u32, op & 0xff) * 4);
+            },
+            0b10110, 0b10111 => try self.thumbMisc(op, cycles),
+            0b11000, 0b11001 => { // ldmia/stmia
+                const load = op & 0x0800 != 0;
+                const rb: u4 = @truncate((op >> 8) & 0x7);
+                const list: u8 = @truncate(op);
+                var addr = self.regs[rb];
+                var first = true;
+                var i: u4 = 0;
+                while (i < 8) : (i += 1) {
+                    if (list & (@as(u8, 1) << @as(u3, @intCast(i))) == 0) continue;
+                    const wait = if (first) self.bus.waitstates.nonseq(addr, true) else self.bus.waitstates.seq(addr, true);
+                    self.charge(cycles, wait);
+                    first = false;
+                    if (load) {
+                        self.regs[i] = try self.bus.read(u32, addr);
+                    } else {
+                        try self.bus.write(u32, addr, self.regs[i]);
+                    }
+                    addr +%= 4;
+                }
+                if (load) self.charge(cycles, 1);
+                if (!load) self.regs[rb] = addr;
+            },
+            0b11010, 0b11011 => try self.thumbConditionalBranch(op, cycles),
+            0b11100 => try self.thumbBranch(op, cycles),
+            0b11110, 0b11111 => try self.thumbBl(op, cycles),
+            else => return error.UnsupportedInstruction,
+        }
+    }
+
+    fn thumbLoadStoreRegister(self: *Core, op: u16, cycles: *u32) Error!void {
+        const rd: u4 = @truncate(op & 0x7);
+        const rb: u4 = @truncate((op >> 3) & 0x7);
+        const ro: u4 = @truncate((op >> 6) & 0x7);
+        const addr = self.regs[rb] +% self.regs[ro];
+        self.charge(cycles, self.bus.waitstates.nonseq(addr, true));
+        self.regs[rd] = try self.bus.read(u32, addr);
+        self.charge(cycles, 1);
+        const kind: u2 = @truncate(op >> 9);
+        _ = kind;
+    }
+
+    fn thumbMisc(self: *Core, op: u16, cycles: *u32) Error!void {
+        if (op & 0x0e00 == 0x0c00) { // add sp, #imm
+            self.regs[13] +%= @as(u32, op & 0x7f) * 4;
+            return;
+        }
+        if (op & 0x0f00 == 0x0b00) { // push
+            const list: u8 = @truncate(op);
+            const lr = op & 0x0100 != 0;
+            const count: u32 = @popCount(list) + @as(u32, @intFromBool(lr));
+            var addr = self.regs[13] -% (count * 4);
+            self.regs[13] = addr;
+            var first = true;
+            var i: u4 = 0;
+            while (i < 8) : (i += 1) {
+                if (list & (@as(u8, 1) << @as(u3, @intCast(i))) == 0) continue;
+                const wait = if (first) self.bus.waitstates.nonseq(addr, true) else self.bus.waitstates.seq(addr, true);
+                self.charge(cycles, wait);
+                first = false;
+                try self.bus.write(u32, addr, self.regs[i]);
+                addr +%= 4;
+            }
+            if (lr) {
+                const wait = if (first) self.bus.waitstates.nonseq(addr, true) else self.bus.waitstates.seq(addr, true);
+                self.charge(cycles, wait);
+                try self.bus.write(u32, addr, self.regs[14]);
+            }
+            return;
+        }
+        if (op & 0x0f00 == 0x0d00) { // pop
+            const list: u8 = @truncate(op);
+            const pc_bit = op & 0x0100 != 0;
+            const count: u32 = @popCount(list) + @as(u32, @intFromBool(pc_bit));
+            var addr = self.regs[13];
+            var first = true;
+            var i: u4 = 0;
+            while (i < 8) : (i += 1) {
+                if (list & (@as(u8, 1) << @as(u3, @intCast(i))) == 0) continue;
+                const wait = if (first) self.bus.waitstates.nonseq(addr, true) else self.bus.waitstates.seq(addr, true);
+                self.charge(cycles, wait);
+                first = false;
+                self.regs[i] = try self.bus.read(u32, addr);
+                addr +%= 4;
+            }
+            if (pc_bit) {
+                const wait = if (first) self.bus.waitstates.nonseq(addr, true) else self.bus.waitstates.seq(addr, true);
+                self.charge(cycles, wait);
+                self.regs[15] = (try self.bus.read(u32, addr)) & 0xffff_fffe;
+                self.charge(cycles, 1);
+                self.sequential_fetch = false;
+            }
+            self.regs[13] = self.regs[13] +% (count * 4);
+            return;
+        }
+        return error.UnsupportedInstruction;
+    }
+
+    fn thumbBranch(self: *Core, op: u16, cycles: *u32) Error!void {
+        var offset: i32 = @as(i32, @bitCast(@as(u32, op & 0x7ff) << 21)) >> 20;
+        offset = (offset << 1);
+        const target = self.regs[15] +% @as(u32, @bitCast(offset));
+        self.charge(cycles, self.bus.waitstates.branch(target, false));
+        self.regs[15] = target;
+        self.sequential_fetch = false;
+    }
+
+    fn thumbConditionalBranch(self: *Core, op: u16, cycles: *u32) Error!void {
+        const cond: u4 = @truncate((op >> 8) & 0xf);
+        if (cond == 0xf) return error.UnsupportedInstruction; // SWI
+        if (!self.condition(cond)) return;
+        const raw: i8 = @bitCast(@as(u8, @truncate(op)));
+        const target = self.regs[15] +% @as(u32, @bitCast(@as(i32, raw) * 2));
+        self.charge(cycles, self.bus.waitstates.branch(target, false));
+        self.regs[15] = target;
+        self.sequential_fetch = false;
+    }
+
+    fn thumbBl(self: *Core, op: u16, cycles: *u32) Error!void {
+        if (op & 0x0800 == 0) {
+            // First half: the high offset is applied to the next instruction.
+            var high: i32 = @intCast(op & 0x7ff);
+            if (high & 0x400 != 0) high -= 0x800;
+            self.bl_base = self.regs[15] +% @as(u32, @bitCast(high << 12));
+            return;
+        }
+        const low: u32 = @as(u32, op & 0x7ff) << 1;
+        const target = (self.bl_base orelse self.regs[15]) +% low;
+        self.regs[14] = self.regs[15] | 1;
+        self.charge(cycles, self.bus.waitstates.branch(target, false));
+        self.regs[15] = target;
+        self.sequential_fetch = false;
+        self.bl_base = null;
+    }
+
     /// Block transfer: the first unit pays its region's non-sequential time and
     /// each following unit the sequential time; a load adds the internal cycle
     /// after the last unit.
@@ -534,4 +869,25 @@ test "multiply and the multiplier cycles" {
     // The first fetch after the reset is non-sequential, then the internal cycle
     // and one multiplier cycle per significant byte of r1.
     try std.testing.expectEqual(@as(u32, bus.waitstates.nonseq(0x0800_0000, true) + 1 + 1), cycles);
+}
+
+test "thumb arithmetic and a conditional branch" {
+    const rom = [_]u8{
+        0x01, 0x20, // mov r0, #1
+        0x02, 0x21, // mov r1, #2
+        0x40, 0x18, // add r0, r0, r1
+        0x03, 0x28, // cmp r0, #3
+        0x01, 0xd0, // beq +2
+        0x09, 0x22, // mov r2, #9 (skipped)
+        0x08, 0x23, // mov r3, #8
+    };
+    var bus: Bus = .{ .rom = &rom };
+    var core = Core.init(&bus);
+    core.cpsr |= 0x20;
+    core.regs[15] = 0x0800_0000;
+    for (0..5) |_| _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 3), core.regs[0]);
+    try std.testing.expectEqual(@as(u32, 0), core.regs[2]);
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 8), core.regs[3]);
 }

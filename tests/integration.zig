@@ -251,3 +251,12 @@ test "the cycle-stepped core draws the Mode 3 block" {
     try tickUntilBlock(emu, 112, 72, 0x001f, 20);
     try std.testing.expectEqual(@as(u16, 0x001f), emu.framebuffer()[72 * gba.screen_width + 112]);
 }
+
+test "the cycle-stepped core runs the Thumb fixture" {
+    const allocator = std.testing.allocator;
+    const emu = try allocator.create(gba.Emulator);
+    defer allocator.destroy(emu);
+    try emu.init(thumb_rom);
+    emu.enableCycleCore();
+    try tickUntilBlock(emu, 40, 60, 0x03e0, 20);
+}
