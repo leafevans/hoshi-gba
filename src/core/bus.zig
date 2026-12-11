@@ -87,6 +87,10 @@ pub const Bus = struct {
     fetch_unit: fetch_mod.FetchUnit = .{},
     /// Last halfword the fetch unit popped, for the CPU to assemble.
     prefetched_half: u16 = 0,
+    /// Cartridge burst state: whether the next ROM access continues a stream,
+    /// and which ROM window it is streaming from (ares checkBurst/startBurst).
+    cart_burst: bool = false,
+    cart_burst_window: u8 = 0,
     /// Experimental switch: route cartridge instruction fetches through
     /// fetch_unit instead of the heuristic credit model.
     use_fetch_unit: bool = false,

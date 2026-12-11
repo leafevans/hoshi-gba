@@ -456,10 +456,16 @@ pub const Cpu = struct {
 
     fn fetchWait(self: *Cpu, bus: *Bus, pc: u32, wide: bool) u32 {
         if (bus.use_fetch_unit and bus.waitstates.prefetch and !isCartridgeRom(pc)) {
+            bus.cart_burst = false;
             bus.fetch_unit.step(if (wide) 2 else 1, bus);
         }
         if (bus.use_fetch_unit and bus.waitstates.prefetch and isCartridgeRom(pc)) {
             const unit = &bus.fetch_unit;
+            const window: u8 = @truncate(pc >> 25);
+            const sequential = bus.cart_burst and bus.cart_burst_window == window and !self.next_fetch_nonseq;
+            self.next_fetch_nonseq = false;
+            bus.cart_burst = true;
+            bus.cart_burst_window = window;
             if (unit.hit(pc, true)) {
                 unit.step(1, bus);
                 const blocked = unit.read(bus);
@@ -469,7 +475,11 @@ pub const Cpu = struct {
             const size: u32 = if (wide) 4 else 2;
             const next = (pc +% size) & ~@as(u32, 1);
             unit.sync(pc, size, bus.waitstates.seq(next, false));
-            return if (wide)
+            // The cartridge keeps streaming until another bus access or a
+            // branch ends the burst; only the first access pays non-sequential.
+            return if (sequential)
+                bus.waitstates.seq(pc, wide)
+            else if (wide)
                 bus.waitstates.nonseq(pc, false) + 1 + bus.waitstates.seq(pc, false)
             else
                 bus.waitstates.nonseq(pc, false);
@@ -518,6 +528,7 @@ pub const Cpu = struct {
         // ares: a cartridge data access drops the buffer, while any other
         // region hands its access cycles to the prefetcher.
         if (bus.use_fetch_unit and bus.waitstates.prefetch) {
+            bus.cart_burst = false;
             if (address >= bus_mod.rom_base) {
                 bus.fetch_unit.reset();
             } else {
