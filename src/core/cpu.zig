@@ -447,7 +447,7 @@ pub const Cpu = struct {
         self.prefetch_credit = 0;
         const total = (cycles + fetch) -| credit;
         if (bus.use_fetch_unit and bus.waitstates.prefetch and self.fetch_addr >= bus_mod.rom_base) {
-            bus.fetch_unit.advance(bus.now + total, bus.waitstates.seq(self.fetch_addr, false));
+            bus.fetch_unit.step(total -| fetch, bus);
         }
         if (self.trace_steps > 0 and (self.trace_lo == 0 or (pc >= self.trace_lo and pc < self.trace_hi))) {
             self.trace_steps -= 1;
@@ -458,9 +458,19 @@ pub const Cpu = struct {
 
     fn fetchWait(self: *Cpu, bus: *Bus, pc: u32, wide: bool) u32 {
         if (bus.use_fetch_unit and bus.waitstates.prefetch and isCartridgeRom(pc)) {
-            const seq16 = bus.waitstates.seq(pc, false);
-            const nonseq16 = bus.waitstates.nonseq(pc, false);
-            return bus.fetch_unit.fetchWait(pc, !wide, bus.now, seq16, nonseq16);
+            const unit = &bus.fetch_unit;
+            if (unit.hit(pc, true)) {
+                unit.step(1, bus);
+                const blocked = unit.read(bus);
+                return if (wide) blocked + unit.read(bus) else blocked;
+            }
+            const size: u32 = if (wide) 4 else 2;
+            const next = (pc +% size) & ~@as(u32, 1);
+            unit.sync(pc, size, bus.waitstates.seq(next, false));
+            return if (wide)
+                bus.waitstates.nonseq(pc, false) + 1 + bus.waitstates.seq(pc, false)
+            else
+                bus.waitstates.nonseq(pc, false);
         }
         if (self.next_fetch_nonseq) {
             self.next_fetch_nonseq = false;

@@ -4,129 +4,183 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Cycle-level cartridge fetch unit: the eight halfword prefetch buffer, its
-//! sequential refill, the pause when it fills or reaches a 0x20000 boundary,
-//! and the non-sequential access a branch pays.
+//! Cycle-level cartridge prefetch, ported from ares' `cpu/prefetch.cpp`.
+//!
+//! The unit keeps an eight-halfword slot buffer. `load` is the address it is
+//! filling, `addr` the address the CPU consumes, and `wait` the cycles until
+//! the next halfword lands. Cycles the CPU does not use the cartridge bus are
+//! handed to `step`, which fills the buffer with sequential timing until it is
+//! full (the unit then stops until drained) or reaches a 0x20000 boundary.
 const std = @import("std");
 
 pub const FetchUnit = struct {
-    /// Halfwords the prefetch buffer holds.
-    pub const capacity: u8 = 8;
-    /// Address span after which the unit stops like a full buffer.
-    pub const boundary: u32 = 0x2_0000;
+    pub const capacity: usize = 8;
 
-    /// Address of the next halfword the CPU consumes.
-    head: u32 = 0,
-    /// Valid halfwords from `head` onwards.
-    count: u8 = 0,
-    /// Absolute cycle at which the next halfword lands in the buffer.
-    next_fill: u64 = 0,
-    /// The unit stopped because the buffer filled or hit the boundary.
-    paused: bool = true,
+    stopped: bool = true,
+    ahead: bool = false,
+    /// Next cartridge address the unit loads into the buffer.
+    load: u32 = 0,
+    /// Next cartridge address the CPU reads from the buffer.
+    addr: u32 = 0,
+    /// Cycles until the next halfword lands.
+    wait: u32 = 0,
+    slot: [capacity]u16 = @splat(0),
 
-    pub fn invalidate(self: *FetchUnit, addr: u32) void {
-        self.head = addr & ~@as(u32, 1);
-        self.count = 0;
-        self.paused = true;
+    pub fn empty(self: *const FetchUnit) bool {
+        return self.addr == self.load;
     }
 
-    /// Extra wait cycles a fetch at `pc` pays on top of its base access. A
-    /// buffered halfword needs one cycle in total, so it adds none; a miss pays
-    /// the region's non-sequential timing and restarts the refill behind it.
-    pub fn fetchWait(
-        self: *FetchUnit,
-        pc: u32,
-        thumb: bool,
-        now: u64,
-        seq16: u32,
-        nonseq16: u32,
-    ) u32 {
-        const wide = !thumb;
-        const width: u32 = if (wide) 4 else 2;
-        const want: u8 = if (wide) 2 else 1;
-        if (pc == self.head and self.count >= want) {
-            self.consume(wide);
-            return if (wide) 1 else 0;
-        }
-        self.head = (pc +% width) & ~@as(u32, 1);
-        self.count = 0;
-        self.paused = false;
-        // Both halves of a word transfer, then the refill behind it.
-        self.next_fill = now + (1 + nonseq16) + (if (wide) 1 + seq16 else 0) + (1 + seq16);
-        return if (wide) nonseq16 + 1 + seq16 else nonseq16;
+    pub fn full(self: *const FetchUnit) bool {
+        return self.load -% self.addr >= @as(u32, capacity) * 2;
     }
 
-    /// Advance the refill to `now`, stopping at the capacity or the boundary.
-    pub fn advance(self: *FetchUnit, now: u64, seq16: u32) void {
-        while (!self.paused) {
-            if (self.next_fill > now) return;
-            if (self.count == capacity) {
-                self.paused = true;
-                return;
+    /// A cartridge fetch missed the buffer: restart the refill behind the
+    /// fetched instructions (ares `prefetchSync`). `size` is 2 or 4.
+    pub fn sync(self: *FetchUnit, address: u32, size: u32, seq_wait: u32) void {
+        self.stopped = false;
+        self.ahead = false;
+        self.addr = address + size;
+        self.load = address + size;
+        self.wait = seq_wait;
+    }
+
+    /// ares `prefetchReset`: drop the buffer and stop the unit.
+    pub fn reset(self: *FetchUnit) void {
+        self.stopped = true;
+        self.ahead = false;
+        self.wait = 0;
+        self.addr = 0;
+        self.load = 0;
+    }
+
+    /// ares `prefetchStep`: advance the refill by `clocks` cycles. `seq_wait`
+    /// reports the cartridge sequential wait for an address.
+    pub fn step(self: *FetchUnit, clocks: u32, ctx: anytype) void {
+        if (!ctx.prefetchEnabled() or self.stopped) return;
+        var left = clocks;
+        while (left != 0) : (left -= 1) {
+            if (self.full()) {
+                self.stopped = true;
+                self.ahead = false;
+                break;
             }
-            const target = self.head + @as(u32, self.count) * 2;
-            if (target != self.head and (target & (boundary - 1)) == 0) {
-                self.paused = true;
-                return;
+            self.ahead = true;
+            if (self.wait > 0) {
+                self.wait -= 1;
+                if (self.wait != 0) continue;
             }
-            self.count += 1;
-            self.next_fill += 1 + seq16;
+            // Loading stops at a 0x20000 boundary; the next access restarts it.
+            if ((self.load & 0x1_fffe) != 0) {
+                self.slot[(self.load >> 1) & (capacity - 1)] = ctx.readRomHalf(self.load);
+                self.load +%= 2;
+            }
+            self.wait = ctx.prefetchSeqWait(self.load);
         }
     }
 
-    fn consume(self: *FetchUnit, wide: bool) void {
-        self.head +%= if (wide) 4 else 2;
-        self.count -|= if (wide) @as(u8, 2) else 1;
-        if (self.count == 0) self.paused = false;
+    /// ares `prefetchRead`: pop one buffered halfword, blocking when empty.
+    /// `ctx` supplies the enabled flag and the cartridge waits.
+    pub fn read(self: *FetchUnit, ctx: anytype) u32 {
+        var blocked: u32 = 0;
+        if (self.stopped and self.empty()) {
+            self.stopped = false;
+            self.wait = ctx.prefetchNonseqWait(self.load);
+        }
+        if (self.empty()) {
+            blocked = self.wait;
+            self.step(blocked, ctx);
+        }
+        const half = self.slot[(self.addr >> 1) & (capacity - 1)];
+        self.addr +%= 2;
+        ctx.pushPrefetched(half);
+        return blocked;
+    }
+
+    /// True when an instruction fetch at `address` can come from the buffer
+    /// (ares checks the same three conditions in `getBus`).
+    pub fn hit(self: *const FetchUnit, address: u32, prefetch_enabled: bool) bool {
+        return prefetch_enabled and (address & 0x1_fffe) != 0 and
+            address == self.addr and (!self.empty() or self.ahead);
     }
 };
 
-test "a buffered halfword adds no wait" {
+test "a full buffer stops the unit until it drains" {
+    const Ctx = struct {
+        fn prefetchEnabled(_: @This()) bool {
+            return true;
+        }
+        fn prefetchSeqWait(_: @This(), _: u32) u32 {
+            return 1;
+        }
+        fn prefetchNonseqWait(_: @This(), _: u32) u32 {
+            return 3;
+        }
+        fn readRomHalf(_: @This(), _: u32) u16 {
+            return 0;
+        }
+        fn pushPrefetched(_: @This(), _: u16) void {}
+    };
     var unit: FetchUnit = .{};
-    unit.invalidate(0x0800_0000);
-    unit.paused = false;
-    unit.next_fill = 0;
-    unit.advance(1000, 1);
-    try std.testing.expectEqual(@as(u8, 8), unit.count);
-    try std.testing.expectEqual(@as(u32, 0), unit.fetchWait(0x0800_0000, true, 1000, 1, 3));
-    try std.testing.expectEqual(@as(u32, 0x0800_0002), unit.head);
+    unit.sync(0x0800_0000, 2, 1);
+    const ctx: Ctx = .{};
+    unit.step(8, ctx);
+    try std.testing.expectEqual(@as(u32, 0x0800_0012), unit.load);
+    try std.testing.expect(!unit.stopped);
+    unit.step(1, ctx);
+    try std.testing.expect(unit.stopped);
 }
 
-test "a word fetch from the buffer adds one wait" {
+test "a hit is reported for the next buffered halfword" {
+    const Ctx = struct {
+        fn prefetchEnabled(_: @This()) bool {
+            return true;
+        }
+        fn prefetchSeqWait(_: @This(), _: u32) u32 {
+            return 1;
+        }
+        fn prefetchNonseqWait(_: @This(), _: u32) u32 {
+            return 3;
+        }
+        fn readRomHalf(_: @This(), _: u32) u16 {
+            return 0;
+        }
+        fn pushPrefetched(_: @This(), _: u16) void {}
+    };
     var unit: FetchUnit = .{};
-    unit.invalidate(0x0800_0000);
-    unit.paused = false;
-    unit.next_fill = 0;
-    unit.advance(1000, 1);
-    try std.testing.expectEqual(@as(u32, 1), unit.fetchWait(0x0800_0000, false, 1000, 1, 3));
-    try std.testing.expectEqual(@as(u32, 0x0800_0004), unit.head);
+    unit.sync(0x0800_0000, 2, 1);
+    const ctx: Ctx = .{};
+    unit.step(4, ctx);
+    try std.testing.expect(unit.hit(0x0800_0002, true));
+    try std.testing.expect(!unit.hit(0x0800_0008, true));
 }
 
-test "a branch pays the non-sequential timing" {
+test "reads pop the buffer and block when empty" {
+    const Ctx = struct {
+        var last: u16 = 0;
+        fn prefetchEnabled(_: @This()) bool {
+            return true;
+        }
+        fn prefetchSeqWait(_: @This(), _: u32) u32 {
+            return 1;
+        }
+        fn prefetchNonseqWait(_: @This(), _: u32) u32 {
+            return 3;
+        }
+        fn readRomHalf(_: @This(), _: u32) u16 {
+            return 0;
+        }
+        fn pushPrefetched(_: @This(), half: u16) void {
+            last = half;
+        }
+    };
     var unit: FetchUnit = .{};
-    unit.invalidate(0x0800_0000);
-    unit.paused = false;
-    unit.next_fill = 0;
-    unit.advance(1000, 1);
-    try std.testing.expectEqual(@as(u32, 3), unit.fetchWait(0x0800_0100, true, 2000, 1, 3));
-    try std.testing.expectEqual(@as(u8, 0), unit.count);
-    unit.advance(3000, 1);
-    try std.testing.expect(unit.count > 0);
-}
-
-test "the unit pauses when full or at a boundary" {
-    var full: FetchUnit = .{};
-    full.invalidate(0x0800_0000);
-    full.paused = false;
-    full.next_fill = 0;
-    full.advance(9000, 1);
-    try std.testing.expectEqual(@as(u8, 8), full.count);
-    try std.testing.expect(full.paused);
-    var edge: FetchUnit = .{};
-    edge.invalidate(0x0801_fff0);
-    edge.paused = false;
-    edge.next_fill = 0;
-    edge.advance(9000, 1);
-    try std.testing.expectEqual(@as(u8, 8), edge.count);
-    try std.testing.expect(edge.paused);
+    unit.sync(0x0800_0000, 2, 1);
+    const ctx: Ctx = .{};
+    unit.step(8, ctx);
+    _ = unit.read(ctx);
+    try std.testing.expectEqual(@as(u32, 0x0800_0004), unit.addr);
+    // Drain and block on the next read.
+    while (!unit.empty()) _ = unit.read(ctx);
+    _ = unit.read(ctx);
+    try std.testing.expect(unit.addr > 0x0800_000e);
 }

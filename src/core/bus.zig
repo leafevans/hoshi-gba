@@ -85,6 +85,8 @@ pub const Bus = struct {
     waitstates: waitstates_mod.Waitstates = .{},
     /// Cycle-level cartridge fetch unit used while WAITCNT prefetch is on.
     fetch_unit: fetch_mod.FetchUnit = .{},
+    /// Last halfword the fetch unit popped, for the CPU to assemble.
+    prefetched_half: u16 = 0,
     /// Experimental switch: route cartridge instruction fetches through
     /// fetch_unit instead of the heuristic credit model.
     use_fetch_unit: bool = false,
@@ -720,6 +722,29 @@ pub const Bus = struct {
 
     fn isSram(address: u32) bool {
         return address >> 24 == 0x0e or address >> 24 == 0x0f;
+    }
+
+    pub fn prefetchEnabled(self: *const Bus) bool {
+        return self.waitstates.prefetch;
+    }
+
+    pub fn prefetchSeqWait(self: *const Bus, address: u32) u32 {
+        return self.waitstates.seq(address, false);
+    }
+
+    pub fn prefetchNonseqWait(self: *const Bus, address: u32) u32 {
+        return self.waitstates.nonseq(address, false);
+    }
+
+    /// Halfword the cartridge drives for the prefetch buffer.
+    pub fn readRomHalf(self: *const Bus, address: u32) u16 {
+        const offset = (address -% rom_base) & rom_mirror_mask;
+        if (offset + 2 <= self.rom.len) return std.mem.readInt(u16, self.rom[offset..][0..2], .little);
+        return 0;
+    }
+
+    pub fn pushPrefetched(self: *Bus, half: u16) void {
+        self.prefetched_half = half;
     }
 
     fn vramOffset(address: u32) usize {
