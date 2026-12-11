@@ -156,6 +156,15 @@ on enable (729/936) stays the best model, so the remaining gap is elsewhere:
 the error is concentrated near the first overflow after enable and shrinks to
 one turn on the longest runs.
 
+A direct timeline (enable edge to first IRQ) shows the timer itself is exact:
+the delay is `prescaler x period` plus the same two-cycle interrupt delivery at
+every prescaler, and a unit test pins the first tick at `prescaler` cycles and
+the overflow at `prescaler x period`. Comparing the suite's stored loop sums
+against its expected table gives the loop cost instead: the model runs the
+measured body about 0.1-0.4 cycles per turn faster than the hardware table
+(7.9-8.0 vs 8.1-8.4 cycles per turn), so the residual belongs to instruction
+timing inside the loop, not to the timer.
+
 The r94 Timer count-up section reads its expected values from the mGBA suite
 source ([src/timers.c](https://github.com/mgba-emu/suite/blob/master/src/timers.c)).
 Its remaining failures are all `1xs`/`16xs` loop iteration counts on the
