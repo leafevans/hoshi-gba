@@ -19,6 +19,11 @@ zig build frame-dump
 .\zig-out\bin\hoshi_dump_frame.exe --probe path\to\suite.gba 120
 ```
 
+Prefix any mode with `--cycle-model` to run the experimental per-cycle timing
+path, or set `HOSHI_CYCLE_MODEL=1` when a Python runner can only be given a core
+path. The switch is off by default and is described in
+[cycle-core.md](../docs/cycle-core.md).
+
 The probe sends no input and stops at the requested VBlank sample or at the first
 guest fault, which reports the frame, guest PC, instruction, and address.
 Reaching the frame limit only proves no fault was reported; it does not prove the
@@ -68,14 +73,16 @@ the bundled tests and never downloads a ROM.
 | Timer IRQ | 90/90 pass |
 | I/O read | 130/130 pass |
 | Timer count-up | 729/936 pass |
-| Shifter / Carry / Multiply long / SIO read | all pass |
+| Shifter / Carry / Multiply long / SIO read | 140/140, 93/93, 72/72, 90/90 pass |
 | SIO timing | 4/4 pass |
 | Misc edge | 7/12 pass |
 | Video (separate frame comparison) | 6/7 pixel-exact |
 
 Scores are read from the suite's full debug-console matrix, not the truncated
-32 KiB SRAM summary. [timing-model.md](../docs/timing-model.md) covers what the
-remaining gaps need.
+32 KiB SRAM summary. The table is the default timing model, re-measured on the
+current tree; the experimental cycle model scores differently. The ROM-level
+counts below come from the same build. [timing-model.md](../docs/timing-model.md)
+covers what the remaining gaps need.
 
 ## gba-tests profiles
 
