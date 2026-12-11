@@ -152,3 +152,14 @@ sequential slot two cycles closer for Thumb. `PN.` is one cycle worse than
 replaces. The fix therefore belongs in the HLE cycle accounting: the unit must
 step through the BIOS internal/bus cycles the real BIOS would spend, not a
 constant offset.
+### ldmia cluster: per-test deltas
+
+`ldmia sp,{r2}`: only the slow slots fail (-2); others pass.
+`ldmia sp,{r2,r3}`: P.. +1, P.S -1.
+`ldmia sp,{r2-r7}`: P.. +4, P.S -1 (and doubles with a second transfer).
+`ldmia [0x07fffffc]!,{r3-r7}` (wraps into cartridge): consistently -3..-5,
+more so in ARM than Thumb.
+
+So two independent errors coexist: cartridge prefetch covers too much when the
+base is outside the cartridge (positive), and not enough when the burst wraps
+into it (negative). They have to be fixed in `burstWait`, not with one offset.
