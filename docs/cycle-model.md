@@ -163,3 +163,9 @@ more so in ARM than Thumb.
 So two independent errors coexist: cartridge prefetch covers too much when the
 base is outside the cartridge (positive), and not enough when the burst wraps
 into it (negative). They have to be fixed in `burstWait`, not with one offset.
+A first `burstWait` correction for this (subtract `count-2` outside the slow
+slot, add one inside it) was tried and rejected: the delta total worsens from
+1848 to 1897 and the SIO timing section drops to 0/4, so the burst wait is not
+the right place for the whole correction either. The next attempt should
+compare the unit state at each LDM unit against the expected `count`-dependent
+values test by test.
