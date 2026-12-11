@@ -7,6 +7,8 @@
 *.s text eol=lf
 *.ld text eol=lf
 *.dart text eol=lf
+*.py text eol=lf
+*.json text eol=lf
 *.ps1 text eol=lf
 *.kts text eol=lf
 *.gradle text eol=lf
