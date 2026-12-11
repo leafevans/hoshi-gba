@@ -12,7 +12,7 @@ committed images are the ones `zig build test` embeds through
 | `thumb_mode3.s`, `thumb_mode3.c`, `thumb_mode3.gba` | C runtime in Thumb state over a C/Thumb crt0. |
 | `timer_irq.s`, `timer_irq.gba` | Timer overflow, IRQ acknowledge, and mainline resume. |
 | `timing_probe.s`, `timing_probe.gba` | TM0 measurements around a DMA stall. |
-| `bg_reenable.s`, `hblank_handoff.s`, `hblank_dma_priority.s`, `timer_prescale.s` | Manual probes: built and run by hand, not part of `zig build test`. |
+| `probes/*.s` | Manual probes: built and run by hand, not part of `zig build test`. |
 | `gba_rom.ld` | Linker script for the C and manual-probe ROMs. |
 
 ## Mode 3 ROM fixture
@@ -104,7 +104,7 @@ Expected ROM SHA-256: `07ff1bd878ac7a1b863c5e24afa46123cb347ff8185860c9caf76c4b7
 
 ## Text BG re-enable probe
 
-[bg_reenable.s](<bg_reenable.s>) tests four relative restart delays (32 through
+[bg_reenable.s](<probes/bg_reenable.s>) tests four relative restart delays (32 through
 35 IWRAM NOPs after polling VCOUNT), each with zero or one fully disabled
 scanlines. Inspect the first pixels of rows 8, 24, 40, 56, 72, 88, 104, and
 120 after six frames. White is backdrop, red is a retained sample, and
@@ -114,7 +114,7 @@ not absolute MMIO write cycles. TM0 runs at /1. The first eight little-endian
 VCOUNT poll and a second read immediately after the DISPCNT write.
 
 ```powershell
-zig cc -target arm-freestanding-eabi -mcpu=arm7tdmi -nostdlib '-Wl,-T,tests/fixtures/gba_rom.ld' tests/fixtures/bg_reenable.s -o .zig-cache/bg_reenable.elf
+zig cc -target arm-freestanding-eabi -mcpu=arm7tdmi -nostdlib '-Wl,-T,tests/fixtures/gba_rom.ld' tests/fixtures/probes/bg_reenable.s -o .zig-cache/bg_reenable.elf
 zig objcopy -O binary -j .text .zig-cache/bg_reenable.elf .zig-cache/bg_reenable.gba
 ./zig-out/bin/hoshi_dump_frame.exe .zig-cache/bg_reenable.gba .zig-cache/bg_reenable.rgb555 0 0 0 0 0 0
 ./zig-out/bin/hoshi_dump_frame.exe --sram .zig-cache/bg_reenable.gba .zig-cache/bg_reenable.sav 0 0 0 0 0 0
@@ -142,22 +142,22 @@ root, using a fresh save each time:
 zig build frame-dump -Doptimize=ReleaseFast
 foreach ($kind in 0,1) {
     $out=".zig-cache/hblank-poll-$kind"
-    zig cc -target arm-freestanding-eabi -mcpu=arm7tdmi -nostdlib '-Wl,-T,tests/fixtures/gba_rom.ld' "-Wa,-defsym,poll_ldm=$kind" tests/fixtures/hblank_handoff.s -o "$out.elf"
+    zig cc -target arm-freestanding-eabi -mcpu=arm7tdmi -nostdlib '-Wl,-T,tests/fixtures/gba_rom.ld' "-Wa,-defsym,poll_ldm=$kind" tests/fixtures/probes/hblank_handoff.s -o "$out.elf"
     zig objcopy -O binary -j .text "$out.elf" "$out.gba"
     ./zig-out/bin/hoshi_dump_frame.exe --sram "$out.gba" "$out.sav" (@('0') * 18)
 }
-zig cc -target arm-freestanding-eabi -mcpu=arm7tdmi -nostdlib '-Wl,-T,tests/fixtures/gba_rom.ld' tests/fixtures/hblank_dma_priority.s -o .zig-cache/priority.elf
+zig cc -target arm-freestanding-eabi -mcpu=arm7tdmi -nostdlib '-Wl,-T,tests/fixtures/gba_rom.ld' tests/fixtures/probes/hblank_dma_priority.s -o .zig-cache/priority.elf
 zig objcopy -O binary -j .text .zig-cache/priority.elf .zig-cache/priority.gba
 ./zig-out/bin/hoshi_dump_frame.exe --sram .zig-cache/priority.gba .zig-cache/priority.sav 0 0 0 0
 ```
 
-[The polling probe](<hblank_handoff.s>) varies loop entry across eight phases.
+[The polling probe](<probes/hblank_handoff.s>) varies loop entry across eight phases.
 It uses LDR (0) or single-register LDMIA (1); the latter advances the address
 within the same unmapped region. Each four-byte SRAM record stores the read
 count (little-endian u16), VCOUNT after leaving the loop (u8), and a hit flag
 (u8). Byte 32 must be 0x5A. The cap is 4096 reads; capped misses are not hits.
 
-[The priority probe](<hblank_dma_priority.s>) arms DMA1 and DMA3 to copy TM0
+[The priority probe](<probes/hblank_dma_priority.s>) arms DMA1 and DMA3 to copy TM0
 on the same eight visible-line HBlanks. Each eight-byte record holds the two
 timer words in priority order. Both high halves must be 0x0080. Subtract the
 low halves modulo 65536 to measure the interval between the two reads;
@@ -166,7 +166,7 @@ of either transfer in isolation. Both ROMs have zero-filled logo fields.
 
 ## Timer prescaler start probe
 
-[timer_prescale.s](<timer_prescale.s>) starts TM0 at sixteen adjacent TM1
+[timer_prescale.s](<probes/timer_prescale.s>) starts TM0 at sixteen adjacent TM1
 phases (16 through 31 modulo 64). It runs /1 first (reload `0xFFC0`), then
 /64 (reload `0xFFFE`). Each three-byte SRAM record contains the low byte of
 TM1 before enabling TM0, then the elapsed cycles when polling observes the
@@ -174,7 +174,7 @@ first increment and the overflow flag. Byte 96 is `0x5A` on completion. These
 measurements include polling and timer-read overhead.
 
 ```powershell
-zig cc -target arm-freestanding-eabi -mcpu=arm7tdmi -nostdlib '-Wl,-T,tests/fixtures/gba_rom.ld' tests/fixtures/timer_prescale.s -o .zig-cache/timer-prescale.elf
+zig cc -target arm-freestanding-eabi -mcpu=arm7tdmi -nostdlib '-Wl,-T,tests/fixtures/gba_rom.ld' tests/fixtures/probes/timer_prescale.s -o .zig-cache/timer-prescale.elf
 zig objcopy -O binary -j .text .zig-cache/timer-prescale.elf .zig-cache/timer-prescale.gba
 ./zig-out/bin/hoshi_dump_frame.exe --sram .zig-cache/timer-prescale.gba .zig-cache/timer-prescale.sav 0 0 0
 ```
