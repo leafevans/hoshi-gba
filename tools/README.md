@@ -126,10 +126,10 @@ undetermined, not a pass. The Hades cheat-device cases need a cheat engine, whic
 the core does not implement.
 
 The hw-test `irq-delay` case measures how long the CPU takes to serve an IRQ
-from IWRAM, EWRAM, and the cartridge. A model that takes the interrupt at the
-next instruction boundary reproduces all three hardware numbers exactly, but it
-moves the timer and serial interrupt entries that the mGBA suite pins to the
-cycle; the suite keeps the cycle-based entry until both can share one model.
+from IWRAM, EWRAM, and the cartridge. A request unmasked by an `IME` write is
+sampled at instruction boundaries, which reproduces 92/112/120 cycles exactly,
+while interrupts that carry a timer or serial timestamp keep their cycle-exact
+entries so the mGBA suite stays green.
 
 The eight `LDM` cases in the gba-tests forks exercise the ARM7TDMI user-bank
 erratum, whose timing depends on the console: the suite's own readme says the
