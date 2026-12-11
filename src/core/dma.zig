@@ -272,12 +272,19 @@ pub const Dma = struct {
             const src_ctrl: u2 = @truncate(ch.control >> 7);
             const dst_ctrl: u2 = @truncate(ch.control >> 5);
 
+            // An immediate transfer starts two cycles after the enable retires.
+            // A timer read inside it already sees those cycles, without moving
+            // the channel's own phase or the following CPU reads.
+            const start_delay: u32 = if (ch.startTiming() == 0 and !resumed) 2 else 0;
+            const saved_phase = bus.timer_phase;
+            if (start_delay != 0) bus.timer_phase = saved_phase + start_delay;
             var i: u32 = 0;
             bus.in_dma = true;
             defer bus.in_dma = false;
             while (i < ch.internal_count) : (i += 1) {
                 try transferUnit(bus, ch, src_ctrl, dst_ctrl, ch.internal_count - i);
             }
+            bus.timer_phase = saved_phase;
 
             if (units != 0) bus.dma_bus_pending = true;
             if (ch.irqEnabled()) {
