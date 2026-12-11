@@ -79,6 +79,11 @@ is off because the host tools and tests print diagnostics on purpose. On Windows
 run from the project root without explicit file or config arguments, which
 `zlint` 0.10.0 can otherwise mis-handle.
 
+The Python runners type-check with
+`npx --yes pyright@1.1.414 tools/compat`, which CI runs on Ubuntu alongside the
+parser tests. Annotate new containers rather than letting a checker infer a union
+from mixed contents.
+
 ## Commits
 
 Use [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/):

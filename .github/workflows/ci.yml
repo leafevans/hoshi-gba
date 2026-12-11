@@ -32,9 +32,14 @@ jobs:
           zig build lint "-Dzlint=$zlint"
       - run: zig build frame-dump
       - run: zig build test --summary all
-      - name: Test baseline report parser
+      - name: Test the runner parsers
         if: matrix.os == 'ubuntu-latest'
-        run: python3 -B tools/compat/test_run_baseline.py
+        run: |
+          python3 -B tools/compat/test_run_baseline.py
+          python3 -B tools/compat/test_run_screen_suite.py
+      - name: Type-check the Python tooling
+        if: matrix.os == 'ubuntu-latest'
+        run: npx --yes pyright@1.1.414 tools/compat
 
   shell:
     name: Android shell
