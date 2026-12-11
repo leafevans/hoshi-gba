@@ -131,10 +131,10 @@ the core does not implement.
 
 ## Known differences
 
-- Hades `dma-latch` scores 1/4. Its first two cases want a per-channel DMA
-  latch, its last two want the open bus as one value that any access can drive;
-  the core keeps those two values apart, which is what the mGBA open-bus cases
-  are calibrated against. See the timing model.
+- Hades `dma-latch` scores 2/4. The first two cases check a per-channel DMA
+  latch and pass; the last two want the open bus as one value that any access
+  can drive, ordered against the instruction fetch, which the core does not
+  model. See the timing model.
 - hw-test `bus/128kb-boundary` and `dma/force-nseq-access` conflict with the
   r94 DMA timing cases: one expects an immediate IWRAM transfer to occupy the
   bus, the other wants two more cycles on the same shape. The suite keeps the

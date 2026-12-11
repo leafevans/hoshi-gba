@@ -79,6 +79,9 @@ First release to be tagged `0.1.0`.
 - An interrupt raised after the guest clears the old `IF` bit, or while another
   is in flight, is no longer lost; `REG_IF` is acknowledged when the BIOS stub
   returns.
+- A DMA word transfer from the BIOS window repeats the value that channel
+  latched last instead of the shared bus value; `hw-test` `dma/latch` and the
+  first two Hades latch cases agree.
 - A `/1` timer enabled with its counter already at `0xFFFF` overflows in the
   enable cycle, before the reload value is loaded, so it clocks the cascade and
   raises its interrupt the way hardware does. `hw-test`'s

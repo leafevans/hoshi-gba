@@ -33,13 +33,14 @@ fn transferUnit(bus: anytype, ch: *Dma.Channel, src_ctrl: u2, dst_ctrl: u2, rema
             }
         }
     } else if (ch.is32Bit()) {
-        // A word transfer latches whatever the read drives, including open bus,
-        // and writes the latch; only a driven read replaces the bus latch the
-        // instruction after the transfer sees.
-        const open_bus = bus.dmaOpenBus(u32, src);
-        ch.latch = try bus.readDma(u32, src);
+        // DMA cannot read the BIOS window, so a word transfer there repeats the
+        // value this channel latched last. Everywhere else the transfer latches
+        // whatever the read drives, open bus included (MesenCE).
+        if (src >= 0x0200_0000) {
+            ch.latch = try bus.readDma(u32, src);
+            bus.dma_bus = ch.latch;
+        }
         try bus.write(u32, dst, ch.latch);
-        if (!open_bus) bus.dma_bus = ch.latch;
     } else {
         // Halfword transfers latch only sources at or above EWRAM, duplicating
         // the half into both lanes; the destination's alignment picks the lane.
