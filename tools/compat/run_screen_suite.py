@@ -10,6 +10,10 @@ import re
 import subprocess
 import sys
 
+# The GS-button cases need the emulated cheat device's button held; Hades maps
+# that button to SELECT, so those runs hold it for every frame.
+ROM_KEYS = {"cheat-gameshark-advance.gba": 0x04, "cheat-codebreaker-advance.gba": 0x04}
+
 FRAME_WIDTH = 240
 FRAME_HEIGHT = 160
 CELL = 8
@@ -121,11 +125,26 @@ def classify(lines):
     }
 
 
-def run_rom(core, rom, frame_path, frames):
+def cheat_file(suite, name):
+    """A decrypted GameShark code list shipped beside the suite, if any.
+
+    The Hades repository keeps one per cheat ROM under cheat/; the ROM names
+    them without the .decrypted suffix, so try both spellings.
+    """
+    stem = pathlib.Path(name).stem
+    for candidate in (f"{stem}.decrypted.hex", f"{stem}.hex"):
+        path = suite / "cheat" / candidate
+        if path.exists():
+            return path
+    return None
+
+
+def run_rom(core, rom, frame_path, frames, cheats, key_mask=0):
     """Run one ROM; a guest fault leaves no frame and is reported by the caller."""
-    keys = ["0"] * frames
+    keys = [str(key_mask)] * frames
+    prefix = ["--cheats", str(cheats)] if cheats else []
     completed = subprocess.run(
-        [str(core), str(rom), str(frame_path), *keys],
+        [str(core), *prefix, str(rom), str(frame_path), *keys],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         check=False,
@@ -162,7 +181,14 @@ def main():
         if sha256(rom) != digest:
             raise ValueError(f"ROM SHA-256 mismatch: {name}")
         frame_path = args.out / (name.replace("/", "--") + ".rgb555")
-        exit_code = run_rom(core, rom, frame_path, args.frames)
+        exit_code = run_rom(
+            core,
+            rom,
+            frame_path,
+            args.frames,
+            cheat_file(suite, name),
+            ROM_KEYS.get(rom.name, 0),
+        )
         if exit_code != 0:
             results[name] = {"status": "runner-error", "exit_code": exit_code}
             continue

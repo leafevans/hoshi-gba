@@ -22,7 +22,8 @@ const usage =
     "  hoshi_dump_frame --trace-timing <steps> <rom.gba> <key-mask>...\n" ++
     "\n" ++
     "Prefix any mode with --cycle-model to run the experimental per-cycle timing\n" ++
-    "path (Bus.use_fetch_unit). Measurements are only comparable within one model.\n";
+    "path (Bus.use_fetch_unit). Measurements are only comparable within one model.\n" ++
+    "Prefix any mode with --cheats <file> to load a decrypted GameShark code list.\n";
 
 /// Debug-console and save-bus capture used by the test harnesses.
 const Capture = struct {
@@ -65,6 +66,10 @@ pub fn main(init: std.process.Init) !void {
     // The suite runners only take a core path, so the same switch is reachable
     // through the environment.
     if (init.environ_map.get("HOSHI_CYCLE_MODEL") != null) cycle_model = true;
+    if (args.len > 2 and is(args[1], "--cheats")) {
+        cheat_path = args[2];
+        args = args[2..];
+    }
     if (args.len == 1 or is(args[1], "--help")) {
         std.debug.print("{s}", .{usage});
         return;
@@ -174,6 +179,10 @@ fn loadRom(init: std.process.Init, rom_path: []const u8, bios_path: ?[]const u8)
     const emu = try allocator.create(gba.Emulator);
     try emu.init(rom);
     emu.bus.use_fetch_unit = cycle_model;
+    if (cheat_path) |path| {
+        const text = try std.Io.Dir.cwd().readFileAlloc(init.io, path, allocator, .limited(1 << 20));
+        try emu.loadCheats(text);
+    }
     if (bios_path) |path| {
         emu.bus.bios = try std.Io.Dir.cwd().readFileAlloc(init.io, path, allocator, .limited(0x4000 + 1));
     }
@@ -249,6 +258,9 @@ fn traceSio(emu: *const gba.Emulator) void {
 
 /// Set by --cycle-model: run the experimental per-cycle timing path.
 var cycle_model = false;
+
+/// Code list from --cheats, loaded into every emulator the tool creates.
+var cheat_path: ?[]const u8 = null;
 
 var store_r0_pc: u32 = 0;
 

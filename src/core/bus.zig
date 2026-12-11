@@ -97,6 +97,9 @@ pub const Bus = struct {
     /// fetch_unit instead of the heuristic credit model.
     use_fetch_unit: bool = false,
     prefetch: waitstates_mod.Prefetcher = .{},
+    /// Cartridge patches written by the cheat engine, applied on read.
+    rom_patch_count: usize = 0,
+    rom_patches: [16]RomPatch = @splat(.{}),
     /// Last value the DMA engine drove onto the 16-bit bus; an unmapped DMA
     /// read repeats it, which is what the suite's open-bus cases expect.
     dma_bus: u32 = 0,
@@ -255,6 +258,39 @@ pub const Bus = struct {
         return self.save.readEeprom();
     }
 
+    pub const RomPatch = struct { address: u32 = 0, value: u16 = 0 };
+
+    /// Patch one cartridge halfword; a cheat engine's ROM patch replaces the
+    /// data the guest reads without touching the cartridge bytes themselves.
+    pub fn patchRomHalf(self: *Bus, address: u32, value: u16) void {
+        for (self.rom_patches[0..self.rom_patch_count]) |*patch| {
+            if (patch.address == address) {
+                patch.value = value;
+                return;
+            }
+        }
+        if (self.rom_patch_count == self.rom_patches.len) return;
+        self.rom_patches[self.rom_patch_count] = .{ .address = address, .value = value };
+        self.rom_patch_count += 1;
+    }
+
+    /// Replace the patched byte lanes inside a cartridge read.
+    fn applyRomPatches(self: *const Bus, comptime T: type, address: u32, value: T) T {
+        var word: u32 = value;
+        const end = address + @sizeOf(T);
+        for (self.rom_patches[0..self.rom_patch_count]) |patch| {
+            inline for (0..2) |lane| {
+                const at = patch.address + lane;
+                if (at >= address and at < end) {
+                    const byte: u8 = @truncate(patch.value >> (lane * 8));
+                    const shift: u5 = @intCast((at - address) * 8);
+                    word = (word & ~(@as(u32, 0xff) << shift)) | (@as(u32, byte) << shift);
+                }
+            }
+        }
+        return @truncate(word);
+    }
+
     /// Read a value of type T (u8, u16, or u32) from the guest bus.
     /// Halfword and word reads align the address down; ARM7TDMI rotates
     /// unaligned word reads (handled by the CPU for LDR, or here if needed).
@@ -265,7 +301,9 @@ pub const Bus = struct {
         if (aligned >= rom_base and aligned < 0x0e00_0000) {
             const offset = (aligned - rom_base) & rom_mirror_mask;
             if (offset + @sizeOf(T) <= self.rom.len) {
-                return std.mem.readInt(T, self.rom[offset..][0..@sizeOf(T)], .little);
+                const value = std.mem.readInt(T, self.rom[offset..][0..@sizeOf(T)], .little);
+                if (self.rom_patch_count == 0) return value;
+                return self.applyRomPatches(T, aligned, value);
             }
             // Beyond the chip the Game Pak drives no data. Its data lines share
             // the low address lines, so a read returns the halfword address,

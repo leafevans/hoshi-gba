@@ -22,7 +22,9 @@ zig build frame-dump
 Prefix any mode with `--cycle-model` to run the experimental per-cycle timing
 path, or set `HOSHI_CYCLE_MODEL=1` when a Python runner can only be given a core
 path. The switch is off by default and is described in
-[cycle-core.md](../docs/cycle-core.md).
+[cycle-core.md](../docs/cycle-core.md). Prefix any mode with
+`--cheats <file>` to load a decrypted GameShark or CodeBreaker list; without a
+list the cheat engine is inert.
 
 The probe sends no input and stops at the requested VBlank sample or at the first
 guest fault, which reports the frame, guest PC, instruction, and address.
@@ -122,9 +124,12 @@ python -B tools/compat/run_screen_suite.py --profile hw-test --suite .zig-cache/
 | Profile | ROM manifest | Pass | Guest fail | Undetermined |
 | --- | --- | ---: | ---: | ---: |
 | [NanoBoyAdvance hw-test](https://codeberg.org/nba-emu/hw-test) | [18 ROMs](compat/screen-suite-roms.json) | 8 | 3 | 7 |
-| [Hades-Tests](https://github.com/hades-emu/Hades-Tests) | [10 ROMs](compat/screen-suite-roms.json) | 1 | 9 | 0 |
+| [Hades-Tests](https://github.com/hades-emu/Hades-Tests) | [10 ROMs](compat/screen-suite-roms.json) | 5 | 4 | 0 |
 
-Superseded cases live in hw-test's `archive` directory and are not scored. A
+A decrypted code list shipped beside the suite under `cheat/` is loaded
+automatically, and the two GS-button ROMs run with SELECT held, which is what
+Hades maps the cheat device's button to. Superseded cases live in hw-test's
+`archive` directory and are not scored. A
 screen with no console text (pixel comparisons) or a menu that waits for input is
 undetermined, not a pass. The Hades cheat-device cases need a cheat engine, which
 the core does not implement.

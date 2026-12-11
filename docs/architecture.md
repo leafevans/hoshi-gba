@@ -24,6 +24,7 @@ on Android and the headless tools on the desktop.
 | `src/core/save.zig` | SRAM, EEPROM, and FLASH with cartridge detection. |
 | `src/core/bios.zig` | HLE software interrupts and the IRQ dispatcher stub. |
 | `src/core/irq.zig` | Interrupt source bits as they appear in IE and IF. |
+| `src/core/cheat.zig` | GameShark and CodeBreaker lists evaluated at their hook. |
 | `src/core/arm_mul.zig` | ARM7TDMI multiply model, including its carry flag. |
 | `src/mobile.zig` | C ABI for the Android shell. |
 | `tests/integration.zig` | Headless ROM tests. |

@@ -8,6 +8,7 @@
 //! Guest machine: the CPU, bus, and video pipeline wired into a frame loop.
 const std = @import("std");
 const bus_mod = @import("core/bus.zig");
+const cheat_mod = @import("core/cheat.zig");
 const save_mod = @import("core/save.zig");
 const cpu_mod = @import("core/cpu.zig");
 const irq_mod = @import("core/irq.zig");
@@ -28,6 +29,9 @@ pub const Emulator = struct {
     /// Guest cycles retired so far; used by the tracing tools.
     total_cycles: u64,
     dma_irq: u16,
+    /// GameShark codes the host supplied; evaluated whenever the guest reaches
+    /// the hook address the list names. Empty until a host loads one.
+    cheats: cheat_mod.Cheat = .{},
     /// Development hook: called before each guest instruction when set. Used by
     /// the headless tools to dump timelines; the core never sets it.
     hook: ?*const fn (*const Emulator) void = null,
@@ -51,7 +55,13 @@ pub const Emulator = struct {
         self.dma_stall = 0;
         self.total_cycles = 0;
         self.dma_irq = 0;
+        self.cheats = .{};
         self.hook = null;
+    }
+
+    /// Install a decrypted GameShark code list.
+    pub fn loadCheats(self: *Emulator, text: []const u8) !void {
+        try self.cheats.parse(text);
     }
 
     /// Set a pressed-button bit mask in KEYINPUT order (bit 0 = A).
@@ -73,6 +83,9 @@ pub const Emulator = struct {
     fn runToBoundary(self: *Emulator, comptime vblank: bool) cpu_mod.Error!void {
         self.fault = null;
         while (true) {
+            if (self.cheats.hook) |at| {
+                if (self.cpu.regs[15] == at) self.cheats.apply(&self.bus, self.bus.keys);
+            }
             if (self.hook) |hook| hook(self);
             self.bus.now = self.total_cycles;
             self.bus.scheduler.now = self.total_cycles;
