@@ -486,7 +486,7 @@ pub const Cpu = struct {
                 // by a sequential one, without the extra base cycle.
                 bus.waitstates.nonseq(pc, false) + bus.waitstates.seq(pc, false)
             else
-                bus.waitstates.nonseq(pc, false) -| 1;
+                bus.waitstates.nonseq(pc, false) -| 2;
         }
         if (self.next_fetch_nonseq) {
             self.next_fetch_nonseq = false;
