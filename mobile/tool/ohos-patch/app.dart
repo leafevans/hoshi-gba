@@ -1,3 +1,7 @@
+// Derived from shadcn_ui 0.57.0 (https://github.com/nank1ro/shadcn-ui).
+// Copyright (c) 2023 Alexandru Mariuti. MIT licensed; the full notice is in
+// mobile/tool/ohos-patch/LICENSE. Only the TargetPlatform.ohos cases are added.
+
 // ignore_for_file: lines_longer_than_80_chars
 
 import 'package:flutter/cupertino.dart';
