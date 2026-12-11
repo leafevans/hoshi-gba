@@ -146,6 +146,13 @@ console-specific model, so they stay as known gaps rather than guessed passes.
 
 ## Additional coverage
 
+The r94 Timer count-up section reads its expected values from the mGBA suite
+source ([src/timers.c](https://github.com/mgba-emu/suite/blob/master/src/timers.c)).
+Its remaining failures are all `1xs`/`16xs` loop iteration counts on the
+prescaler 64/256/1024 configurations, while the matching `1xv`/`16xv` timer
+readings pass; that points at instruction fetch cost inside the measured loop
+rather than at preset-cascade semantics.
+
 The remaining suites are tracked separately, without assigning unmeasured
 results or requiring external ROMs in CI.
 
