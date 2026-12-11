@@ -1,7 +1,7 @@
 {
   "hw-test": {
     "repo": "nba-emu/hw-test",
-    "commit": "3932a0e54dbb5d94b84798d2d5e462e080b95599",
+    "commit": "fbc99140e06f083c0a47612467cfbb02470e56dc",
     "roms": {
       "bus/128kb-boundary/128kb-boundary.gba": "e4397b9d87fd8f3f9e77ef02f8bd3ba326897849fd6e832f7e805c1e1b64b8b1",
       "dma/burst-into-tears/burst-into-tears.gba": "803ce6e7d444ad4a1397fb12bee1e2144aa5e95731ff31e9c2d68077e45958ce",
@@ -19,7 +19,8 @@
       "ppu/status-irq-dma/status-irq-dma.gba": "c441a13a5ffe5eabcfa9b392a53e5ead1e1c7d731c4f0b3a3334ee3650f59ed4",
       "ppu/vram-mirror/vram-mirror.gba": "f8eedd949da40ed544ceeb5d9f3ab0812d45c2f4fe4e9a3613ca6e4356d9642b",
       "timer/reload/reload.gba": "ce1c32a560aa46e3070e7a9745102c0168380d3d1c100032fd5ff4ebe9fd6947",
-      "timer/start-stop/start-stop.gba": "c25f0a63e7b9a350163dc8d683dd081934b65295f06a9079109ab709b9b785a7"
+      "timer/start-stop/start-stop.gba": "c25f0a63e7b9a350163dc8d683dd081934b65295f06a9079109ab709b9b785a7",
+      "timer/tick-before-reload/tick-before-reload.gba": "d4b872ff07839e898c123a69b871f3a98f60af322be18dedc03f352e5f627499"
     }
   },
   "hades": {
