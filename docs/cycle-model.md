@@ -74,9 +74,55 @@ negative: the block transfer internal cycles are undercounted. The BIOS group
 is negative, which points at the halt/SWI service timing. The C cluster is the
 CpuSet window and is the largest single error.
 
-Next targets, in expected-value order: (1) subtract one internal cycle from the
-long multiply handlers, (2) add one cycle to LDM internal cycles, (3) revisit
-BIOS SWI timing with the `gba_bios` reference, (4) CpuSet start/end window.
+## Roadmap
+
+State: the default (legacy) model is green (r94 Timing 2020/2020, SIO 4/4).
+The experimental cycle model reaches 1371/2020 with 649 failing entries and an
+absolute delta total of 1958; all changes stay behind `Bus.use_fetch_unit`
+until the exit criteria below are met.
+
+### Phase A - close the r94 timing gap (experimental path)
+
+Ordered by measured absolute delta, each step conditional on the wait-state
+slot or region it belongs to (global constants were tried and rejected):
+
+1. long multiply internal cycles (umlal 144, umull 104, smlal 96, smull 56):
+   subtract one internal cycle only under the existing `slowSequentialSlot`
+   conditions; re-run `timing-deltas.py --group` after each handler.
+2. block transfer internal cycles (ldmia 191, stmia 46): add the missing
+   internal cycles under the same slot conditions.
+3. single load/store internal cycles (ldr 134, str 44).
+4. BIOS cluster (212, delta -2/-6/-7): compare the SWI/halt service timing with
+   the `gba_bios` reference.
+5. C cluster (406, delta +66/+102): the CpuSet/CpuFastSet window; read the
+   suite's timing.c cases and the HALTCNT/wait interaction.
+6. residual phase errors (nop 92, Trivial 116) once the structural clusters are
+   gone.
+
+Exit criteria for Phase A: Timing 2020/2020 with the switch on, SIO timing 4/4,
+no regression in Memory/I-O read/SIO read/video sections, default model still
+2020/2020.
+
+### Phase B - switch the default
+
+Flip `use_fetch_unit` to true, delete the legacy credit model and the
+`timer_phase` shortcut, run every suite (r94, jsmolka, alyosha, png183,
+hw-test, hades), fix regressions, update CHANGELOG.
+
+### Phase C - clusters outside r94
+
+- alyosha prefetcher (18 failing): the buffer semantics once fetch timing is
+  exact;
+- hw-test `timer/tick-before-reload` (Codeberg upstream, 0/2) and the DMA
+  `force-nseq-access` / `burst-into-tears` cases;
+- alyosha DMA/interrupt interactions: use the mGBA `dma.c` expected tables and
+  the GBAHawk/MesenCE implementations;
+- r94 timer count-up (729/936): needs whole-machine cycle alignment.
+
+### Phase D - finish
+
+Merge to main, update CHANGELOG and the suite tables, remove the experimental
+switch and dead ledger code.
 Uniform cluster adjustments were tested and rejected: subtracting one internal
 cycle from every long multiply drops the timing score from 1371/2020 to
 1163/2020, because only the prefetch configurations with certain wait-state
