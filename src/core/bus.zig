@@ -1058,7 +1058,7 @@ test "unimplemented I/O reads as open bus and ignores writes" {
     try std.testing.expectEqual(@as(u16, 0), try bus.read(u16, 0x0400_0180));
     try bus.write(u16, 0x0400_0180, 0x1234);
     try std.testing.expectEqual(@as(u16, 0), try bus.read(u16, 0x0400_0180));
-    // Sound registers are in the same open-bus group for now.
+    // SOUNDCNT_X exposes only its enable bit, so the written value reads as 0.
     try std.testing.expectEqual(@as(u16, 0), try bus.read(u16, 0x0400_0084));
 }
 
