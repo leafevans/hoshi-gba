@@ -133,6 +133,29 @@ TM0; [the fixture guide](../tests/fixtures/README.md) has the build commands.
 All remaining failures are ROM-region configurations with prefetch on; the IWRAM
 and EWRAM variants of the same tests pass.
 
+## Prefetch model: measured variants
+
+The fetch cost is where the two models separate. Three variants, the same probes,
+and the cycle model's r94 Timing score:
+
+| variant | `fetch_probe` (hardware 4) | `c_loop_probe` (target 263) | cycle-model Timing |
+| --- | ---: | ---: | ---: |
+| ares data buffer (current) | 2 | 291 | 1373/2020 |
+| NanoBoyAdvance timing-only unit | 5 | 328 | 1250/2020 |
+| + target-only data access, branch refill priced by the fetch | 5 | 261 | 819/2020 |
+
+The third variant finally lands the probes and costs 554 timing slots, so it
+cannot land alone. The probes and the suite move in opposite directions: the
+suite's slots are fitted to the aggregate credit heuristic, so a hardware-true
+fetch cost has to bring the data-access and branch accounting with it. That is
+the M3/M4 body of work, not a fetch change.
+
+References for that attempt: NanoBoyAdvance `HW/Bus/Timing.cc` (`Bus::Step`
+fills the buffer on every cycle, a hit costs one cycle, and 32-bit timings are
+`n16 + s16` and `2 * s16`), and GBAHawk's `MemoryMap.cpp` (one
+`cpu_Last_Bus_Value`, and the prefetcher re-enabled after each completed ROM
+access).
+
 ## Rejected experiments
 
 Do not retry these without new evidence.
@@ -148,6 +171,8 @@ Do not retry these without new evidence.
 | cartridge-crossing burst +3 | 1897 (+3 on 52 entries) |
 | uniform branch streaming in the slow slot | no change |
 | load-use interlock | 2000/2020 Timing, 69/90 Timer IRQ, 0/4 SIO |
+| NanoBoyAdvance timing-only prefetch | probe 2 -> 5, c_loop 291 -> 328, Timing 1373 -> 1250 |
+| the same, with target-only data access and branch refill | c_loop 261, Timing 819 |
 
 ## Non-goals
 
