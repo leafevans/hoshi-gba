@@ -1,22 +1,19 @@
 * text=auto
+# Normalize to LF so a Windows checkout matches CI.
 *.zig text eol=lf
 *.zon text eol=lf
 *.md text eol=lf
 *.c text eol=lf
-*.h text eol=lf
-*.ps1 text eol=lf
 *.s text eol=lf
 *.ld text eol=lf
+*.dart text eol=lf
+*.ps1 text eol=lf
+*.kts text eol=lf
+*.gradle text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
 *.gba binary
 LICENSE text eol=lf
 .gitignore text eol=lf
-*.yml text eol=lf
-*.yaml text eol=lf
-.clang-format text eol=lf
-.clang-tidy text eol=lf
-compile_flags.txt text eol=lf
-.editorconfig text eol=lf
 .gitattributes text eol=lf
-*.dart text eol=lf
-*.kts text eol=lf
-*.gradle text eol=lf
+.editorconfig text eol=lf
