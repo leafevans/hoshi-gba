@@ -196,12 +196,12 @@ pub const Bus = struct {
     /// the real timer receives: the code region's N-minus-S difference, or one
     /// cycle less than sequential when the cartridge prefetches it.
     /// The scheduler clock; components migrating to absolute deadlines read it.
-    pub fn clock(self: *const Bus) u64 {
+    pub inline fn clock(self: *const Bus) u64 {
         return self.scheduler.now;
     }
 
     /// Start the per-instruction cycle clock.
-    pub fn beginInstruction(self: *Bus) void {
+    pub inline fn beginInstruction(self: *Bus) void {
         self.ticked = 0;
     }
 
@@ -217,7 +217,7 @@ pub const Bus = struct {
     }
 
     /// Instruction cycles that have not been ticked yet.
-    pub fn unticked(self: *const Bus, cycles: u32) u32 {
+    pub inline fn unticked(self: *const Bus, cycles: u32) u32 {
         return cycles -| self.ticked;
     }
 

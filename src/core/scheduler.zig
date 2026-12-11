@@ -16,17 +16,17 @@ pub const Scheduler = struct {
     /// Absolute cycle count since power on.
     now: u64 = 0,
 
-    pub fn advance(self: *Scheduler, cycles: u32) void {
+    pub inline fn advance(self: *Scheduler, cycles: u32) void {
         self.now +%= cycles;
     }
 
     /// Absolute cycle of an event `delta` cycles from now.
-    pub fn at(self: *const Scheduler, delta: u32) u64 {
+    pub inline fn at(self: *const Scheduler, delta: u32) u64 {
         return self.now +| delta;
     }
 
     /// True when `deadline` has been reached.
-    pub fn reached(self: *const Scheduler, deadline: u64) bool {
+    pub inline fn reached(self: *const Scheduler, deadline: u64) bool {
         return self.now >= deadline;
     }
 };
