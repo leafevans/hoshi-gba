@@ -149,9 +149,12 @@ console-specific model, so they stay as known gaps rather than guessed passes.
 The count-up loop sums were measured with `--trace-store-r0` at the two suite
 instructions that store them (0x03000730 and 0x030007BC) and compared against the
 suite's own table: the model runs 1-16 loop turns long on the prescaler 64/256/1024
-configurations. Making the prescaler free-run instead of clearing it on enable
-regressed the section to 484/936, so the phase reset is right and the remaining
-gap is in loop instruction cost.
+configurations. Two phase hypotheses were measured and both regressed the
+section: a free-running prescaler left over from the previous test gives 484/936,
+and seeding the phase from the absolute cycle gives 434/936. Clearing the phase
+on enable (729/936) stays the best model, so the remaining gap is elsewhere:
+the error is concentrated near the first overflow after enable and shrinks to
+one turn on the longest runs.
 
 The r94 Timer count-up section reads its expected values from the mGBA suite
 source ([src/timers.c](https://github.com/mgba-emu/suite/blob/master/src/timers.c)).
