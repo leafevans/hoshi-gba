@@ -42,7 +42,9 @@ misses.
   its poll at transfer completion; normal-mode SIO timing passes 4/4.
 - A timed DMA charges two internal cycles per unit plus source and destination
   timing; CpuSet/CpuFastSet charge their block transfers; BIOS math services pay
-  an entry/exit cost on top of the modelled body.
+  an entry/exit cost on top of the modelled body. When multiple HBlank channels
+  are pending, a timed grant advances peripherals before the next source
+  read; consecutive HBlank grants share the terminal overhead.
 - Open bus follows the pipeline: unmapped reads repeat the second prefetched
   word, the BIOS window without an image repeats the service word, and the
   cartridge past the chip returns the Game Pak address pattern.

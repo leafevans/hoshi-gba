@@ -249,7 +249,12 @@ pub const Dma = struct {
                     bus.waitstates.seq(ch.internal_dst, wide);
                 // A transfer that touches RAM needs two more cycles to finish;
                 // a cartridge-only transfer does not.
-                const finish: u32 = if (ch.internal_src < 0x0800_0000 or ch.internal_dst < 0x0800_0000) 2 else 0;
+                // Consecutive HBlank requests hand the bus directly to the next channel.
+                const handoff = ch.startTiming() == 2 and for (self.channels[idx + 1 ..]) |next| {
+                    if (next.pending) break next.startTiming() == 2;
+                } else false;
+                const touches_ram = ch.internal_src < 0x0800_0000 or ch.internal_dst < 0x0800_0000;
+                const finish: u32 = if (touches_ram and !handoff) 2 else 0;
                 const correction = slotCorrection(bus, ch.internal_src, ch.internal_dst);
                 const base = first + (units - 1) * streaming + finish;
                 result.cycles += if (correction >= 0) base + @as(u32, @intCast(correction)) else base -| @as(u32, @intCast(-correction));
@@ -273,10 +278,38 @@ pub const Dma = struct {
             }
             // The next trigger reloads the count from the register.
             ch.count_latched = false;
+            // Advance peripherals through this transfer before another channel samples them.
+            if (allow_overlap and result.cycles != 0) break;
         }
         return result;
     }
 };
+
+test "simultaneous HBlank channels sample timers on successive bus grants" {
+    const std = @import("std");
+    const Bus = @import("bus.zig").Bus;
+    var bus: Bus = .{ .rom = &.{} };
+    bus.timers.writeControl(0, 0x0080);
+    for ([_]u2{ 1, 3 }, 0..) |channel, index| {
+        bus.dma.writeSad(channel, 0x0400_0100);
+        bus.dma.writeDad(channel, 0x0300_0000 + @as(u32, @intCast(index)) * 4);
+        bus.dma.writeCount(channel, 1);
+        bus.dma.writeControl(channel, 0xe700); // HBlank, word, fixed source, repeat, IRQ.
+    }
+    bus.dma.triggerTiming(2);
+    const first = try bus.dma.runPendingWithCpu(&bus);
+    try std.testing.expectEqual(irq_mod.dma(1), first.irq_mask);
+    try std.testing.expectEqual(@as(u32, 2), first.cycles);
+    try std.testing.expect(bus.dma.channels[3].pending);
+    try std.testing.expectEqual(@as(u32, 0x0080_0000), try bus.read(u32, 0x0300_0000));
+    try std.testing.expectEqual(@as(u32, 0), try bus.read(u32, 0x0300_0004));
+
+    _ = bus.timers.advance(first.cycles);
+    const last = try bus.dma.runPendingWithCpu(&bus);
+    try std.testing.expectEqual(irq_mod.dma(3), last.irq_mask);
+    try std.testing.expectEqual(@as(u32, 4), last.cycles);
+    try std.testing.expectEqual(@as(u32, 0x0080_0002), try bus.read(u32, 0x0300_0004));
+}
 
 test "a count written while enabled applies at the reload" {
     const std = @import("std");
