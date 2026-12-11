@@ -187,4 +187,7 @@ timing section stays at 4/4. The r94 score however rises from 1848 to 1864
 (1365/2020), and a one-cycle tail gives 1856, so the tail is not uniform: the
 timing cases expect it only for some start writes. The next step is to find the
 predicate (timer start register plus the instruction shape) instead of a
-constant tail.
+constant tail. A refined predicate (prefetch on, slow slot, ARM only)
+reproduces hardware's 7/4 probe reading and keeps SIO at 4/4 but still scores
+1852 against 1848, so the tail is not adopted; the r94 configurations that it
+helps and hurts balance out with the current prefetch accounting.
