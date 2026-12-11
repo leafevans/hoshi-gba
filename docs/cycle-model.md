@@ -31,7 +31,11 @@ drop-in prefetch model alone cannot reproduce its numbers.
    `timer_phase` shortcut, which only approximates the same thing.
 3. Convert single load/store handlers: tick the access waits before the data
    is read or written, so a timer read inside an instruction sees the cycles
-   that elapsed before it.
+   that elapsed before it. Do not tick a wait from inside `Bus.read`/`Bus.write`
+   while the handler still returns it: the ticked cycles are not subtracted from
+   the instruction body, so the wait is counted twice (measured: timing delta
+   total jumps from 1958 to 7946). The wait must be ticked by the handler and
+   omitted from the value it returns.
 4. Convert LDM/STM, then multiply/long-multiply, then block data transfers and
    the remaining multi-cycle instructions.
 5. Once every handler ticks, switch the default model to the cycle path and
