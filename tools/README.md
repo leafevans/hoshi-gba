@@ -7,7 +7,7 @@ Development helpers only. Nothing here ships in the Android app or runs as part 
 | --- | --- |
 | `dump_frame.zig` | Headless ROM runner: frame export, save dumps, test-suite console/numeric logs, and PC/timer/timing traces. Built by `zig build frame-dump`. |
 | `compat/run_baseline.py` | Verifies and replays the complete r94 regression baseline. |
-| `compat/timing-deltas.py` | Prints the measured-versus-expected timing differences from an r94 run's SRAM log. |
+| `compat/timing-deltas.py` | Prints the measured-versus-expected timing differences from an r94 run's SRAM log (`--score`, `--group`). |
 
 ## Compatibility probe
 

@@ -49,3 +49,31 @@ drop-in prefetch model alone cannot reproduce its numbers.
   and about 4 with it on;
 - the default r94 sections must stay at 2020/2020 while the rollout is behind
   the experimental switch.
+
+## Remaining clusters (experimental model, r94 Timing 1371/2020)
+
+`timing-deltas.py --group` on the current run ranks the failures by absolute
+delta:
+
+| cluster | entries | abs delta | typical delta |
+| --- | --- | --- | --- |
+| C (CpuSet/CpuFastSet window) | 8 | 406 | +66, +102 |
+| BIOS | 48 | 212 | -2, -6, -7 |
+| ldmia | 60 | 191 | -1, -3, -4 |
+| umlal | 40 | 144 | +4, +5 |
+| ldr | 54 | 134 | +1, +2 |
+| Trivial | 56 | 116 | +1, +2 |
+| umull | 36 | 104 | +3, +4 |
+| mul | 67 | 97 | -1, +1, +2 |
+| smlal | 40 | 96 | +1, +2 |
+| nop | 55 | 92 | -1, -2 |
+
+The multiply groups (umlal/umull/smull/smlal) are consistently positive: the
+internal cycles of the long multiply are overcounted. ldmia is consistently
+negative: the block transfer internal cycles are undercounted. The BIOS group
+is negative, which points at the halt/SWI service timing. The C cluster is the
+CpuSet window and is the largest single error.
+
+Next targets, in expected-value order: (1) subtract one internal cycle from the
+long multiply handlers, (2) add one cycle to LDM internal cycles, (3) revisit
+BIOS SWI timing with the `gba_bios` reference, (4) CpuSet start/end window.
