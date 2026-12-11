@@ -121,7 +121,7 @@ python -B tools/compat/run_screen_suite.py --profile hw-test --suite .zig-cache/
 
 | Profile | ROM manifest | Pass | Guest fail | Undetermined |
 | --- | --- | ---: | ---: | ---: |
-| [NanoBoyAdvance hw-test](https://codeberg.org/nba-emu/hw-test) | [18 ROMs](compat/screen-suite-roms.json) | 7 | 4 | 7 |
+| [NanoBoyAdvance hw-test](https://codeberg.org/nba-emu/hw-test) | [18 ROMs](compat/screen-suite-roms.json) | 8 | 3 | 7 |
 | [Hades-Tests](https://github.com/hades-emu/Hades-Tests) | [10 ROMs](compat/screen-suite-roms.json) | 1 | 9 | 0 |
 
 Superseded cases live in hw-test's `archive` directory and are not scored. A
@@ -135,8 +135,8 @@ the core does not implement.
   r94 DMA timing cases: one expects an immediate IWRAM transfer to occupy the
   bus, the other wants two more cycles on the same shape. The suite keeps the
   mGBA model and these stay known differences.
-- hw-test `timer/tick-before-reload` fails 0/2; the timer count-up section needs
-  whole-machine cycle alignment (see the timing model).
+- The timer count-up section still needs whole-machine cycle alignment, which
+  the hw-test timer cases do not cover.
 - The Alyosha `irq` cluster places NOP sleds at fixed distances from a timer
   overflow, so it needs cycle-accurate cartridge prefetch: eight of the fork's
   cases stay open for that reason, and patching the interrupt semantics alone
