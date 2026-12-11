@@ -200,3 +200,10 @@ the per-test ldmia diagnostics) overcorrects: the cluster moves from 182 to 238
 (+3 on 52 entries) and the delta total from 1841 to 1897. The crossing cases
 are not uniform; split them by the starting region and the remaining count
 before touching `burstWait` again.
+### Default-path equivalence (verified)
+
+With `use_fetch_unit` off the branch reproduces the main-branch suite results:
+r94 Timing 2020/2020 and SIO 4/4; alyosha 34 pass / 86 fail / 13 undetermined;
+png183 13 / 37 / 10; hw-test 7 pass / 4 fail / 7 undetermined (Codeberg pin,
+including the new `timer/tick-before-reload` at 0/2). The branch is therefore
+safe to keep as an experimental vehicle without changing default behaviour.
