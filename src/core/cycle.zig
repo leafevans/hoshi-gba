@@ -133,6 +133,21 @@ pub const Core = struct {
     fn charge(self: *Core, cycles: *u32, wait: u32) void {
         self.bus.tick(wait);
         cycles.* += wait;
+        self.runDma(cycles);
+    }
+
+    /// A transfer that became due during the charged cycles starts now: its
+    /// duration is CPU stall time, and the clock advances through it so timers
+    /// and the prefetch unit keep moving.
+    fn runDma(self: *Core, cycles: *u32) void {
+        const completion = self.bus.dma.runPendingWithCpu(self.bus) catch return;
+        if (completion.cycles == 0) {
+            self.bus.irq_flags |= completion.irq_mask;
+            return;
+        }
+        self.bus.irq_flags |= completion.irq_mask;
+        self.bus.tick(completion.cycles);
+        cycles.* += completion.cycles;
     }
 
     fn condition(self: *Core, cond: u4) bool {
@@ -391,11 +406,56 @@ pub const Core = struct {
                 self.regs[0] = result.value;
                 self.charge(cycles, result.cycles);
             },
+            0x04, 0x05 => { // IntrWait / VBlankIntrWait
+                self.bus.halt_request = true;
+                self.charge(cycles, 3);
+            },
+            0x0b => { // CpuSet
+                const control = self.regs[2];
+                const count: u32 = control & 0x1f_ffff;
+                const wide = control & 0x0400_0000 != 0;
+                const fill = control & 0x0100_0000 != 0;
+                const unit: u32 = if (wide) 4 else 2;
+                const transfer = count * unit;
+                var i: u32 = 0;
+                while (i < count) : (i += 1) {
+                    if (wide) {
+                        const value = if (fill) try self.bus.read(u32, self.regs[0]) else try self.bus.read(u32, self.regs[0] +% i * 4);
+                        try self.bus.write(u32, self.regs[1] +% i * 4, value);
+                    } else {
+                        const value = if (fill) try self.bus.read(u16, self.regs[0]) else try self.bus.read(u16, self.regs[0] +% i * 2);
+                        try self.bus.write(u16, self.regs[1] +% i * 2, value);
+                    }
+                }
+                self.charge(cycles, transfer + 16);
+            },
+            0x0c => { // CpuFastSet
+                const control = self.regs[2];
+                const count: u32 = control & 0x1f_ffff;
+                const fill = control & 0x0100_0000 != 0;
+                const words = (count + 7) & ~@as(u32, 7);
+                var i: u32 = 0;
+                while (i < words) : (i += 1) {
+                    const value = if (fill) try self.bus.read(u32, self.regs[0]) else try self.bus.read(u32, self.regs[0] +% i * 4);
+                    try self.bus.write(u32, self.regs[1] +% i * 4, value);
+                }
+                self.charge(cycles, (words * 4) + 16);
+            },
             0x0d => { // GetBiosChecksum
                 self.regs[0] = 0xbaae_187f;
                 self.regs[1] = 1;
                 self.regs[3] = 0x4000;
                 self.charge(cycles, 3);
+            },
+            0x11, 0x12 => { // LZ77UnComp
+                const cursor = try bios_mod.lz77(self.bus, self.regs[0], self.regs[1], comment == 0x12);
+                self.regs[0] = cursor.source;
+                self.regs[1] = cursor.dest;
+            },
+            0x14, 0x15 => { // RLUnComp
+                const cursor = try bios_mod.rle(self.bus, self.regs[0], self.regs[1], comment == 0x15);
+                self.regs[0] = cursor.source;
+                self.regs[1] = cursor.dest;
             },
             else => return error.UnsupportedInstruction,
         }
@@ -1101,4 +1161,18 @@ test "a timer sees the instruction's cycles in order" {
     const cycles = try core.step();
     const counter = try bus.read(u16, 0x0400_0100);
     try std.testing.expect(counter == cycles or counter + 1 == cycles);
+}
+
+test "CpuSet fills a halfword region" {
+    var rom = [_]u8{ 0, 0, 0, 0 };
+    var bus: Bus = .{ .rom = &rom };
+    var core = Core.init(&bus);
+    try bus.write(u16, 0x0200_0000, 0xbeef);
+    core.regs[0] = 0x0200_0000; // source of the fill value
+    core.regs[1] = 0x0200_0100; // destination
+    core.regs[2] = 0x0100_0004; // fill, 16-bit, four units
+    core.regs[14] = 0x0800_0100;
+    var cycles: u32 = 0;
+    try core.biosCall(0x0b, &cycles);
+    try std.testing.expectEqual(@as(u16, 0xbeef), try bus.read(u16, 0x0200_0104));
 }
