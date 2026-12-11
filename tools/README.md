@@ -131,6 +131,13 @@ sampled at instruction boundaries, which reproduces 92/112/120 cycles exactly,
 while interrupts that carry a timer or serial timestamp keep their cycle-exact
 entries so the mGBA suite stays green.
 
+The alyosha `irq` cluster needs cycle-accurate cartridge prefetch: its
+`halt_pc`, `IE`, and `IF` cases place `mov r0,r0` sleds at fixed distances
+from a timer overflow and compare the observed counter or flag. The current
+model passes 34 of the fork's cases; those eight remain open until the fetch
+timing matches, because patching the interrupt semantics alone moved none of
+them.
+
 The eight `LDM` cases in the gba-tests forks exercise the ARM7TDMI user-bank
 erratum, whose timing depends on the console: the suite's own readme says the
 author verified them on a Game Boy Player only. Five pass with the emulator's
