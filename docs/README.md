@@ -17,8 +17,9 @@ The default model matches the main branch across every suite (r94, alyosha
 
 - [`cycle-core-architecture.md`](cycle-core-architecture.md) - target scheduler/
   CPU/bus architecture and the M1-M6 migration order.
-- [`cycle-model.md`](cycle-model.md) - per-cluster diagnostics, probes and every
-  experiment that was tried and rejected, with measured numbers.
+- [`cycle-model-log.md`](cycle-model-log.md) - the measurement log: per-cluster
+  diagnostics, probes, and every experiment that was tried and rejected, with
+  numbers.
 
 ## Probes
 
