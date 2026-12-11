@@ -34,7 +34,41 @@ Modes, in the order the tool dispatches them:
 - `--trace-sio`: compare serial completion with the boundary that observes it;
   report the ARM Halt return, IRQ vector, and TM0 stop when observed.
 
-## Suite baseline
+
+## Cycle-core branch (cycle-accurate timing work in progress)
+
+The `cycle-core` branch carries the attempt to make instruction timing
+cycle-accurate, which the prefetcher (alyosha) and DMA/IRQ interaction clusters
+need. It is behind `Bus.use_fetch_unit` and off by default; with the switch off
+the branch matches the main branch timings exactly (r94 Timing 2020/2020).
+
+What exists on the branch:
+
+- `src/core/fetch.zig`: a port of ares' `cpu/prefetch.cpp` prefetch state
+  machine (`stopped`, `ahead`, `load`, `addr`, `wait`, eight halfword slots)
+  with the sequential refill, full/boundary pause and blocking reads.
+- Cartridge burst modelling: only the first access after another bus access or
+  a branch pays non-sequential timing; a stream continues sequentially.
+- `tests/fixtures/probes/fetch_probe.s`: a probe that measures the mGBA harness
+  START/END window with the prefetcher off and on and publishes both readings as
+  Mode 3 pixels.
+- `tools/compat/timing-deltas.py`: prints the measured-versus-expected timing
+  differences from an r94 run's SRAM log, so the model can be calibrated entry
+  by entry.
+
+Current measurements with the switch on: r94 Timing 1353/2020 with 667 failing
+entries, deltas concentrated at plus or minus 1-5 cycles; the alyosha prefetcher
+cluster is still 18 failing / 1 passing, and the probe reads 7 cycles with the
+prefetcher off and 0 with it on (hardware's equivalent window is roughly 7 and
+4). The remaining gap is the cost of a prefetch hit when the buffer is empty:
+ares pays one prefetch step plus a blocking wait, and the emulator still returns
+too few cycles there. Calibration proceeds against the expected tables in the
+mGBA suite sources (`src/timing.c`, `src/dma.c`, `src/misc-edge.c`).
+
+The next concrete step is to make `FetchUnit.read` charge ares' prefetch step
+plus the blocking wait exactly, re-check the probe against 7/4, then drive
+`timing-deltas.py` to zero before flipping the switch. DMA and interrupt
+interaction timing follows with the same workflow.
 
 Use Python 3.8+ and Zig 0.17.1. Download the official archive below and
 extract the ROM locally; the ROM and BIOS are not vendored. From the repository
