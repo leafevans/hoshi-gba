@@ -152,7 +152,9 @@ text; no OCR model or font copy is involved. Fetch a checkout, check out the
 pinned commit from the manifest, and run:
 
 ```powershell
-git clone https://github.com/nba-emu/hw-test.git .zig-cache/hwt
+# The canonical upstream is https://codeberg.org/nba-emu/hw-test (the GitHub
+# repository is a mirror); the manifest pins the commit either way.
+git clone https://codeberg.org/nba-emu/hw-test.git .zig-cache/hwt
 python -B tools/compat/run_screen_suite.py --profile hw-test --suite .zig-cache/hwt --core zig-out/bin/hoshi_dump_frame.exe --out .zig-cache/hwtest-check --revision $(git rev-parse HEAD)
 ```
 
