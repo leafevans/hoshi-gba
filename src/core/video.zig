@@ -21,6 +21,7 @@ pub const cycles_per_line = 1232;
 /// Drawing lasts 1008 cycles (240 pixels plus the PPU's pipeline delay), then
 /// HBlank holds the remaining 224 cycles of the 1232-cycle line.
 pub const hblank_start = 1008;
+const hblank_dma_cycle = hblank_start + 2;
 const bg_enable_latch_cycle = 40;
 const pixel_output_start_cycle = 46;
 const cycles_per_pixel = 4;
@@ -53,15 +54,17 @@ pub const Video = struct {
             self.window_y_initialized = true;
         }
         while (remaining != 0) {
+            const line = self.cycle / cycles_per_line;
             const line_cycle = self.cycle % cycles_per_line;
             const boundary: u32 = if (line_cycle < bg_enable_latch_cycle)
                 bg_enable_latch_cycle
             else if (line_cycle < hblank_start)
                 hblank_start
+            else if (line_cycle < hblank_dma_cycle and line < screen_height)
+                hblank_dma_cycle
             else
                 cycles_per_line;
             const elapsed = @min(remaining, boundary - line_cycle);
-            const line = self.cycle / cycles_per_line;
             if (line < screen_height and line_cycle >= bg_enable_latch_cycle and line_cycle < hblank_start) {
                 self.advanceText(bus, line, line_cycle, line_cycle + elapsed);
             }
@@ -75,12 +78,13 @@ pub const Video = struct {
                 bus.setDisplayStatus(1, true);
                 if (line < screen_height) {
                     self.renderLine(bus, line);
-                    bus.dma.triggerTiming(2);
                 }
                 if (line + 1 < screen_height or line == lines_per_frame - 1) {
                     self.obj_scanline = bus.oam;
                     self.obj_scanline_valid = true;
                 }
+            } else if (boundary == hblank_dma_cycle) {
+                bus.dma.triggerTiming(2);
             } else {
                 if (self.cycle == cycles_per_frame) {
                     self.cycle = 0;
@@ -516,12 +520,15 @@ test "HBlank DMA runs once per visible line and reloads its destination" {
     var video: Video = .{ .cycle = 158 * cycles_per_line + hblank_start - 1 };
     bus.vcount = 158;
     _ = video.advance(&bus, 1);
-    _ = try bus.dma.runPending(&bus);
-    try std.testing.expectEqual(@as(u16, 0x1111), try bus.read(u16, 0x0300_0000));
+    try std.testing.expect(bus.dispstat & 2 != 0);
+    try std.testing.expect(!bus.dma.channels[3].pending);
+    _ = video.advance(&bus, hblank_dma_cycle - hblank_start - 1);
+    try std.testing.expect(!bus.dma.channels[3].pending);
     _ = video.advance(&bus, 1);
+    try std.testing.expect(bus.dma.channels[3].pending);
     _ = try bus.dma.runPending(&bus);
     try std.testing.expectEqual(@as(u16, 0x1111), try bus.read(u16, 0x0300_0000));
-    _ = video.advance(&bus, cycles_per_line - 1);
+    _ = video.advance(&bus, cycles_per_line);
     _ = try bus.dma.runPending(&bus);
     try std.testing.expectEqual(@as(u32, 0x2222), try bus.read(u32, 0x0300_0000));
     _ = video.advance(&bus, cycles_per_line);

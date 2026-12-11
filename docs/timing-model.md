@@ -50,7 +50,10 @@ misses.
   cartridge past the chip returns the Game Pak address pattern.
 - The display latches per scanline: vertical window comparators change state
   only when `VCOUNT` matches, sprites use the attributes sampled at the
-  previous HBlank, and background enables are sampled at cycle 40.
+  previous HBlank, and background enables are sampled at cycle 40. The
+  current model sets HBlank status and raises its enabled IRQ at cycle 1008,
+  then requests HBlank DMA at cycle 1010 on visible lines only. The emulator
+  still services the request at an instruction boundary.
 - In text modes, the drawing clock advances background samples, palette reads,
   and priority selection before HBlank. The next map entry is read before its
   tile data. Windows, sprites, and final layer composition still run at HBlank.
