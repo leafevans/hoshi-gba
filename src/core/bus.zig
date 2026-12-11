@@ -11,6 +11,7 @@ const timers_mod = @import("timers.zig");
 const sio_mod = @import("sio.zig");
 const sound_mod = @import("sound.zig");
 const save_mod = @import("save.zig");
+const scheduler_mod = @import("scheduler.zig");
 const waitstates_mod = @import("waitstates.zig");
 const fetch_mod = @import("fetch.zig");
 
@@ -126,7 +127,11 @@ pub const Bus = struct {
     /// cycle is charged before the write and the rest after it.
     timer_write_charge: u32 = 0,
     /// Absolute emulator cycle at the start of the current instruction.
+    /// Absolute cycle at the start of the current instruction. `scheduler` is
+    /// the single clock the components are migrating onto (M1b); until every
+    /// component reads it, the emulator keeps the two in sync.
     now: u64 = 0,
+    scheduler: scheduler_mod.Scheduler = .{},
     /// Cycles of the current instruction that already reached the timer clock
     /// and the prefetch burst.
     ticked: u32 = 0,
@@ -190,6 +195,11 @@ pub const Bus = struct {
     /// pipeline. The timer counts that refill, so give it the same head start
     /// the real timer receives: the code region's N-minus-S difference, or one
     /// cycle less than sequential when the cartridge prefetches it.
+    /// The scheduler clock; components migrating to absolute deadlines read it.
+    pub fn clock(self: *const Bus) u64 {
+        return self.scheduler.now;
+    }
+
     /// Start the per-instruction cycle clock.
     pub fn beginInstruction(self: *Bus) void {
         self.ticked = 0;

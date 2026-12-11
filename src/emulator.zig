@@ -74,6 +74,7 @@ pub const Emulator = struct {
         while (true) {
             if (self.hook) |hook| hook(self);
             self.bus.now = self.total_cycles;
+            self.bus.scheduler.now = self.total_cycles;
             const old_line = self.bus.vcount;
             const enabled_before = self.bus.timers.enabledMask();
             const pc = self.cpu.regs[15];
