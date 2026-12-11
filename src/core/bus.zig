@@ -432,6 +432,7 @@ pub const Bus = struct {
                     self.waitstates.adjust(@truncate(value));
                     self.prefetch.enabled = self.waitstates.prefetch;
                     self.prefetch.reset();
+                    if (self.fetch_unit.wait == 1) self.fetch_unit.step(1, self);
                     self.fetch_unit = .{};
                     return;
                 },

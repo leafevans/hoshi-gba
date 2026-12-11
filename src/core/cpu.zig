@@ -465,6 +465,7 @@ pub const Cpu = struct {
                 const blocked = unit.read(bus);
                 return if (wide) blocked + unit.read(bus) else blocked;
             }
+            if (unit.wait == 1) unit.step(1, bus);
             const size: u32 = if (wide) 4 else 2;
             const next = (pc +% size) & ~@as(u32, 1);
             unit.sync(pc, size, bus.waitstates.seq(next, false));
