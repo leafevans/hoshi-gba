@@ -23,3 +23,10 @@ dev_dependencies:
 flutter:
   assets:
     - assets/mode0_obj.gba
+
+# shadcn_ui 0.57.0 does not know TargetPlatform.ohos, which the HarmonyOS
+# Flutter fork adds. The vendored copy in third_party/shadcn_ui carries the two
+# switch cases it needs; see third_party/shadcn_ui/PATCHES.md.
+dependency_overrides:
+  shadcn_ui:
+    path: third_party/shadcn_ui

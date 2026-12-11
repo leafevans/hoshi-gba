@@ -9,8 +9,10 @@ analyzer:
     strict-inference: true
     strict-raw-types: true
   exclude:
+    - third_party/**
     - build/**
     - android/**
+    - third_party/**
 
 linter:
   rules:

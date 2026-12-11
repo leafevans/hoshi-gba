@@ -520,10 +520,9 @@ packages:
   shadcn_ui:
     dependency: "direct main"
     description:
-      name: shadcn_ui
-      sha256: cf53820ffdc41313ab4e6107e798aa29c2b001d6c738bcafea5fcabe26c2a49d
-      url: "https://pub.dev"
-    source: hosted
+      path: "third_party/shadcn_ui"
+      relative: true
+    source: path
     version: "0.57.0"
   sky_engine:
     dependency: transitive
