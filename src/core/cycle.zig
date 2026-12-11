@@ -41,6 +41,10 @@ pub const Core = struct {
     svc_sp: u32 = 0x0300_7fe0,
     svc_lr: u32 = 0,
     svc_spsr: u32 = 0,
+    /// The user/system stack and link registers, saved when an exception
+    /// switches away from them.
+    user_sp: u32 = 0x0300_7f00,
+    user_lr: u32 = 0,
     /// Pending interrupt sample, so the entry is not taken twice.
     irq_pending_entry: bool = false,
     bus: *Bus,
@@ -293,7 +297,15 @@ pub const Core = struct {
             else => return error.UnsupportedInstruction,
         }
         if (set_flags) self.setFlags(result, carry, overflow);
-        if (op != 0x8 and op != 0x9 and op != 0xa and op != 0xb) self.regs[rd] = result;
+        if (op != 0x8 and op != 0x9 and op != 0xa and op != 0xb) {
+            if (rd == 15) {
+                self.regs[15] = result;
+                self.sequential_fetch = false;
+                if (set_flags) self.returnFromException();
+            } else {
+                self.regs[rd] = result;
+            }
+        }
     }
 
     fn singleTransfer(self: *Core, word: u32, cycles: *u32) Error!void {
@@ -362,7 +374,10 @@ pub const Core = struct {
     fn enterException(self: *Core, vector: u32, return_address: u32, target_mode: u5, cycles: *u32) void {
         const saved = self.cpsr;
         const from = saved & 0x1f;
-        if (from == 0x12) {
+        if (from == 0x1f or from == 0x10) {
+            self.user_sp = self.regs[13];
+            self.user_lr = self.regs[14];
+        } else if (from == 0x12) {
             self.irq_sp = self.regs[13];
             self.irq_lr = self.regs[14];
             self.irq_spsr = self.spsr;
@@ -383,6 +398,37 @@ pub const Core = struct {
         self.sequential_fetch = false;
         self.setThumb(false);
         self.charge(cycles, 3);
+    }
+
+    /// Return from an exception: the saved status restores the mode and flags,
+    /// and the target mode's banked registers come back.
+    fn returnFromException(self: *Core) void {
+        const saved = self.spsr;
+        const mode = saved & 0x1f;
+        const current = self.cpsr & 0x1f;
+        if (current == 0x12) {
+            self.irq_sp = self.regs[13];
+            self.irq_lr = self.regs[14];
+            self.irq_spsr = self.spsr;
+        } else if (current == 0x13) {
+            self.svc_sp = self.regs[13];
+            self.svc_lr = self.regs[14];
+            self.svc_spsr = self.spsr;
+        }
+        self.cpsr = saved;
+        self.sequential_fetch = false;
+        if (mode == 0x1f or mode == 0x10) {
+            self.regs[13] = self.user_sp;
+            self.regs[14] = self.user_lr;
+        } else if (mode == 0x12) {
+            self.regs[13] = self.irq_sp;
+            self.regs[14] = self.irq_lr;
+            self.spsr = self.irq_spsr;
+        } else if (mode == 0x13) {
+            self.regs[13] = self.svc_sp;
+            self.regs[14] = self.svc_lr;
+            self.spsr = self.svc_spsr;
+        }
     }
 
     fn setThumb(self: *Core, thumb: bool) void {
@@ -974,4 +1020,26 @@ test "a supervisor call vectors to 0x08" {
     try std.testing.expectEqual(@as(u32, 0x0800_0004), core.regs[14]);
     // The fetch and the internal cycle plus the entry.
     try std.testing.expect(cycles >= 4);
+}
+
+test "movs pc, lr returns from an interrupt" {
+    // movs pc, lr at the interrupt vector slot.
+    var rom = [_]u8{ 0x0e, 0xf0, 0xb0, 0xe1 }; // movs pc, lr
+    var bus: Bus = .{ .rom = &rom };
+    var core = Core.init(&bus);
+    core.regs[15] = 0x0800_0100;
+    core.regs[13] = 0x0300_7000;
+    core.cpsr = 0x1f;
+    bus.ime = 1;
+    bus.ie = 0x1;
+    bus.irq_flags = 0x1;
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 0x12), core.cpsr & 0x1f);
+    try std.testing.expectEqual(@as(u32, 0x0300_7000), core.user_sp);
+    // Return through the vector slot (the fetch ignores the address).
+    core.regs[15] = 0x0800_0000;
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 0x1f), core.cpsr & 0x1f);
+    try std.testing.expectEqual(@as(u32, 0x0300_7000), core.regs[13]);
+    try std.testing.expectEqual(@as(u32, 0x0800_0104), core.regs[15]);
 }
