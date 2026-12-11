@@ -178,3 +178,13 @@ two cycles short on the very first fetch after the WAITCNT write. That deficit
 lines up with the short BIOS/ldr deltas and with the C loop reading, and it is
 the narrowest target for the next iteration: make that single fetch pay the
 non-sequential cost while the unit is empty.
+### Timer start tail experiment
+
+Counting a short tail of the enabling store instruction for a freshly enabled
+timer confirms the probe diagnosis: in the slow wait-state slot a two-cycle
+tail makes the probe read exactly 7/4 (off/on) against hardware, and the SIO
+timing section stays at 4/4. The r94 score however rises from 1848 to 1864
+(1365/2020), and a one-cycle tail gives 1856, so the tail is not uniform: the
+timing cases expect it only for some start writes. The next step is to find the
+predicate (timer start register plus the instruction shape) instead of a
+constant tail.
