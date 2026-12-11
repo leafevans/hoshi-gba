@@ -162,8 +162,13 @@ every prescaler, and a unit test pins the first tick at `prescaler` cycles and
 the overflow at `prescaler x period`. Comparing the suite's stored loop sums
 against its expected table gives the loop cost instead: the model runs the
 measured body about 0.1-0.4 cycles per turn faster than the hardware table
-(7.9-8.0 vs 8.1-8.4 cycles per turn), so the residual belongs to instruction
-timing inside the loop, not to the timer.
+(7.9-8.0 vs 8.1-8.4 cycles per turn).
+
+Standing the loop body up on its own in IWRAM gives exactly the documented
+one/three/one/three cycle sequence, eight cycles per turn, so the instructions
+themselves are not short. The real loop is interrupted: the handler runs inside
+the measured window and the turns are counted around it, so the residual is
+interrupt-entry accounting rather than timer or fetch cost.
 
 The r94 Timer count-up section reads its expected values from the mGBA suite
 source ([src/timers.c](https://github.com/mgba-emu/suite/blob/master/src/timers.c)).
