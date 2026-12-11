@@ -39,8 +39,16 @@ legacy model against 291 with the cycle model).
 - `tools/compat/run_baseline.py`, `run_jsmolka.py`, `run_screen_suite.py` run the
   external suites.
 
-## Next step
+## Migration status
 
-M1b of the architecture plan: give `Bus` the global `Scheduler` clock and make
-timers, DMA and the prefetch burst observe absolute deadlines. Then M2: emit
-fetch cycles one by one and bring `c_loop_probe` back to 263.
+- M1a done: `Scheduler` exists with absolute deadlines.
+- M1b step 1 done: every timer advance reads `Bus.clock()` instead of
+  `bus.now`.
+- M1b step 2 (DMA absolute deadlines) deferred on purpose: `timer_phase` still
+  carries the DMA immediate-start visibility (+2 cycles) that hw-test
+  `dma/latch` and `dma/start-delay` depend on, and the fetch phase. Replacing
+  it before the per-cycle fetch conversion (M2) is pure regression risk with no
+  metric gain; it goes away with the handler conversion instead.
+- Next actionable: M2, emit fetch cycles one by one and bring `c_loop_probe`
+  from 291 back to 263. The C loop cluster (410) and the BIOS cluster (212) are
+  the two targets that follow.
