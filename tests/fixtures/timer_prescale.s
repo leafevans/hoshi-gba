@@ -36,8 +36,8 @@ case_loop:
     strh r0, [r8, #2]
     mov r0, #8
     strh r0, [r9, #2]
-    and r2, r11, #7
-    mov r2, r2, lsl #3
+    and r2, r11, #15
+    add r2, r2, #16
 // Odd polling stride sweeps all low-six-bit clock phases.
 1:  ldrh r4, [r8, #4]
     and r0, r4, #63
@@ -59,10 +59,10 @@ case_loop:
     strb r5, [r10], #1
     strb r6, [r10], #1
     add r11, r11, #1
-    cmp r11, #8
+    cmp r11, #16
     ldreq r3, =0xffff
     ldreq r7, =0x00c1fffe // /64, two ticks until wrap
-    cmp r11, #16
+    cmp r11, #32
     blo case_loop
     mov r0, #0
     strh r0, [r8, #2]

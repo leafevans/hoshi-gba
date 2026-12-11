@@ -62,10 +62,11 @@ Expected SHA-256: `54a656780caf8e684fbf8b899cfcc5baa7bbcc0f5c5a788a67a1097bdd217
 ```powershell
 zig cc -target arm-freestanding-eabi -mcpu=arm7tdmi -x assembler-with-cpp -c tests/fixtures/timing_probe.s -o .zig-cache/timing_probe.o
 zig objcopy -O binary -j .text .zig-cache/timing_probe.o tests/fixtures/timing_probe.gba
-.\tools\compare_frames.ps1 -MgbaDll .zig-cache/mgba/mgba_libretro.dll -Rom tests/fixtures/timing_probe.gba -Keys 0,0 -SampleFrames 2
+zig build frame-dump
+./zig-out/bin/hoshi_dump_frame.exe tests/fixtures/timing_probe.gba .zig-cache/timing_probe.rgb555 0 0
 ```
 
-Expected ROM SHA-256: `07ff1bd878ac7a1b863c5e24afa46123cb347ff8185860c9caf76c4b7c61462b`. To reproduce the controls, build with `-DDMA_WORDS=16` or `-DDMA_WORDS=64` and `-DDMA_ENABLED=0` or `-DDMA_ENABLED=1`, using distinct output paths. For each emulator, subtract the second pixel of the disabled run from the second pixel of the enabled run at the same length. The full-frame comparison still reports differences from surrounding instruction timing; see the [timing model](<../../docs/timing-model.md>) for the measured values.
+Expected ROM SHA-256: `07ff1bd878ac7a1b863c5e24afa46123cb347ff8185860c9caf76c4b7c61462b`. To reproduce the controls, build with `-DDMA_WORDS=16` or `-DDMA_WORDS=64` and `-DDMA_ENABLED=0` or `-DDMA_ENABLED=1`, using distinct output paths. For each emulator, subtract the second pixel of the disabled run from the second pixel of the enabled run at the same length. The raw RGB555 frame stores both measurements in its first four bytes; see the [timing model](<../../docs/timing-model.md>) for the measured values.
 
 ## Text BG re-enable probe
 
@@ -98,7 +99,6 @@ observation, not a hardware result.
 
 The HoshiGBA instruction trace places the reopen stores at scanline cycles 50, 51, 52, 53, 54, 55, 56, 57, 58, 59 with no intervening disabled scanline, and 50, 51, 53, 54, 55, 56, 57, 58 with one. These are instruction-start timestamps, not MMIO bus phases. The two histories cover overlapping phases; the current renderer shows the same two-pixel prefix in both.
 
-## Timer prescaler start probe
 ## HBlank DMA handoff probes
 
 Both probes are self-contained ARM7TDMI ROMs. Build and run from the repository
@@ -130,12 +130,13 @@ low halves modulo 65536 to measure the interval between the two reads;
 byte 64 must be 0x5A. This measures relative sample times, not the duration
 of either transfer in isolation. Both ROMs have zero-filled logo fields.
 
+## Timer prescaler start probe
 
-[timer_prescale.s](<timer_prescale.s>) starts TM0 at eight TM1 phases (0, 8,
-..., 56 modulo 64). It runs /1 first (reload `0xFFC0`), then /64 (reload
-`0xFFFE`). Each three-byte SRAM record contains the low byte of TM1 before
-enabling TM0, then the elapsed cycles when polling observes the first
-increment and the overflow flag. Byte 48 is `0x5A` on completion. These
+[timer_prescale.s](<timer_prescale.s>) starts TM0 at sixteen adjacent TM1
+phases (16 through 31 modulo 64). It runs /1 first (reload `0xFFC0`), then
+/64 (reload `0xFFFE`). Each three-byte SRAM record contains the low byte of
+TM1 before enabling TM0, then the elapsed cycles when polling observes the
+first increment and the overflow flag. Byte 96 is `0x5A` on completion. These
 measurements include polling and timer-read overhead.
 
 ```powershell
@@ -144,6 +145,6 @@ zig objcopy -O binary -j .text .zig-cache/timer-prescale.elf .zig-cache/timer-pr
 ./zig-out/bin/hoshi_dump_frame.exe --sram .zig-cache/timer-prescale.gba .zig-cache/timer-prescale.sav 0 0 0
 ```
 
-The ROM has a zero-filled logo. SHA-256: `8a527345c8c25a8519f53110f2141bd0b5582902f2589c1205049f008c9d74e2`.
+The ROM has a zero-filled logo. SHA-256: `db303950c30bad8d49b2ef29a2b4141f8ae5c1ce685c7942a0dae2191074e2d1`.
 HoshiGBA observes the first increment and overflow after 21 and 78 cycles
 for /1, and 84 and 148 cycles for /64, at every sampled phase.
