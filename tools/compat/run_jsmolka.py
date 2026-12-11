@@ -55,7 +55,9 @@ def classify(pixels, font):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--suite", type=Path, required=True)
-    parser.add_argument("--profile", choices=("jsmolka", "alyosha", "png183"), default="jsmolka")
+    parser.add_argument(
+        "--profile", choices=("jsmolka", "alyosha", "png183"), default="jsmolka"
+    )
     parser.add_argument("--core", type=Path, required=True)
     parser.add_argument(
         "--out", type=Path, required=True, help="new artifact directory"

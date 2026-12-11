@@ -8,7 +8,9 @@ import re
 import sys
 from pathlib import Path
 
-LINE = re.compile(r"^(?P<mode>ARM|Thumb)/(?P<label>[^:]+): Got\s+(?P<got>-?\d+) vs\s+(?P<want>-?\d+): FAIL$")
+LINE = re.compile(
+    r"^(?P<mode>ARM|Thumb)/(?P<label>[^:]+): Got\s+(?P<got>-?\d+) vs\s+(?P<want>-?\d+): FAIL$"
+)
 
 
 def read_log(path):
@@ -21,7 +23,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("sav", type=Path, help="SRAM image dumped by --sram-debug")
     parser.add_argument("--limit", type=int, default=12, help="example lines to show")
-    parser.add_argument("--score", action="store_true", help="print the absolute delta total")
+    parser.add_argument(
+        "--score", action="store_true", help="print the absolute delta total"
+    )
     parser.add_argument("--group", action="store_true", help="aggregate by test name")
     args = parser.parse_args()
 
@@ -32,7 +36,7 @@ def main():
     failures = 0
     for line in read_log(args.sav):
         if line.startswith("Timing test: "):
-            test = line[len("Timing test: "):]
+            test = line[len("Timing test: ") :]
             continue
         match = LINE.match(line)
         if not match:
@@ -54,7 +58,10 @@ def main():
         print(f"failing entries: {failures}")
         ranked = sorted(groups.items(), key=lambda item: -item[1][1])[:15]
         for name, (count, total, hist) in ranked:
-            top = ", ".join(f"{d:+d}x{c}" for d, c in sorted(hist.items(), key=lambda item: -item[1])[:3])
+            top = ", ".join(
+                f"{d:+d}x{c}"
+                for d, c in sorted(hist.items(), key=lambda item: -item[1])[:3]
+            )
             print(f"  {name}: entries={count} abs={total} ({top})")
         return 0
 
