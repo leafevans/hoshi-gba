@@ -303,6 +303,8 @@ pub const Cpu = struct {
     const halt_exit_cycles: u32 = 32;
     /// Halt entered from a BIOS service and woken by an already pending source.
     const halt_immediate_cycles: u32 = 45;
+    /// Cycles the service still needs after a timer overflow wakes the CPU.
+    const halt_timer_resume_cycles: u32 = 40;
     const bios_entry_cycles: u32 = 17;
     const bios_entry_cycles_unmasked: u32 = 16;
     // Six stack reads plus LDM setup/internal cycles, then a PC refill.
@@ -1503,6 +1505,14 @@ pub const Cpu = struct {
         // The halt loop leaves as soon as an enabled source is pending; the BIOS
         // frame costs more than an ordinary service epilogue (hw-test haltcnt).
         if (bus.ie & bus.irq_flags != 0) return cycles + halt_immediate_cycles;
+        // No source is pending yet: wait for the earliest enabled timer.
+        if (bus.nextTimerDeadline()) |at| {
+            // The wait already spans the service cycles charged so far; the CPU
+            // resumes when the request becomes deliverable plus the handler-free
+            // wake path.
+            const wait: u32 = @intCast(at -| bus.now);
+            return wait + halt_timer_resume_cycles;
+        }
         return cycles;
     }
 

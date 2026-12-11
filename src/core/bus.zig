@@ -120,11 +120,24 @@ pub const Bus = struct {
     timer_irq_at: [4]u64 = @splat(0),
     /// True while a high-level BIOS service runs, which gates the halt registers.
     in_bios_service: bool = false,
+    /// True while a DMA channel transfers; its writes reach the halt registers too.
+    in_dma: bool = false,
     /// A BIOS-service write asked the CPU to halt.
     halt_request: bool = false,
     /// An IME write unmasked a pending request; the CPU samples it at the next
     /// instruction boundaries, which hw-test's irq-delay case measures.
     ime_unmasked: bool = false,
+
+    /// Earliest cycle at which an enabled timer request becomes deliverable.
+    pub fn nextTimerDeadline(self: *const Bus) ?u64 {
+        var best: ?u64 = null;
+        for (self.timer_irq_at, 0..) |at, index| {
+            if (at == 0) continue;
+            if (self.ie & (@as(u16, 1) << @as(u4, @intCast(3 + index))) == 0) continue;
+            best = if (best) |current| @min(current, at) else at;
+        }
+        return best;
+    }
 
     pub fn advanceTimers(self: *Bus, start: u64, cycles: u32, skip: u4) void {
         self.irq_flags |= self.timers.advanceTimed(cycles, skip, start + timer_repeat_irq_cycles, &self.timer_irq_at);
@@ -420,7 +433,7 @@ pub const Bus = struct {
                     return;
                 },
                 0x0400_0300, 0x0400_0301 => {
-                    if (self.in_bios_service) {
+                    if (self.in_bios_service or self.in_dma) {
                         // A service that writes zero to HALTCNT asks for a halt;
                         // bit 7 would request stop instead.
                         const halt_cnt: ?u8 = switch (T) {
@@ -853,6 +866,15 @@ test "the post boot flag reads as set and cannot be cleared" {
     try std.testing.expectEqual(@as(u16, 1), try bus.read(u16, 0x0400_0300));
     try bus.write(u16, 0x0400_0300, 0);
     try std.testing.expectEqual(@as(u16, 1), try bus.read(u16, 0x0400_0300));
+}
+
+test "the next timer deadline follows the enabled request" {
+    var bus: Bus = .{ .rom = &.{}, .ie = (1 << 3) | (1 << 4) };
+    bus.timer_irq_at[0] = 500;
+    bus.timer_irq_at[1] = 300;
+    try std.testing.expectEqual(@as(?u64, 300), bus.nextTimerDeadline());
+    bus.ie = 0;
+    try std.testing.expectEqual(@as(?u64, null), bus.nextTimerDeadline());
 }
 
 test "an IME write remembers a pending unmasked request" {
