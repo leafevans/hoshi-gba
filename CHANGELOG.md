@@ -72,5 +72,7 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 ### Fixed
 
 - Thumb BLX and coprocessor encodings raise the ARM7TDMI undefined-instruction exception (vector 0x04) instead of stopping the host, so a guest that executes one no longer aborts the emulator. The two gba-tests ROMs that used to abort now run to completion.
+- The remaining invalid ARM encodings (a malformed BX, MRS/MSR misuse, multiply with PC destinations, the ARMv5TE doubleword store) also vector through the undefined exception rather than a host error.
+- Swap with R15 as the source and a long multiply with equal destination registers execute the way the reference emulators do instead of aborting the host.
 
 There have been no releases yet.

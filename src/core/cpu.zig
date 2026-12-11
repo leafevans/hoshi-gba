@@ -753,7 +753,7 @@ pub const Cpu = struct {
     }
 
     fn armBx(self: *Cpu, bus: *Bus, word: u32) Error!u32 {
-        if (word & 0x0fff_fff0 != 0x012f_ff10) return error.UnsupportedInstruction;
+        if (word & 0x0fff_fff0 != 0x012f_ff10) return self.raiseUndefined();
         const rm: u4 = @truncate(word);
         const dest = self.armReg(rm, 8);
         const thumb = dest & 1 != 0;
@@ -771,9 +771,9 @@ pub const Cpu = struct {
     }
 
     fn armMrs(self: *Cpu, _: *Bus, word: u32) Error!u32 {
-        if (word & 0x0fbf_0fff != 0x010f_0000) return error.UnsupportedInstruction;
+        if (word & 0x0fbf_0fff != 0x010f_0000) return self.raiseUndefined();
         const rd: u4 = @truncate(word >> 12);
-        if (rd == 15) return error.UnsupportedInstruction;
+        if (rd == 15) return self.raiseUndefined();
         const use_spsr = word & (1 << 22) != 0;
         self.regs[rd] = if (use_spsr) self.spsr else self.cpsr;
         self.regs[15] +%= 4;
@@ -787,7 +787,7 @@ pub const Cpu = struct {
             const rot: u5 = @as(u5, @truncate(word >> 8)) *% 2;
             break :blk std.math.rotr(u32, word & 0xff, rot);
         } else blk: {
-            if (word & 0x0000_0ff0 != 0) return error.UnsupportedInstruction;
+            if (word & 0x0000_0ff0 != 0) return self.raiseUndefined();
             break :blk self.armReg(@truncate(word), 8);
         };
 
@@ -974,7 +974,7 @@ pub const Cpu = struct {
         const rn: u4 = @truncate(word >> 12);
         const rs: u4 = @truncate(word >> 8);
         const rm: u4 = @truncate(word);
-        if (rd == 15) return error.UnsupportedInstruction;
+        if (rd == 15) return self.raiseUndefined();
 
         const rm_val = self.armReg(rm, 8);
         const rs_val = self.armReg(rs, 8);
@@ -1008,7 +1008,9 @@ pub const Cpu = struct {
         const rd_lo: u4 = @truncate(word >> 12);
         const rs: u4 = @truncate(word >> 8);
         const rm: u4 = @truncate(word);
-        if (rd_hi == 15 or rd_lo == 15 or rd_hi == rd_lo) return error.UnsupportedInstruction;
+        if (rd_hi == 15 or rd_lo == 15) return self.raiseUndefined();
+        // Equal halves are unpredictable; hardware writes the low word first, so
+        // the high word lands last.
 
         const m_val = self.armReg(rm, 8);
         const s_val = self.armReg(rs, 8);
@@ -1143,7 +1145,8 @@ pub const Cpu = struct {
                 return 5 + wait + self.branchWait(bus, self.regs[15], true);
             }
         } else {
-            if (sh != 1) return error.UnsupportedInstruction;
+            // STRD/LDRD are ARMv5TE encodings; ARM7TDMI treats them as undefined.
+            if (sh != 1) return self.raiseUndefined();
             try bus.write(u16, addr, @truncate(self.armReg(rd, 12)));
             if (!pre or writeback) self.regs[rn] = adjusted;
         }
@@ -1240,18 +1243,20 @@ pub const Cpu = struct {
         const rn: u4 = @truncate(word >> 16);
         const rd: u4 = @truncate(word >> 12);
         const rm: u4 = @truncate(word);
-        if (rn == 15 or rd == 15 or rm == 15) return error.UnsupportedInstruction;
+        if (rn == 15 or rd == 15) return self.raiseUndefined();
+        // Rm reads the pipeline value, so SWP may store PC+8 like a data op.
+        const value: u32 = self.armReg(rm, 8);
 
         const addr = self.regs[rn];
         if (byte_mode) {
             const old = try bus.read(u8, addr);
-            try bus.write(u8, addr, @truncate(self.regs[rm]));
+            try bus.write(u8, addr, @truncate(value));
             self.regs[rd] = old;
         } else {
             const raw = try bus.read(u32, addr);
             const rot: u5 = @intCast((addr & 3) * 8);
             const old = std.math.rotr(u32, raw, rot);
-            try bus.write(u32, addr, self.regs[rm]);
+            try bus.write(u32, addr, value);
             self.regs[rd] = old;
         }
         self.regs[15] +%= 4;
@@ -2465,6 +2470,35 @@ test "the next instruction sees the DMA latch instead of open bus" {
     try std.testing.expectEqual(@as(u32, 0xdead_0000), cpu.regs[0]);
     _ = try cpu.step(&bus);
     try std.testing.expectEqual(@as(u32, 0x4000_4000), cpu.regs[0]);
+}
+
+test "an ARMv5 doubleword store raises the undefined exception" {
+    const rom = [_]u8{ 0xf0, 0x20, 0xcb, 0xe1 }; // strd r2, [r11], an ARMv5TE encoding
+    var bus: Bus = .{ .rom = &rom };
+    var cpu = Cpu.init();
+    _ = try cpu.step(&bus);
+    try std.testing.expectEqual(Mode.undefined, cpu.currentMode());
+    try std.testing.expectEqual(@as(u32, 0x0000_0004), cpu.regs[15]);
+    try std.testing.expectEqual(bus_mod.rom_base + 4, cpu.regs[14]);
+}
+
+test "swap with Rm equal to PC stores the pipeline value" {
+    const rom = [_]u8{ 0x9f, 0x20, 0x0b, 0xe1 }; // swp r2, r15, [r11]
+    var bus: Bus = .{ .rom = &rom };
+    var cpu = Cpu.init();
+    cpu.regs[11] = 0x0300_0000;
+    cpu.regs[15] = bus_mod.rom_base;
+    _ = try cpu.step(&bus);
+    try std.testing.expectEqual(bus_mod.rom_base + 8, try bus.read(u32, 0x0300_0000));
+}
+
+test "a long multiply with equal destinations keeps the high word" {
+    const rom = [_]u8{ 0x90, 0x10, 0x81, 0xe0 }; // umull r1, r1, r0, r0
+    var bus: Bus = .{ .rom = &rom };
+    var cpu = Cpu.init();
+    cpu.regs[0] = 3;
+    _ = try cpu.step(&bus);
+    try std.testing.expectEqual(@as(u32, 0), cpu.regs[1]);
 }
 
 test "Halt polls no later than an enabled HBlank edge" {
