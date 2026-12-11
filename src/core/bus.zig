@@ -168,6 +168,7 @@ pub const Bus = struct {
 
     pub fn advanceTimers(self: *Bus, start: u64, cycles: u32, skip: u4) void {
         self.irq_flags |= self.timers.advanceTimed(cycles, skip, start + timer_repeat_irq_cycles, &self.timer_irq_at);
+        if (self.use_fetch_unit) self.fetch_unit.step(cycles);
     }
 
     fn acknowledgeIrqs(self: *Bus, bits: u16) void {

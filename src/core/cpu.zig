@@ -470,38 +470,32 @@ pub const Cpu = struct {
     }
 
     fn fetchWait(self: *Cpu, bus: *Bus, pc: u32, wide: bool) u32 {
-        if (bus.use_fetch_unit and bus.waitstates.prefetch and !isCartridgeRom(pc)) {
-            bus.cart_burst = false;
-            bus.fetch_unit.step(if (wide) 2 else 1, bus);
-        }
-        if (bus.use_fetch_unit and bus.waitstates.prefetch and isCartridgeRom(pc)) {
-            const unit = &bus.fetch_unit;
-            const window: u8 = @truncate(pc >> 25);
-            const sequential = bus.cart_burst and bus.cart_burst_window == window and !self.next_fetch_nonseq;
-            self.next_fetch_nonseq = false;
-            bus.cart_burst = true;
-            bus.cart_burst_window = window;
-            if (unit.hit(pc, true)) {
-                unit.step(1, bus);
-                const blocked = unit.read(bus);
-                // Ares advances one cycle before popping a buffered word; a Thumb
-                // halfword read costs no extra step.
-                return if (wide) blocked + 1 + unit.read(bus) else blocked;
+        if (bus.use_fetch_unit and bus.waitstates.prefetch) {
+            if (!isCartridgeRom(pc)) {
+                bus.fetch_unit.reset();
+            } else {
+                const window: u8 = @truncate(pc >> 25);
+                const sequential = bus.cart_burst and bus.cart_burst_window == window and !self.next_fetch_nonseq;
+                self.next_fetch_nonseq = false;
+                bus.cart_burst = true;
+                bus.cart_burst_window = window;
+                const nonseq16 = bus.waitstates.nonseq(pc, false);
+                const seq16 = bus.waitstates.seq(pc, false);
+                const per_opcode: u32 = if (wide) 2 else 1;
+                switch (bus.fetch_unit.probe(pc)) {
+                    .hit => return 1,
+                    .pending => |wait| return wait,
+                    .miss => {
+                        const cost = if (sequential)
+                            per_opcode * seq16
+                        else
+                            nonseq16 + @as(u32, if (wide) seq16 else 0);
+                        bus.tick(cost);
+                        bus.fetch_unit.engage(pc, wide, per_opcode * seq16);
+                        return cost;
+                    },
+                }
             }
-            if (unit.wait == 1) unit.step(1, bus);
-            const size: u32 = if (wide) 4 else 2;
-            const next = (pc +% size) & ~@as(u32, 1);
-            unit.sync(pc, size, bus.waitstates.seq(next, false));
-            // The cartridge keeps streaming until another bus access or a
-            // branch ends the burst; only the first access pays non-sequential.
-            return if (sequential)
-                bus.waitstates.seq(pc, wide)
-            else if (wide)
-                // Ares streams a word start as a non-sequential access followed
-                // by a sequential one, without the extra base cycle.
-                bus.waitstates.nonseq(pc, false) + bus.waitstates.seq(pc, false)
-            else
-                bus.waitstates.nonseq(pc, false) -| 2;
         }
         if (self.next_fetch_nonseq) {
             self.next_fetch_nonseq = false;
@@ -543,17 +537,17 @@ pub const Cpu = struct {
     }
 
     fn accessWait(self: *Cpu, bus: *Bus, address: u32, wide: bool, write: bool) u32 {
-        const wait = bus.waitstates.data(self.fetch_addr, address, wide);
-        // ares: a cartridge data access drops the buffer, while any other
-        // region hands its access cycles to the prefetcher.
-        if (bus.use_fetch_unit and bus.waitstates.prefetch) {
-            bus.cart_burst = false;
-            if (address >= bus_mod.rom_base) {
-                bus.fetch_unit.reset();
-            } else {
-                bus.fetch_unit.step(if (wide) 2 else 1, bus);
-            }
+        if (bus.use_fetch_unit) {
+            // The access occupies the bus for its region's time; a load then
+            // spends one internal cycle before the value is used. Charging it
+            // here lets the timer and the prefetch countdown see it at the
+            // moment of the access.
+            const cycles = bus.waitstates.nonseq(address, wide) + @as(u32, if (write) 0 else 1);
+            bus.tick(cycles);
+            bus.fetch_unit.reset();
+            return cycles;
         }
+        const wait = bus.waitstates.data(self.fetch_addr, address, wide);
         // A cartridge access keeps the bus busy, so it does not benefit from
         // the cartridge's own prefetching; other targets do. The stalled wait
         // counts the internal cycles plus the target region's first access.
@@ -601,6 +595,7 @@ pub const Cpu = struct {
     /// Refill cost of a branch to `target`.
     fn branchWait(self: *Cpu, bus: *Bus, target: u32, wide: bool) u32 {
         self.store_after_branch = true;
+        if (bus.use_fetch_unit) return 0;
         return bus.waitstates.branch(target, wide);
     }
 
