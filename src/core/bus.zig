@@ -428,7 +428,6 @@ pub const Bus = struct {
                     return;
                 },
                 0x0400_0204 => {
-                    std.debug.print("waitcnt write={x:0>4} cyc={d}\n", .{ @as(u16, @truncate(value)), self.now });
                     self.waitstates.adjust(@truncate(value));
                     self.prefetch.enabled = self.waitstates.prefetch;
                     self.prefetch.reset();
@@ -644,9 +643,7 @@ pub const Bus = struct {
             },
             0x0400_0100...0x0400_010e => {
                 const idx: u2 = @truncate((address - 0x0400_0100) >> 2);
-                const value = self.timers.readHalfPhase(idx, (address & 2) != 0, self.timer_phase);
-                if (address == 0x0400_0100) std.debug.print("tm0 read={x:0>4} cyc={d}\n", .{ value, self.now });
-                return value;
+                return self.timers.readHalfPhase(idx, (address & 2) != 0, self.timer_phase);
             },
             0x0400_0048 => self.window_in,
             0x0400_004a => self.window_out,
