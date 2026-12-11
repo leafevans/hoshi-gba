@@ -143,7 +143,7 @@ Future<void> emulate(
       }
       source.asTypedList(rom.length).setAll(0, rom);
       handle = core.create(source, rom.length);
-      if (handle == nullptr) throw StateError('Could not load demo ROM');
+      if (handle == nullptr) throw StateError('Could not create the emulator');
       // The machine owns its frame size; ask it instead of assuming 240x160.
       final width = core.frameWidth(handle);
       final height = core.frameHeight(handle);
