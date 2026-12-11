@@ -475,6 +475,7 @@ pub const Cpu = struct {
     /// cartridge fetches ahead, so the effective wait can be shorter than the
     /// region's timing. The saving is credited against the instruction total.
     fn creditPrefetch(self: *Cpu, bus: *Bus, raw: i32) u32 {
+        if (bus.use_fetch_unit and bus.waitstates.prefetch and isCartridgeRom(self.fetch_addr)) return 0;
         if (!bus.waitstates.prefetch or !isCartridgeRom(self.fetch_addr)) return 0;
         const adjusted = bus.prefetch.stallData(
             self.pipeline_pc,
