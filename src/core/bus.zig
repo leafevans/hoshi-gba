@@ -210,7 +210,7 @@ pub const Bus = struct {
     /// cycles from what it advances when the instruction finishes.
     pub fn tick(self: *Bus, cycles: u32) void {
         if (cycles == 0) return;
-        self.advanceTimers(self.now + self.ticked, cycles, 0);
+        self.advanceTimers(self.clock() + self.ticked, cycles, 0);
         self.sio.advance(cycles);
         self.sound.advance(cycles);
         self.ticked +|= cycles;
@@ -527,7 +527,7 @@ pub const Bus = struct {
                 },
                 0x0400_0100...0x0400_010e => {
                     if (self.timer_write_charge == 0) {
-                        self.advanceTimers(self.now, 1, 0);
+                        self.advanceTimers(self.clock(), 1, 0);
                         self.timer_write_charge = 1;
                     }
                     const idx: u2 = @truncate((aligned - 0x0400_0100) >> 2);
@@ -1004,7 +1004,7 @@ test "a prescaled timer starts and overflows on the documented cycles" {
         var overflow: u32 = 0;
         var cycles: u32 = 0;
         while (cycles < case.div * (period + 2)) : (cycles += 1) {
-            bus.advanceTimers(bus.now, 1, 0);
+            bus.advanceTimers(bus.clock(), 1, 0);
             bus.now += 1;
             if (first_tick == 0 and channel.counter != 0x1_0000 - period) first_tick = cycles + 1;
             if (first_tick != 0 and channel.counter == 0x1_0000 - period) {
