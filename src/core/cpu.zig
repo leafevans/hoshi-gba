@@ -513,6 +513,8 @@ pub const Cpu = struct {
 
     fn accessWait(self: *Cpu, bus: *Bus, address: u32, wide: bool, write: bool) u32 {
         const wait = bus.waitstates.data(self.fetch_addr, address, wide);
+        // A data access to the cartridge drops the prefetch buffer (ares).
+        if (bus.use_fetch_unit and address >= bus_mod.rom_base) bus.fetch_unit.reset();
         // A cartridge access keeps the bus busy, so it does not benefit from
         // the cartridge's own prefetching; other targets do. The stalled wait
         // counts the internal cycles plus the target region's first access.
