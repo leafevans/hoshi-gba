@@ -13,6 +13,9 @@ const irq_mod = @import("core/irq.zig");
 const timers_mod = @import("core/timers.zig");
 const video_mod = @import("core/video.zig");
 
+/// Cycles a halted DMA leaves for the service after a timer wakes the CPU.
+const dma_halt_resume_cycles: u32 = 41;
+
 pub const max_rom_size = 32 * 1024 * 1024;
 
 pub const Emulator = struct {
@@ -112,6 +115,15 @@ pub const Emulator = struct {
                     return err;
                 };
                 self.dma_stall = completion.cycles;
+                if (self.bus.halt_request) {
+                    self.bus.halt_request = false;
+                    if (self.bus.nextTimerDeadline()) |at| {
+                        // The DMA already retired; the CPU is halted until the
+                        // request becomes deliverable at the absolute deadline.
+                        const remaining = at -| self.total_cycles;
+                        self.dma_stall = @as(u32, @intCast(remaining)) + dma_halt_resume_cycles;
+                    }
+                }
                 if (completion.cycles == 0) {
                     self.bus.irq_flags |= completion.irq_mask;
                 } else {

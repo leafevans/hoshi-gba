@@ -263,6 +263,8 @@ pub const Dma = struct {
             const dst_ctrl: u2 = @truncate(ch.control >> 5);
 
             var i: u32 = 0;
+            bus.in_dma = true;
+            defer bus.in_dma = false;
             while (i < ch.internal_count) : (i += 1) {
                 try transferUnit(bus, ch, src_ctrl, dst_ctrl, ch.internal_count - i);
             }
