@@ -9,8 +9,6 @@
 const emulator_mod = @import("emulator.zig");
 const machine_mod = @import("machine.zig");
 const video_mod = @import("core/video.zig");
-pub const fetch = @import("core/fetch.zig");
-pub const scheduler = @import("core/scheduler.zig");
 
 pub const Emulator = emulator_mod.Emulator;
 pub const max_rom_size = emulator_mod.max_rom_size;
