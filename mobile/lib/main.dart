@@ -19,15 +19,19 @@ class HoshiApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) => ShadApp(
     title: 'HoshiGBA',
+    // Follow the platform font instead of the bundled Geist: 'sans-serif' is
+    // resolved by the system font manager, so Latin and CJK match the phone UI.
     theme: ShadThemeData(
       brightness: Brightness.light,
       colorScheme: const ShadZincColorScheme.light(),
       radius: const BorderRadius.all(Radius.circular(8)),
+      textTheme: ShadTextTheme(family: 'sans-serif'),
     ),
     darkTheme: ShadThemeData(
       brightness: Brightness.dark,
       colorScheme: const ShadZincColorScheme.dark(),
       radius: const BorderRadius.all(Radius.circular(8)),
+      textTheme: ShadTextTheme(family: 'sans-serif'),
     ),
     home: home,
   );
