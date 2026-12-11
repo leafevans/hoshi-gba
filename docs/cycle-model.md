@@ -254,3 +254,20 @@ reproduce the C-loop gap (the cycle model is still faster here). The next step
 is therefore not another guessed probe shape: dump the actual disassembly of
 the suite's `CLoop` body from `suite.gba` and replay that exact instruction
 sequence in a probe/unit test.
+### Compiler-generated C loop probe (reproduces the C-loop gap)
+
+Build:
+
+```
+zig cc -target arm-freestanding-eabi -mcpu=arm7tdmi -marm -O2 -nostdlib \
+  "-Wl,--entry=_start" tests/fixtures/probes/c_loop_probe.s \
+  tests/fixtures/probes/c_loop_probe.c -o /tmp/c_loop.elf
+zig objcopy -O binary -j .text /tmp/c_loop.elf tests/fixtures/probes/c_loop_probe.gba
+```
+
+The harness starts TM0, calls the compiler-generated loop and stops the timer.
+Legacy model: 263 cycles; cycle model: 291 (+10.6%). Unlike every hand-written
+probe, this reproduces the direction of the suite C-loop delta, so it is the
+regression target for the next fix. Tracing this probe per instruction in both
+models will show which instruction class accumulates the extra cycles
+(probably the function prologue/epilogue and the loop counter access).
