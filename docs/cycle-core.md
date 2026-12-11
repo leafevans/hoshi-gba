@@ -16,6 +16,30 @@ With the switch off the core reproduces the main line exactly (r94, jsmolka,
 Alyosha, png183, hw-test), so the experimental path is carried behind the switch
 and never changes default behaviour.
 
+## Reproducing
+
+The switch is off by default, and the frame dumper can turn it on for one run:
+
+```sh
+zig build frame-dump -Doptimize=ReleaseFast
+./zig-out/bin/hoshi_dump_frame.exe --cycle-model --probe path/to/rom.gba 120
+```
+
+`--cycle-model` prefixes any dumper mode, so the same probe or suite command
+can be run under either model. The Python runners only take a core path, so
+`HOSHI_CYCLE_MODEL=1` in the environment turns the switch on for them:
+
+```powershell
+$env:HOSHI_CYCLE_MODEL = "1"
+python -B tools/compat/run_baseline.py --rom path/to/suite.gba --core zig-out/bin/hoshi_dump_frame.exe --out .zig-cache/runs/cycle --revision cycle
+python -B tools/compat/timing-deltas.py .zig-cache/runs/cycle/02.sav --score
+```
+
+That command pair reproduces the status table above: 1373/2020 with 647 failing
+slots and an absolute delta total of 1841. The readings below were taken the
+same way; `c_loop_probe` stores its TM0 count at the start of VRAM, so the
+first four bytes of a `.rgb555` dump are that little-endian word.
+
 ## Why the aggregate model cannot be patched
 
 mGBA, ares, NanoBoyAdvance, MesenCE, and GBAHawk pass these timing tests because
@@ -88,7 +112,7 @@ TM0; [the fixture guide](../tests/fixtures/README.md) has the build commands.
 
 | probe | default | cycle model | note |
 | --- | ---: | ---: | --- |
-| `fetch_probe` (off/on) | not recorded | 7 / 2 | hardware's equivalent window is about 7 / 4 |
+| `fetch_probe` (off/on) | 7 / 2 | 7 / 2 | hardware's equivalent window is about 7 / 4 |
 | `c_loop_probe` | 263 | 291 | compiler-generated C loop; the next gate |
 | `loop_probe` | 476 | 470 | plain 5-instruction loop |
 | `loop_mem_probe` | 604 | 613 | one IWRAM load and store added |

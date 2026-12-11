@@ -19,7 +19,10 @@ const usage =
     "  hoshi_dump_frame --trace-pc <rom.gba> <key-mask>...\n" ++
     "  hoshi_dump_frame --trace-timer <rom.gba> <key-mask>...\n" ++
     "  hoshi_dump_frame --trace-sio <rom.gba> <key-mask>...\n" ++
-    "  hoshi_dump_frame --trace-timing <steps> <rom.gba> <key-mask>...\n";
+    "  hoshi_dump_frame --trace-timing <steps> <rom.gba> <key-mask>...\n" ++
+    "\n" ++
+    "Prefix any mode with --cycle-model to run the experimental per-cycle timing\n" ++
+    "path (Bus.use_fetch_unit). Measurements are only comparable within one model.\n";
 
 /// Debug-console and save-bus capture used by the test harnesses.
 const Capture = struct {
@@ -54,7 +57,14 @@ const Capture = struct {
 };
 
 pub fn main(init: std.process.Init) !void {
-    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    var args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (args.len > 1 and is(args[1], "--cycle-model")) {
+        cycle_model = true;
+        args = args[1..];
+    }
+    // The suite runners only take a core path, so the same switch is reachable
+    // through the environment.
+    if (init.environ_map.get("HOSHI_CYCLE_MODEL") != null) cycle_model = true;
     if (args.len == 1 or is(args[1], "--help")) {
         std.debug.print("{s}", .{usage});
         return;
@@ -163,6 +173,7 @@ fn loadRom(init: std.process.Init, rom_path: []const u8, bios_path: ?[]const u8)
     const rom = try std.Io.Dir.cwd().readFileAlloc(init.io, rom_path, allocator, .limited(gba.max_rom_size + 1));
     const emu = try allocator.create(gba.Emulator);
     try emu.init(rom);
+    emu.bus.use_fetch_unit = cycle_model;
     if (bios_path) |path| {
         emu.bus.bios = try std.Io.Dir.cwd().readFileAlloc(init.io, path, allocator, .limited(0x4000 + 1));
     }
@@ -235,6 +246,9 @@ fn traceSio(emu: *const gba.Emulator) void {
     }
     serial_trace = .{ .cycle = cycle, .remaining = sio.remaining, .measuring = measuring };
 }
+
+/// Set by --cycle-model: run the experimental per-cycle timing path.
+var cycle_model = false;
 
 var store_r0_pc: u32 = 0;
 
