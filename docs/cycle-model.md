@@ -193,3 +193,10 @@ constant tail. A refined predicate (prefetch on, slow slot, ARM only)
 reproduces hardware's 7/4 probe reading and keeps SIO at 4/4 but still scores
 1852 against 1848, so the tail is not adopted; the r94 configurations that it
 helps and hurts balance out with the current prefetch accounting.
+### Rejected: uniform cartridge-crossing burst correction
+
+Adding three cycles to every load burst that crosses into the cartridge (from
+the per-test ldmia diagnostics) overcorrects: the cluster moves from 182 to 238
+(+3 on 52 entries) and the delta total from 1841 to 1897. The crossing cases
+are not uniform; split them by the starting region and the remaining count
+before touching `burstWait` again.
