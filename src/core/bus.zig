@@ -88,6 +88,8 @@ pub const Bus = struct {
     dma_bus: u32 = 0,
     /// DMA leaves its final value visible to the first resumed CPU step.
     dma_bus_pending: bool = false,
+    /// Internal data bus driven by this CPU step, separate from instruction fetch.
+    cpu_dma_sample: ?u32 = null,
     /// mGBA debug console: the guest enables it with 0xC0DE, writes text to
     /// 0x04FFF600 and then a level word to 0x04FFF700. Hosts may install a
     /// sink to receive the completed lines; tools use it to read test results.
@@ -227,6 +229,23 @@ pub const Bus = struct {
         return std.mem.readInt(T, slice[0..@sizeOf(T)], .little);
     }
 
+    pub fn readCpuHalf(self: *Bus, address: u32) Error!u16 {
+        const value = try self.read(u16, address);
+        switch (address >> 24) {
+            3 => {
+                const shift: u5 = @intCast((address & 2) * 8);
+                self.cpu_dma_sample = (self.dma_bus & ~(@as(u32, 0xffff) << shift)) | (@as(u32, value) << shift);
+            },
+            7 => self.cpu_dma_sample = try self.read(u32, address),
+            else => {},
+        }
+        return value;
+    }
+
+    pub fn unmappedDmaIo(address: u32) bool {
+        return address >= 0x0400_0400 and address < 0x04ff_0000;
+    }
+
     /// One DMA unit read. With no BIOS image the region returns open bus, and
     /// during a transfer that is the last value the DMA engine put on the bus,
     /// not the CPU's prefetch slot.
@@ -246,6 +265,7 @@ pub const Bus = struct {
     /// bus latch. Such a read does not itself change the latch.
     pub fn dmaOpenBus(self: *const Bus, comptime T: type, address: u32) bool {
         const aligned = address & ~@as(u32, @sizeOf(T) - 1);
+        if (unmappedDmaIo(aligned)) return true;
         if (aligned >> 24 > 1) return false;
         const index: usize = aligned;
         return self.bios.len < @sizeOf(T) or index > self.bios.len - @sizeOf(T);

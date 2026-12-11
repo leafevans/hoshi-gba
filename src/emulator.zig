@@ -107,7 +107,7 @@ pub const Emulator = struct {
                 }
             }
             if (self.dma_stall == 0) {
-                const completion = self.bus.dma.runPendingTimed(&self.bus) catch |err| {
+                const completion = self.bus.dma.runPendingWithCpu(&self.bus) catch |err| {
                     self.noteFault(pc);
                     return err;
                 };

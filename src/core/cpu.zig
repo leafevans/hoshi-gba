@@ -221,6 +221,7 @@ pub const Cpu = struct {
     const bios_service_prefetch: u32 = 0xE3A0_2004;
 
     pub fn step(self: *Cpu, bus: *Bus) Error!u32 {
+        bus.cpu_dma_sample = null;
         defer bus.dma_bus_pending = false;
         bus.timer_phase = 0;
         self.prefetch_credit = 0;
@@ -1110,14 +1111,14 @@ pub const Cpu = struct {
         if (load) {
             const val: u32 = switch (sh) {
                 1 => blk: {
-                    const raw: u32 = try bus.read(u16, addr);
+                    const raw: u32 = try bus.readCpuHalf(addr);
                     break :blk if (addr & 1 != 0) std.math.rotr(u32, raw, 8) else raw;
                 },
                 2 => @bitCast(@as(i32, @as(i8, @bitCast(try bus.read(u8, addr))))),
                 3 => if (addr & 1 != 0)
                     @bitCast(@as(i32, @as(i8, @bitCast(try bus.read(u8, addr)))))
                 else
-                    @bitCast(@as(i32, @as(i16, @bitCast(try bus.read(u16, addr))))),
+                    @bitCast(@as(i32, @as(i16, @bitCast(try bus.readCpuHalf(addr))))),
                 0 => unreachable,
             };
             if (!pre or writeback) self.regs[rn] = adjusted;
@@ -1776,13 +1777,13 @@ pub const Cpu = struct {
             0 => try bus.write(u16, addr, @truncate(self.regs[rd])), // STRH
             1 => self.regs[rd] = @bitCast(@as(i32, @as(i8, @bitCast(try bus.read(u8, addr))))), // LDSB
             2 => { // LDRH
-                const raw: u32 = try bus.read(u16, addr);
+                const raw: u32 = try bus.readCpuHalf(addr);
                 self.regs[rd] = if (addr & 1 != 0) std.math.rotr(u32, raw, 8) else raw;
             },
             3 => self.regs[rd] = if (addr & 1 != 0) // LDSH
                 @bitCast(@as(i32, @as(i8, @bitCast(try bus.read(u8, addr)))))
             else
-                @bitCast(@as(i32, @as(i16, @bitCast(try bus.read(u16, addr))))),
+                @bitCast(@as(i32, @as(i16, @bitCast(try bus.readCpuHalf(addr))))),
         }
         self.regs[15] +%= 2;
         return (if (kind == 0) @as(u32, 2) else 3) + wait;
@@ -1820,7 +1821,7 @@ pub const Cpu = struct {
         const wait = if (load) self.dataWait(bus, addr, false) else self.storeWait(bus, addr, false);
 
         if (load) {
-            const raw: u32 = try bus.read(u16, addr);
+            const raw: u32 = try bus.readCpuHalf(addr);
             self.regs[rd] = if (addr & 1 != 0) std.math.rotr(u32, raw, 8) else raw;
         } else {
             try bus.write(u16, addr, @truncate(self.regs[rd]));

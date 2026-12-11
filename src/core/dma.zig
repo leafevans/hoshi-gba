@@ -75,6 +75,7 @@ pub const Dma = struct {
         /// count written while the channel runs only applies at the reload.
         count_latched: bool = false,
         pending: bool = false,
+        overlaps_cpu: bool = false,
 
         // DMxCNT_H: enable (15), IRQ (14), timing (12-13), 32-bit (10),
         // repeat (9), address control (5-7).
@@ -143,6 +144,7 @@ pub const Dma = struct {
         } else if (!ch.enabled()) {
             ch.pending = false;
             ch.count_latched = false;
+            ch.overlaps_cpu = false;
         }
     }
 
@@ -203,11 +205,17 @@ pub const Dma = struct {
 
     /// Execute pending channels in priority order and account for modeled stalls.
     pub fn runPendingTimed(self: *Dma, bus: anytype) !Completion {
+        return self.runPendingMode(bus, false);
+    }
+
+    pub fn runPendingWithCpu(self: *Dma, bus: anytype) !Completion {
+        return self.runPendingMode(bus, true);
+    }
+
+    fn runPendingMode(self: *Dma, bus: anytype, allow_overlap: bool) !Completion {
         var result: Completion = .{};
         for (&self.channels, 0..) |*ch, idx| {
             if (!ch.pending) continue;
-            ch.pending = false;
-
             const wide = ch.is32Bit();
             // The first unit pays both regions' non-sequential timing; the rest
             // stream sequentially. Each unit costs two internal cycles, and the
@@ -220,7 +228,21 @@ pub const Dma = struct {
             const code_region = bus.code_addr >> 24;
             const hidden = code_region == 3 or
                 (bus.code_thumb and bus.waitstates.prefetch and (bus.waitstates.raw & 0x10) != 0);
-            if (units != 0 and !hidden) {
+            // An immediate transfer that uses an already-prefetched CPU slot
+            // samples an undriven I/O source after that slot completes.
+            const overlap = allow_overlap and hidden and bus.code_thumb and
+                ch.startTiming() == 0 and @TypeOf(bus.*).unmappedDmaIo(ch.internal_src);
+            if (overlap and !ch.overlaps_cpu) {
+                ch.overlaps_cpu = true;
+                break;
+            }
+            const resumed = ch.overlaps_cpu;
+            if (resumed) {
+                ch.overlaps_cpu = false;
+                if (bus.cpu_dma_sample) |sample| bus.dma_bus = sample;
+            }
+            ch.pending = false;
+            if (units != 0 and !hidden and !resumed) {
                 const first = 2 + bus.waitstates.nonseq(ch.internal_src, wide) +
                     bus.waitstates.nonseq(ch.internal_dst, wide);
                 const streaming = 2 + bus.waitstates.seq(ch.internal_src, wide) +
@@ -338,10 +360,59 @@ test "an unmapped DMA read repeats the last transferred value" {
     try bus.write(u32, 0x0400_00b4, 0x0300_0100);
     try bus.write(u32, 0x0400_00b8, 0x8140_0001);
     _ = try bus.dma.runPending(&bus);
-    // With no BIOS image, a 32-bit read from 0 returns that bus value.
-    try bus.write(u32, 0x0400_00b0, 0x0000_0000);
-    try bus.write(u32, 0x0400_00b4, 0x0300_0200);
-    try bus.write(u32, 0x0400_00b8, 0x8540_0001);
-    _ = try bus.dma.runPending(&bus);
-    try std.testing.expectEqual(@as(u32, 0xbabe_babe), try bus.read(u32, 0x0300_0200));
+    bus.open_bus = 0x1234;
+    for ([_]u32{ 0, 0x0400_1000 }) |source| {
+        try bus.write(u32, 0x0400_00b0, source);
+        try bus.write(u32, 0x0400_00b4, 0x0300_0200);
+        try bus.write(u32, 0x0400_00b8, 0x8540_0001);
+        _ = try bus.dma.runPending(&bus);
+        try std.testing.expectEqual(@as(u32, 0xbabe_babe), try bus.read(u32, 0x0300_0200));
+    }
+}
+
+test "overlapping DMA samples the complete OAM word driven by a CPU halfword read" {
+    const std = @import("std");
+    const Bus = @import("bus.zig").Bus;
+    var bus: Bus = .{ .rom = &.{}, .code_thumb = true, .dma_bus = 0x51ae_ff24 };
+    try bus.write(u16, 0x0400_0204, 0x4014);
+    try bus.write(u32, 0x0700_0004, 0x0823_0619);
+    try bus.write(u32, 0x0400_00bc, 0x0400_1000);
+    try bus.write(u32, 0x0400_00c0, 0x0200_0000);
+    try bus.write(u32, 0x0400_00c4, 0x8400_0001);
+
+    _ = try bus.dma.runPendingWithCpu(&bus);
+    try std.testing.expectEqual(@as(u32, 0), try bus.read(u32, 0x0200_0000));
+    try std.testing.expectEqual(@as(u16, 0x0619), try bus.readCpuHalf(0x0700_0004));
+    _ = try bus.dma.runPendingWithCpu(&bus);
+    try std.testing.expectEqual(@as(u32, 0x0823_0619), try bus.read(u32, 0x0200_0000));
+}
+
+test "DMA overlap discards stale CPU data and cancels cleanly" {
+    const std = @import("std");
+    const Bus = @import("bus.zig").Bus;
+    const Cpu = @import("cpu.zig").Cpu;
+    const rom = @as([8]u8, .{ 0xc0, 0x46, 0xc0, 0x46, 0xc0, 0x46, 0xc0, 0x46 }); // Thumb NOPs.
+    var bus: Bus = .{ .rom = &rom, .code_thumb = true, .dma_bus = 0x51ae_ff24 };
+    var cpu = Cpu.init();
+    cpu.cpsr |= 1 << 5;
+    try bus.write(u16, 0x0400_0204, 0x4014);
+    try bus.write(u32, 0x0400_00bc, 0x0400_1000);
+    try bus.write(u32, 0x0400_00c0, 0x0200_0000);
+    try bus.write(u32, 0x0400_00c4, 0x8400_0001);
+    _ = try bus.dma.runPendingWithCpu(&bus);
+    bus.cpu_dma_sample = 0x0823_0619;
+    _ = try cpu.step(&bus);
+    _ = try bus.dma.runPendingWithCpu(&bus);
+    try std.testing.expectEqual(@as(u32, 0x51ae_ff24), try bus.read(u32, 0x0200_0000));
+
+    try bus.write(u32, 0x0400_00c0, 0x0200_0004);
+    try bus.write(u32, 0x0400_00c4, 0x8400_0001);
+    _ = try bus.dma.runPendingWithCpu(&bus);
+    try bus.write(u16, 0x0400_00c6, 0);
+    _ = try bus.dma.runPendingWithCpu(&bus);
+    try std.testing.expectEqual(@as(u32, 0), try bus.read(u32, 0x0200_0004));
+    try bus.write(u32, 0x0400_00c4, 0x8400_0001);
+    _ = try bus.dma.runPendingWithCpu(&bus);
+    try std.testing.expect(bus.dma.channels[1].overlaps_cpu);
+    try std.testing.expectEqual(@as(u32, 0), try bus.read(u32, 0x0200_0004));
 }
