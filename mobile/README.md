@@ -95,3 +95,24 @@ flutter test
 Widget tests inject their own ROM sources, so they need neither the native library
 nor the file picker. Audio and save persistence go through platform channels, and a
 missing handler just disables that feature.
+
+## HarmonyOS build
+
+The HarmonyOS Flutter fork adds `TargetPlatform.ohos`; `shadcn_ui 0.57.0` has
+two exhaustive switches that miss it and fail to compile. The standard Flutter
+SDK does not define that enum, so the patched copy must never be committed
+(CI would fail).
+
+Before building with the HarmonyOS SDK:
+
+```powershell
+flutter pub get
+powershell -ExecutionPolicy Bypass -File tool/apply_ohos_patch.ps1
+flutter build apk --debug
+```
+
+The script copies the package from the pub cache into `.dart_tool/shadcn_ui_ohos`,
+overlays the two patched files from `tool/ohos-patch/` (see the diff there: only
+`case TargetPlatform.ohos:` branches), and writes the gitignored
+`pubspec_overrides.yaml`. Plain Flutter builds and CI ignore all of this and use
+the pristine package from pub.dev.

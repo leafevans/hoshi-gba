@@ -520,7 +520,7 @@ packages:
   shadcn_ui:
     dependency: "direct main"
     description:
-      path: "third_party/shadcn_ui"
+      path: ".dart_tool/shadcn_ui_ohos"
       relative: true
     source: path
     version: "0.57.0"

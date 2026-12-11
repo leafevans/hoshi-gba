@@ -10,6 +10,7 @@ analyzer:
     strict-raw-types: true
   exclude:
     - third_party/**
+    - .dart_tool/**
     - build/**
     - android/**
     - third_party/**

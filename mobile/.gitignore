@@ -46,3 +46,6 @@ app.*.map.json
 
 # Widget Preview related
 .widget_preview/
+
+# Generated for HarmonyOS builds only; see tool/apply_ohos_patch.ps1
+pubspec_overrides.yaml
