@@ -10,7 +10,10 @@ dependencies:
   file_selector: ^1.1.0
   flutter:
     sdk: flutter
-  lucide_icons_flutter: ^3.1.20
+  # Supplies the Phosphor icon fonts used by the library navigation.
+  phosphor_flutter: ^2.1.0
+  # Pinned while the component library is still on 0.x releases.
+  shadcn_ui: 0.57.0
 
 dev_dependencies:
   flutter_lints: ^6.0.0

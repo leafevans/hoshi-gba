@@ -5,13 +5,30 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 import 'package:flutter/widgets.dart';
+import 'package:shadcn_ui/shadcn_ui.dart';
 
-import 'handheld.dart';
+import 'home_shell.dart';
 
-void main() => runApp(
-  WidgetsApp(
-    color: const Color(0xff191a1b),
-    debugShowCheckedModeBanner: false,
-    builder: (context, child) => const Handheld(),
-  ),
-);
+void main() => runApp(const HoshiApp());
+
+class HoshiApp extends StatelessWidget {
+  const HoshiApp({super.key, this.home = const HomeShell()});
+
+  final Widget home;
+
+  @override
+  Widget build(BuildContext context) => ShadApp(
+    title: 'HoshiGBA',
+    theme: ShadThemeData(
+      brightness: Brightness.light,
+      colorScheme: const ShadZincColorScheme.light(),
+      radius: const BorderRadius.all(Radius.circular(8)),
+    ),
+    darkTheme: ShadThemeData(
+      brightness: Brightness.dark,
+      colorScheme: const ShadZincColorScheme.dark(),
+      radius: const BorderRadius.all(Radius.circular(8)),
+    ),
+    home: home,
+  );
+}

@@ -1,15 +1,18 @@
 # HoshiGBA mobile shell
 
-Flutter frontend for the Zig emulator core, Android only for now. The app boots a
-bundled self-authored ROM and can open another `.gba` file through the system
-picker, so the core, the touch controls, and the pixel path stay testable without
-a private ROM collection.
+Flutter frontend for the Zig emulator core, Android only for now. The app opens
+to a local library. Import `.gba` files with the Android picker or launch the
+bundled demo cartridge from the library. The save tab lists local cartridge
+saves, and the library follows the system light or dark appearance.
 
 ## Layout
 
 | Path | Responsibility |
 | --- | --- |
-| `lib/main.dart` | Application entry point. |
+| `lib/main.dart` | Application entry point and light/dark theme. |
+| `lib/home_shell.dart` | Library shell: game library, save list, and settings tabs. |
+| `lib/library_chrome.dart` | Frosted top and bottom bars and the icon navigation. |
+| `lib/game_library.dart` | ROM import into app storage, cartridge titles, and save listing. |
 | `lib/handheld.dart` | Screen composition: header, pixel display, gamepad, lifecycle. |
 | `lib/controls.dart` | Touch gamepad: per-finger tracking, key masks, `PadKey` bits. |
 | `lib/emulator_session.dart` | Emulator isolate lifecycle: open, step, close. |
