@@ -271,3 +271,90 @@ probe, this reproduces the direction of the suite C-loop delta, so it is the
 regression target for the next fix. Tracing this probe per instruction in both
 models will show which instruction class accumulates the extra cycles
 (probably the function prologue/epilogue and the loop counter access).
+## Why the reference emulators pass and this port does not (yet)
+
+mGBA, ares, NanoBoyAdvance, MesenCE and GBAHawk pass these timing tests because
+their CPU cores are **cycle-driven from the ground up**: an instruction is
+decomposed into N/S/I bus cycles, every access calls the bus one cycle at a
+time, and the scheduler advances timers, DMA, the prefetch unit and the PPU on
+the same clock. The tests were in part written against those implementations
+(the mGBA suite by its author, alyosha/hw-test by the NanoBoyAdvance author),
+so they encode that exact cycle ordering.
+
+This port is **instruction-driven**: each handler returns one aggregate cycle
+count that the emulator advances at once. Porting a component model (ares
+prefetch, the full NanoBoyAdvance model) into that skeleton loses the ordering
+information those models depend on. Measured evidence from this branch: the
+NBA port scored worse (2865 vs 2066), bus-level wait ticking double-counted
+(7946), and the timer tail that fixes the probe (7/4) costs r94 score because
+it interacts with the aggregate fetch charges. The gap is architectural, not a
+matter of one more constant.
+
+## Complete plan
+
+### Phase 1 - cycle-stepped instruction core (the enabler)
+
+1. Add a per-cycle bus clock shared by CPU, timers, DMA, prefetch and PPU;
+   `Bus.tick(cycles)` already exists for timers and is extended to every
+   component (the hook is in place, it is only used for timers so far).
+2. Decompose each instruction into its N/S/I cycles: the handlers stop
+   returning aggregate costs and instead emit cycle-by-cycle accesses; the
+   emulator advances exactly the emitted cycles.
+3. Keep the legacy model behind the switch for the whole phase so main stays
+   green; every step is verified against the probes and r94.
+
+Gate: `c_loop_probe` reads 263 with the cycle model (it reads 291 today), and
+the probe plus unit tests pass; default r94 still 2020/2020.
+
+### Phase 2 - cartridge fetch exact (regression target)
+
+1. Drive the prefetch unit from the per-cycle fetch phases (N refill, S drain),
+   removing the remaining `timer_phase`/credit interactions.
+2. Reproduce the slow-slot behavior with the compiler-generated `c_loop_probe`
+   and then the C-loop cluster (410).
+3. Re-check the timer start tail (probe 7/4) once fetch phases are ordered.
+
+Gate: C loop cluster zero, probe 263, Timing P-mode calibration entries exact.
+
+### Phase 3 - data accesses exact
+
+1. LDR/STR: N/S access cycle then I cycle, wait states per access. ldr/str
+   clusters (178) zero.
+2. LDM/STM: N start + S units + I cycles; crossing-burst cases split by
+   starting region and remaining count. ldmia cluster (182) zero.
+3. Multiply/long multiply: I cycles per internal cycle. All multiply clusters
+   zero.
+
+### Phase 4 - BIOS, DMA and interrupts
+
+1. HLE BIOS cycles emitted as bus/I cycles through the scheduler (BIOS cluster
+   212).
+2. DMA start delay, latch and open-bus as scheduler events; IRQ sampling at
+   instruction boundaries (hw-test irq-delay/haltcnt cases).
+3. Timer count-up absolute phase (r94 Timer count-up 729/936).
+
+Gate: r94 Timing 2020/2020 with the cycle model, SIO timing 4/4, all other
+sections unchanged.
+
+### Phase 5 - switch and merge
+
+1. Make the cycle model the default, delete the legacy aggregate model and the
+   dead credit/phase code paths.
+2. Run every suite (r94, jsmolka, alyosha, png183, hw-test, hades) and fix
+   regressions; update CHANGELOG and the suite tables.
+3. Merge the branch.
+
+## Milestones and acceptance
+
+| milestone | metric | today | goal |
+| --- | --- | --- | --- |
+| M1 cycle clock for all components | default r94 unchanged, tests green | done (timers only) | every component ticks |
+| M2 c_loop_probe | cycles | 291 | 263 |
+| M3 C loop cluster | absolute delta | 410 | 0 |
+| M4 ldr/str, ldmia, multiply clusters | absolute delta | 178+182+~300 | 0 |
+| M5 BIOS + DMA/timer clusters | absolute delta | 212 + count-up 729/936 | 0 |
+| M6 r94 Timing with cycle model | passed | 1373/2020 | 2020/2020 |
+| M7 all suites, default switched | summaries | legacy-equal | no regression |
+
+Each milestone is a separate commit with the probe and delta numbers in the
+message, and the default model must stay at its published results throughout.
