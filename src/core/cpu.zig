@@ -443,12 +443,10 @@ pub const Cpu = struct {
 
     /// Apply the prefetch credit and trace the final accounting.
     fn finish(self: *Cpu, bus: *Bus, pc: u32, opcode: u32, fetch: u32, cycles: u32) u32 {
+        _ = bus;
         const credit = self.prefetch_credit;
         self.prefetch_credit = 0;
         const total = (cycles + fetch) -| credit;
-        if (bus.use_fetch_unit and bus.waitstates.prefetch and self.fetch_addr >= bus_mod.rom_base) {
-            bus.fetch_unit.step(total -| fetch, bus);
-        }
         if (self.trace_steps > 0 and (self.trace_lo == 0 or (pc >= self.trace_lo and pc < self.trace_hi))) {
             self.trace_steps -= 1;
             std.debug.print("T pc={x:0>8} op={x:0>8} fetch={d} body={d} credit={d} total={d}\n", .{ pc, opcode, fetch, cycles, credit, total });
@@ -457,6 +455,9 @@ pub const Cpu = struct {
     }
 
     fn fetchWait(self: *Cpu, bus: *Bus, pc: u32, wide: bool) u32 {
+        if (bus.use_fetch_unit and bus.waitstates.prefetch and !isCartridgeRom(pc)) {
+            bus.fetch_unit.step(if (wide) 2 else 1, bus);
+        }
         if (bus.use_fetch_unit and bus.waitstates.prefetch and isCartridgeRom(pc)) {
             const unit = &bus.fetch_unit;
             if (unit.hit(pc, true)) {
@@ -513,8 +514,15 @@ pub const Cpu = struct {
 
     fn accessWait(self: *Cpu, bus: *Bus, address: u32, wide: bool, write: bool) u32 {
         const wait = bus.waitstates.data(self.fetch_addr, address, wide);
-        // A data access to the cartridge drops the prefetch buffer (ares).
-        if (bus.use_fetch_unit and address >= bus_mod.rom_base) bus.fetch_unit.reset();
+        // ares: a cartridge data access drops the buffer, while any other
+        // region hands its access cycles to the prefetcher.
+        if (bus.use_fetch_unit and bus.waitstates.prefetch) {
+            if (address >= bus_mod.rom_base) {
+                bus.fetch_unit.reset();
+            } else {
+                bus.fetch_unit.step(if (wide) 2 else 1, bus);
+            }
+        }
         // A cartridge access keeps the bus busy, so it does not benefit from
         // the cartridge's own prefetching; other targets do. The stalled wait
         // counts the internal cycles plus the target region's first access.
