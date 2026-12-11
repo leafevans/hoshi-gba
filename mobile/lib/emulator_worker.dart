@@ -137,7 +137,7 @@ Future<void> emulate(
     var audioEnabled = true;
     AudioSink? audio;
     try {
-      if (source == nullptr || output == nullptr) {
+      if (source == nullptr) {
         throw StateError('Allocation failed');
       }
       source.asTypedList(rom.length).setAll(0, rom);
