@@ -15,11 +15,14 @@ The default model matches the main branch across every suite (r94, alyosha
 
 ## Documents
 
-- [`cycle-core-architecture.md`](cycle-core-architecture.md) - target scheduler/
-  CPU/bus architecture and the M1-M6 migration order.
-- [`cycle-model-log.md`](cycle-model-log.md) - the measurement log: per-cluster
-  diagnostics, probes, and every experiment that was tried and rejected, with
-  numbers.
+- [architecture.md](architecture.md) - module map of the emulator core and its
+  hosts.
+- [timing-model.md](timing-model.md) - how the default model counts cycles and
+  what the timing suite measures today.
+- [cycle-core-architecture.md](cycle-core-architecture.md) - target
+  scheduler/CPU/bus architecture and the M1-M6 migration order.
+- [cycle-model-log.md](cycle-model-log.md) - measurement log: per-cluster
+  diagnostics, probes, and every rejected experiment with numbers.
 
 ## Probes
 

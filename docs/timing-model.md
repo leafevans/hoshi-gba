@@ -13,7 +13,7 @@ misses.
   returns the low half.
 - A calibration routine runs before every test and is subtracted, so only the
   incremental cost of the code under test matters.
-- **Current score: 2020/2020 slots.** The harness reads every result from the
+- **Default-model score: 2020/2020 slots.** The harness reads every result from the
   suite's debug console, so the score is the full matrix rather than the
   truncated 32 KiB SRAM summary.
 
@@ -72,3 +72,8 @@ misses.
   fixture expects the backdrop there but retained samples at the start of
   row 146. Suppressing the retained prefix on both rows moves the mismatch
   rather than resolving it.
+
+This document describes the default (instruction-aggregate) model. The
+cycle-driven replacement and its progress are described in
+[cycle-core-architecture.md](cycle-core-architecture.md) and
+[cycle-model-log.md](cycle-model-log.md).
