@@ -77,3 +77,9 @@ CpuSet window and is the largest single error.
 Next targets, in expected-value order: (1) subtract one internal cycle from the
 long multiply handlers, (2) add one cycle to LDM internal cycles, (3) revisit
 BIOS SWI timing with the `gba_bios` reference, (4) CpuSet start/end window.
+Uniform cluster adjustments were tested and rejected: subtracting one internal
+cycle from every long multiply drops the timing score from 1371/2020 to
+1163/2020, because only the prefetch configurations with certain wait-state
+slots show the positive delta; the others are already exact. The multiply
+correction has to be conditional on the wait-state slot (the same
+`slowSequentialSlot` conditions the handler already uses), not global.
