@@ -132,10 +132,9 @@ results or requiring external ROMs in CI.
 
 | Test | Integration status |
 | --- | --- |
-| AGBEEG Aging | Not integrated; requires a locally supplied ROM and diagnostic checklist. |
-| AGBEEG Aging | Not integrated; requires a locally supplied ROM and diagnostic checklist. |
-| AGS Aging Cart decompilation | Test-logic reference; run a locally supplied diagnostic ROM separately. |
-| CiroteMark | Not integrated; record performance metrics separately from accuracy. |
-| GBA RTC Test | Not integrated; use a defined RTC configuration and record results separately. |
+| AGBEEG Aging | Not integrated; the repository has no prebuilt ROM, so it needs a devkitARM build first. |
+| AGS Aging Cart decompilation | Test-logic reference ([ags_aging](https://github.com/Normmatt/ags_aging)); run a locally built ROM separately. |
+| CiroteMark | Distributed through itch.io rather than a source repository; it benchmarks speed, so record it separately from accuracy. |
+| GBA RTC Test | Not integrated: the core has no cartridge RTC yet, so the test would have nothing to measure. |
 
 See [Contributing](../CONTRIBUTING.md#tools) for tool formatting and lint checks.
