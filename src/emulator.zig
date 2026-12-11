@@ -9,6 +9,7 @@
 const std = @import("std");
 const bus_mod = @import("core/bus.zig");
 const cheat_mod = @import("core/cheat.zig");
+const cycle_mod = @import("core/cycle.zig");
 const save_mod = @import("core/save.zig");
 const cpu_mod = @import("core/cpu.zig");
 const irq_mod = @import("core/irq.zig");
@@ -29,6 +30,12 @@ pub const Emulator = struct {
     /// Guest cycles retired so far; used by the tracing tools.
     total_cycles: u64,
     dma_irq: u16,
+    /// The cycle-stepped core; when enabled it executes instead of the
+    /// aggregate CPU.
+    cycle_core: cycle_mod.Core = undefined,
+    /// Run the cycle-stepped core. Experimental: it covers the ARM subset the
+    /// Mode 3 fixture uses.
+    use_cycle_core: bool = false,
     /// GameShark codes the host supplied; evaluated whenever the guest reaches
     /// the hook address the list names. Empty until a host loads one.
     cheats: cheat_mod.Cheat = .{},
@@ -56,6 +63,8 @@ pub const Emulator = struct {
         self.total_cycles = 0;
         self.dma_irq = 0;
         self.cheats = .{};
+        self.use_cycle_core = false;
+        self.cycle_core = cycle_mod.Core.init(&self.bus);
         self.hook = null;
     }
 
@@ -67,6 +76,11 @@ pub const Emulator = struct {
     /// Set a pressed-button bit mask in KEYINPUT order (bit 0 = A).
     pub fn setKeys(self: *Emulator, pressed: u10) void {
         self.bus.keys = pressed;
+    }
+
+    /// Run the cycle-stepped core instead of the aggregate CPU.
+    pub fn enableCycleCore(self: *Emulator) void {
+        self.use_cycle_core = true;
     }
 
     /// Execute guest instructions until the next frame boundary. On error,
@@ -95,6 +109,11 @@ pub const Emulator = struct {
             const stalled = self.dma_stall != 0;
             const cycles = if (stalled)
                 @min(self.dma_stall, video_mod.cycles_per_line - self.video.cycle % video_mod.cycles_per_line)
+            else if (self.use_cycle_core)
+                self.cycle_core.step() catch |err| {
+                    self.noteFault(pc);
+                    return err;
+                }
             else
                 self.cpu.step(&self.bus) catch |err| {
                     self.noteFault(pc);

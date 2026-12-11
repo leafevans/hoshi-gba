@@ -20,3 +20,9 @@ pub const System = machine_mod.System;
 pub const Frame = video_mod.Frame;
 pub const screen_width = video_mod.screen_width;
 pub const screen_height = video_mod.screen_height;
+
+test {
+    // The cycle-stepped core is not wired into the emulator yet; analysing it
+    // here keeps its tests in the default run.
+    _ = @import("core/cycle.zig");
+}

@@ -239,3 +239,15 @@ test "the experimental cycle model draws the same frames" {
     }
     try std.testing.expectEqualSlices(u16, default_emu.framebuffer(), cycle_emu.framebuffer());
 }
+
+test "the cycle-stepped core draws the Mode 3 block" {
+    const allocator = std.testing.allocator;
+    const emu = try allocator.create(gba.Emulator);
+    defer allocator.destroy(emu);
+    try emu.init(rom);
+    emu.enableCycleCore();
+    // The fixture clears VRAM, enables its display, then waits for VBlank, so a
+    // handful of frames carries the boot path and the first block.
+    try tickUntilBlock(emu, 112, 72, 0x001f, 20);
+    try std.testing.expectEqual(@as(u16, 0x001f), emu.framebuffer()[72 * gba.screen_width + 112]);
+}
