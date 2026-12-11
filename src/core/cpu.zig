@@ -194,6 +194,21 @@ pub const Cpu = struct {
         self.cpsr = (value & ~@as(u32, 0x1f)) | (self.cpsr & 0x1f);
     }
 
+    /// Enter the undefined-instruction exception. ARM7TDMI vectors to 0x04 in
+    /// ARM state with IRQ disabled, and LR holds the instruction after the
+    /// faulting one: BLX and coprocessor accesses are undefined on ARMv4T.
+    fn raiseUndefined(self: *Cpu) Error!u32 {
+        const old_cpsr = self.cpsr;
+        const return_addr = self.regs[15] +% (if (self.isThumb()) @as(u32, 2) else 4);
+        self.setMode(.undefined);
+        self.spsr = old_cpsr;
+        self.regs[14] = return_addr;
+        self.setFlag(flag_i, true);
+        self.setFlag(flag_t, false);
+        self.regs[15] = 0x0000_0004;
+        return 2;
+    }
+
     pub fn raiseIrq(self: *Cpu) void {
         const old_cpsr = self.cpsr;
         const return_addr = self.regs[15] +% 4;
@@ -733,8 +748,8 @@ pub const Cpu = struct {
         return armUnimplemented;
     }
 
-    fn armUnimplemented(_: *Cpu, _: *Bus, _: u32) Error!u32 {
-        return error.UnsupportedInstruction;
+    fn armUnimplemented(self: *Cpu, _: *Bus, _: u32) Error!u32 {
+        return self.raiseUndefined();
     }
 
     fn armBx(self: *Cpu, bus: *Bus, word: u32) Error!u32 {
@@ -1476,8 +1491,8 @@ pub const Cpu = struct {
         }
     }
 
-    fn thumbUnimplemented(_: *Cpu, _: *Bus, _: u16) Error!u32 {
-        return error.UnsupportedInstruction;
+    fn thumbUnimplemented(self: *Cpu, _: *Bus, _: u16) Error!u32 {
+        return self.raiseUndefined();
     }
 
     fn thumbShiftImm(self: *Cpu, _: *Bus, op: u16) Error!u32 {
@@ -2057,15 +2072,28 @@ test "Thumb BX returns to ARM and aligns the target" {
     try std.testing.expectEqual(@as(u32, 42), cpu.regs[2]);
 }
 
-test "Thumb BLX register encoding is not supported on ARMv4T" {
-    const rom = [_]u8{ 0x80, 0x47 }; // blx r0 on ARMv5T
+test "Thumb BLX register raises the undefined exception on ARMv4T" {
+    const rom = [_]u8{ 0x80, 0x47 }; // blx r0, an ARMv5T encoding
     var bus: Bus = .{ .rom = &rom };
     var cpu = Cpu.init();
     cpu.setFlag(Cpu.flag_t, true);
     cpu.regs[0] = bus_mod.rom_base + 4;
-    try std.testing.expectError(error.UnsupportedInstruction, cpu.step(&bus));
-    try std.testing.expect(cpu.isThumb());
-    try std.testing.expectEqual(bus_mod.rom_base, cpu.regs[15]);
+    _ = try cpu.step(&bus);
+    try std.testing.expectEqual(Mode.undefined, cpu.currentMode());
+    try std.testing.expect(!cpu.isThumb());
+    try std.testing.expectEqual(@as(u32, 0x0000_0004), cpu.regs[15]);
+    try std.testing.expectEqual(bus_mod.rom_base + 2, cpu.regs[14]);
+    try std.testing.expect(cpu.cpsr & Cpu.flag_i != 0);
+}
+
+test "a coprocessor instruction raises the undefined exception" {
+    const rom = [_]u8{ 0x10, 0x0e, 0x10, 0xee }; // mrc p14, 0, r0, c0, c0, 0
+    var bus: Bus = .{ .rom = &rom };
+    var cpu = Cpu.init();
+    _ = try cpu.step(&bus);
+    try std.testing.expectEqual(Mode.undefined, cpu.currentMode());
+    try std.testing.expectEqual(@as(u32, 0x0000_0004), cpu.regs[15]);
+    try std.testing.expectEqual(bus_mod.rom_base + 4, cpu.regs[14]);
 }
 
 test "ARM and Thumb register ROR distinguish zero and multiples of 32" {

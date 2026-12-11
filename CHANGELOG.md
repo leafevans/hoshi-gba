@@ -69,4 +69,8 @@ This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) an
 - Frames now draw each visible line at its HBlank instead of capturing VRAM once at the frame boundary.
 - The desktop SDL3 frontend was removed; the product targets Android.
 
+### Fixed
+
+- Thumb BLX and coprocessor encodings raise the ARM7TDMI undefined-instruction exception (vector 0x04) instead of stopping the host, so a guest that executes one no longer aborts the emulator. The two gba-tests ROMs that used to abort now run to completion.
+
 There have been no releases yet.
