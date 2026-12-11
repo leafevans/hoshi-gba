@@ -215,3 +215,10 @@ reads 476 cycles and the cycle model 470, i.e. basic loop fetch throughput is
 already aligned between the two models. The C-loop cluster (410) therefore
 comes from its specific instruction mix (memory operations plus branch), not
 from generic loop fetching.
+### Memory loop probe
+
+`tests/fixtures/probes/loop_mem_probe` adds an IWRAM load and store to the loop
+body. The legacy model reads 604 cycles and the cycle model 613, a 1.5% gap;
+still far below the C-loop cluster delta, so the C-loop gap comes from its much
+richer body (multiple literal-pool loads and register pressure), not from
+adding single memory operations to a loop.
