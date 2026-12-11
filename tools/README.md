@@ -166,9 +166,14 @@ measured body about 0.1-0.4 cycles per turn faster than the hardware table
 
 Standing the loop body up on its own in IWRAM gives exactly the documented
 one/three/one/three cycle sequence, eight cycles per turn, so the instructions
-themselves are not short. The real loop is interrupted: the handler runs inside
-the measured window and the turns are counted around it, so the residual is
-interrupt-entry accounting rather than timer or fetch cost.
+themselves are not short.
+
+The obvious missing ARM7TDMI feature is the load-use interlock, since the loop
+loads a register and tests it immediately. Implementing it (one internal cycle
+when the next instruction reads the loaded register) costs the suite far more
+than it explains: Timing drops to 2000/2020, Timer IRQ to 69/90, SIO timing to
+0/4 and count-up to 400/936, so it was reverted. The remaining count-up gap stays
+open with the loop body and the timer both pinned by tests.
 
 The r94 Timer count-up section reads its expected values from the mGBA suite
 source ([src/timers.c](https://github.com/mgba-emu/suite/blob/master/src/timers.c)).
