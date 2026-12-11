@@ -1161,7 +1161,7 @@ pub const Cpu = struct {
         _ = self.creditPrefetch(bus, @intCast(internal));
         // The cartridge cannot prefetch past the buffer during a long multiply;
         // the internal cycles beyond the covered ones stay visible.
-        const extra: u32 = if (slowSequentialSlot(bus) and internal > 3) internal - 3 else 0;
+        const extra: u32 = if (!bus.use_fetch_unit and slowSequentialSlot(bus) and internal > 3) internal - 3 else 0;
         return 1 + internal + extra;
     }
 
@@ -1205,10 +1205,12 @@ pub const Cpu = struct {
         const internal = multiplyCycles(s_val, signed) + if (accumulate) @as(u32, 2) else 1;
         _ = self.creditPrefetch(bus, @intCast(internal));
         var extra: u32 = 0;
-        if (slowSequentialSlot(bus)) {
-            if (internal > 3) extra = internal - 3;
-        } else if (bus.waitstates.prefetch and accumulate and internal > 5) {
-            extra = internal - 5;
+        if (!bus.use_fetch_unit) {
+            if (slowSequentialSlot(bus)) {
+                if (internal > 3) extra = internal - 3;
+            } else if (bus.waitstates.prefetch and accumulate and internal > 5) {
+                extra = internal - 5;
+            }
         }
         return 1 + internal + extra;
     }

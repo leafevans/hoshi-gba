@@ -86,9 +86,10 @@ until the exit criteria below are met.
 Ordered by measured absolute delta, each step conditional on the wait-state
 slot or region it belongs to (global constants were tried and rejected):
 
-1. long multiply internal cycles (umlal 144, umull 104, smlal 96, smull 56):
-   subtract one internal cycle only under the existing `slowSequentialSlot`
-   conditions; re-run `timing-deltas.py --group` after each handler.
+1. long multiply internal cycles: DONE. The slot `extra` cycles that the legacy
+   model needs are not needed by the cycle model at all (the deltas matched the
+   `extra` formula exactly); zeroing them under `use_fetch_unit` removes the
+   whole multiply cluster and moves the delta total from 1958 to 1848.
 2. block transfer internal cycles (ldmia 191, stmia 46): add the missing
    internal cycles under the same slot conditions.
 3. single load/store internal cycles (ldr 134, str 44).
