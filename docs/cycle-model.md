@@ -222,3 +222,10 @@ body. The legacy model reads 604 cycles and the cycle model 613, a 1.5% gap;
 still far below the C-loop cluster delta, so the C-loop gap comes from its much
 richer body (multiple literal-pool loads and register pressure), not from
 adding single memory operations to a loop.
+### Literal-pool loop probe
+
+`tests/fixtures/probes/loop_lit_probe` reads two ROM constants per iteration.
+The legacy model reads 892 cycles and the cycle model 919 (+3%), still far
+below the C-loop gap (+102 in the slow slot). Before adding more probe shapes,
+check whether the suite executes `CLoop` from IWRAM or EWRAM for some of its
+configurations (the region would change the fetch path entirely).
