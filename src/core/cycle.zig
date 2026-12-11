@@ -1090,3 +1090,15 @@ test "the division service returns through the link register" {
     try std.testing.expectEqual(@as(u32, 0x0800_0004), core.regs[14]);
     try std.testing.expect(cycles >= 4);
 }
+
+test "a timer sees the instruction's cycles in order" {
+    const rom = [_]u8{ 0x00, 0x00, 0xa0, 0xe1 }; // mov r0, r0
+    var bus: Bus = .{ .rom = &rom };
+    // TM0 free-runs at the slowest prescaler through the data bus.
+    try bus.write(u16, 0x0400_0100, 0);
+    try bus.write(u16, 0x0400_0102, 0x0080);
+    var core = Core.init(&bus);
+    const cycles = try core.step();
+    const counter = try bus.read(u16, 0x0400_0100);
+    try std.testing.expect(counter == cycles or counter + 1 == cycles);
+}
