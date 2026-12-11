@@ -537,8 +537,10 @@ pub const Bus = struct {
                     if (T == u32 and !is_control) {
                         self.timers.writeReload(idx, @truncate(value));
                         self.timers.writeControl(idx, @truncate(value >> 16));
+                        self.irq_flags |= self.timers.takeEdgeIrq();
                     } else if (is_control) {
                         self.timers.writeControl(idx, @truncate(value));
+                        self.irq_flags |= self.timers.takeEdgeIrq();
                     } else {
                         self.timers.writeReload(idx, @truncate(value));
                     }

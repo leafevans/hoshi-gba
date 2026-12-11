@@ -14,6 +14,8 @@ pub const Timers = struct {
     /// Channels that overflowed during the last advance, one bit each. Direct
     /// sound clocks its FIFOs from timer 0/1 overflows.
     last_overflows: u4 = 0,
+    /// Timer IRQ bits raised by the last `writeControl` enable edge.
+    edge_irq: u16 = 0,
 
     pub const Channel = struct {
         counter: u16 = 0,
@@ -92,14 +94,48 @@ pub const Timers = struct {
         }
     }
 
+    /// Write TMxCNT_H. An enable edge that overflows records its IRQ bits in
+    /// `edge_irq` for the caller to collect with `takeEdgeIrq`.
     pub fn writeControl(self: *Timers, index: u2, value: u16) void {
         const ch = &self.channels[index];
         const was_enabled = ch.enabled();
+        self.edge_irq = 0;
         ch.control = value & Channel.writable_bits;
-        if (!was_enabled and ch.enabled()) {
+        if (was_enabled or !ch.enabled()) return;
+        // Enabling a timer loads the reload value into the counter one cycle
+        // later. A /1 counter that already holds 0xFFFF ticks and overflows in
+        // that cycle, before the load lands, and can clock the cascade
+        // (NanoBoyAdvance issue 331, ares steps the timer before the reload
+        // latch). Slower prescalers only reach the edge when the free-running
+        // prescaler aligns, a phase this model does not track, so the rule
+        // stays on the /1 path.
+        const cascading = index != 0 and ch.cascade();
+        if (cascading or ch.prescalerShift() != 0 or ch.counter != 0xffff) {
             ch.counter = ch.reload;
             ch.prescaler_cycles = 0;
+            return;
         }
+        const overflows = tickChannel(ch, 1);
+        ch.counter = ch.reload;
+        ch.prescaler_cycles = 0;
+        if (ch.irqEnabled()) self.edge_irq |= irq_mod.timer(index);
+        var propagate = overflows;
+        var next: usize = @as(usize, index) + 1;
+        while (propagate != 0 and next < self.channels.len) : (next += 1) {
+            const cascade = &self.channels[next];
+            if (!cascade.enabled() or !cascade.cascade()) break;
+            propagate = tickChannel(cascade, propagate);
+            if (propagate != 0 and cascade.irqEnabled()) {
+                self.edge_irq |= irq_mod.timer(@intCast(next));
+            }
+        }
+    }
+
+    /// Take the IRQ bits the last enable edge raised, if any.
+    pub fn takeEdgeIrq(self: *Timers) u16 {
+        const irq = self.edge_irq;
+        self.edge_irq = 0;
+        return irq;
     }
 
     pub fn enabledMask(self: *const Timers) u4 {
@@ -308,4 +344,31 @@ test "Timer reload write while running takes effect on next overflow" {
     try std.testing.expectEqual(@as(u16, 0xffff), timers.readHalf(0, false));
     _ = timers.advance(1); // Overflow -> loads new reload 0x1234
     try std.testing.expectEqual(@as(u16, 0x1234), timers.readHalf(0, false));
+}
+
+test "a /1 timer enabled at 0xFFFF overflows before the reload lands" {
+    var timers: Timers = .{};
+    timers.writeReload(0, 0xffff);
+    timers.writeControl(0, 0x0080); // Enable, /1
+    _ = timers.advance(1); // 0xFFFF -> 0, overflow, reload 0xFFFF
+    timers.writeControl(0, 0); // Stop; the counter keeps 0xFFFF
+    timers.writeReload(0, 0);
+
+    // The enable edge ticks the old counter before the load: the overflow and
+    // its IRQ happen there, and the counter then reads the reload value.
+    timers.writeControl(0, 0x00c0); // Enable with IRQ, reload 0
+    try std.testing.expectEqual(irq_mod.timer0, timers.takeEdgeIrq());
+    try std.testing.expectEqual(@as(u16, 0), timers.readHalf(0, false));
+    try std.testing.expectEqual(@as(u16, 0), timers.advance(1));
+    try std.testing.expectEqual(@as(u16, 1), timers.readHalf(0, false));
+}
+
+test "a /1 timer enabled below 0xFFFF starts from the reload value" {
+    var timers: Timers = .{};
+    timers.writeReload(0, 0x1234);
+    timers.writeControl(0, 0x0080);
+    try std.testing.expectEqual(@as(u16, 0), timers.takeEdgeIrq());
+    try std.testing.expectEqual(@as(u16, 0x1234), timers.readHalf(0, false));
+    try std.testing.expectEqual(@as(u16, 0), timers.advance(1));
+    try std.testing.expectEqual(@as(u16, 0x1235), timers.readHalf(0, false));
 }
