@@ -70,6 +70,12 @@ misses.
 - **Misc edge:** five results differ on the official r94 ROM: the DMA prefetch
   break position and four HBlank measurements. The r94 SRAM log prints the
   expected value before the observed one despite its `Got` label.
+- **Open bus:** the model keeps two values, the CPU's prefetched word and a DMA
+  latch, and picks between them with a one-instruction flag. Hardware keeps one
+  value, driven by whichever access last used the bus, so a DMA read from the
+  unmapped I/O hole returns whatever the last access carried. The split matches
+  the mGBA open-bus cases but not Hades `dma-latch` 3 and 4, which ask for the
+  last driver; unifying it would move every open-bus case at once.
 - **Video:** six of seven cases are pixel-exact. `Layer toggle 2` differs by two
   pixels at the start of row 65 across seven consecutive captures. The fixture
   expects the backdrop there but retained samples appear at the start of row 146.

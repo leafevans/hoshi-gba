@@ -79,6 +79,10 @@ First release to be tagged `0.1.0`.
 - An interrupt raised after the guest clears the old `IF` bit, or while another
   is in flight, is no longer lost; `REG_IF` is acknowledged when the BIOS stub
   returns.
+- A `/1` timer enabled with its counter already at `0xFFFF` overflows in the
+  enable cycle, before the reload value is loaded, so it clocks the cascade and
+  raises its interrupt the way hardware does. `hw-test`'s
+  `timer/tick-before-reload` passes.
 - The post-boot flag at `0x04000300` reads as set and ignores writes; `HALTCNT`
   reads back as zero.
 - VRAM follows DISPCNT's mode for out-of-range addresses, and the bitmap modes
