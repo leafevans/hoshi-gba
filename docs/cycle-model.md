@@ -246,3 +246,11 @@ not slower on dense sequential fetch, so the C-loop gap is not explained by
 instruction count alone either. The remaining difference is likely that the
 compiled C body is far longer per iteration (30+ instructions) and mixes the
 literal loads, which is the next probe shape to try (a 24-32 instruction body).
+### Long-body loop probe
+
+`tests/fixtures/probes/loop_long_probe` runs 24 instructions before the branch
+in the slow slot: legacy 1756, cycle model 1730. Even a C-sized body does not
+reproduce the C-loop gap (the cycle model is still faster here). The next step
+is therefore not another guessed probe shape: dump the actual disassembly of
+the suite's `CLoop` body from `suite.gba` and replay that exact instruction
+sequence in a probe/unit test.
