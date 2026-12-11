@@ -89,6 +89,7 @@ pub const Emulator = struct {
             // Timer writes charge their first cycle before changing registers.
             const ticked = self.bus.ticked;
             self.bus.ticked = 0;
+            const unticked_cycles = cycles -| ticked;
             const charge = self.bus.timer_write_charge;
             self.bus.timer_write_charge = 0;
             self.bus.timer_phase = 0;
@@ -101,8 +102,8 @@ pub const Emulator = struct {
             // Direct sound plays one FIFO sample per selected timer overflow.
             if (self.bus.timers.last_overflows & 1 != 0) self.bus.sound.timerOverflow(0);
             if (self.bus.timers.last_overflows & 2 != 0) self.bus.sound.timerOverflow(1);
-            self.bus.sound.advance(cycles);
-            self.bus.sio.advance(cycles);
+            self.bus.sound.advance(unticked_cycles);
+            self.bus.sio.advance(unticked_cycles);
             if (self.bus.sio.takeIrq()) self.bus.irq_flags |= irq_mod.serial;
             // Direct sound refills its FIFO with DMA1/2 in "special" timing.
             if (self.bus.sound.fifoNeedsRefill(0)) self.bus.dma.triggerSpecial(1);

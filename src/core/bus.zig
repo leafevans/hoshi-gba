@@ -201,6 +201,8 @@ pub const Bus = struct {
     pub fn tick(self: *Bus, cycles: u32) void {
         if (cycles == 0) return;
         self.advanceTimers(self.now + self.ticked, cycles, 0);
+        self.sio.advance(cycles);
+        self.sound.advance(cycles);
         self.ticked +|= cycles;
     }
 
@@ -246,7 +248,7 @@ pub const Bus = struct {
     /// Halfword and word reads align the address down; ARM7TDMI rotates
     /// unaligned word reads (handled by the CPU for LDR, or here if needed).
     pub fn read(self: *Bus, comptime T: type, address: u32) Error!T {
-        if (self.use_fetch_unit and self.in_execution and self.waitstates.prefetch) self.tick(1);
+        if (self.use_fetch_unit and self.in_execution and self.waitstates.prefetch and isRamAddress(address)) self.tick(1);
         const aligned = address & ~@as(u32, @sizeOf(T) - 1);
         if (self.routesEeprom(aligned)) return @truncate(try self.readEepromHalf());
         if (aligned >= rom_base and aligned < 0x0e00_0000) {
@@ -337,8 +339,7 @@ pub const Bus = struct {
 
     /// Write a value of type T (u8, u16, or u32) to the guest bus.
     /// Halfword and word writes force-align the address down.
-    pub fn write(self: *Bus, comptime T: type, address: u32, value: T) Error!void {
-        if (self.use_fetch_unit and self.in_execution) self.tick(1);
+    fn writeInner(self: *Bus, comptime T: type, address: u32, value: T) Error!void {
         const aligned = address & ~@as(u32, @sizeOf(T) - 1);
         if (self.routesEeprom(aligned)) {
             try self.writeEepromHalf(@truncate(value), 1);
@@ -633,6 +634,17 @@ pub const Bus = struct {
         if (region == 6 and self.vramUnmapped(aligned)) return;
         const slice = self.ramSlice(aligned) catch return;
         std.mem.writeInt(T, slice[0..@sizeOf(T)], value, .little);
+    }
+    fn isRamAddress(address: u32) bool {
+        const region = address >> 24;
+        return region == 2 or region == 3;
+    }
+
+    /// A store takes effect before its access cycle is counted, so a timer or
+    /// serial transfer it starts does not see that cycle.
+    pub fn write(self: *Bus, comptime T: type, address: u32, value: T) Error!void {
+        try self.writeInner(T, address, value);
+        if (self.use_fetch_unit and self.in_execution and isRamAddress(address)) self.tick(1);
     }
 
     // Display status bits 0-2 map to IF bits 0-2 and enables 3-5.

@@ -56,10 +56,11 @@ What exists on the branch:
   differences from an r94 run's SRAM log, so the model can be calibrated entry
   by entry.
 
-Current measurements with the switch on: r94 Timing 1371/2020 with 649 failing
-entries (absolute delta total 1957), deltas concentrated at plus or minus 1-5
-cycles, while the SIO timing section regresses to 0/4 until the serial accesses
-are clocked in the right order; the alyosha prefetcher
+Current measurements with the switch on: r94 Timing 1369/2020 with 651 failing
+entries (absolute delta total 1962) and the SIO timing section stays at 4/4. The
+cycle clock currently ticks RAM data accesses only (a write ticking after the
+access, so a timer or serial transfer it starts does not see that cycle);
+ticking I/O accesses as well shifts the serial timing by a cycle. the alyosha prefetcher
 cluster is still 18 failing / 1 passing, and the probe reads 7 cycles with the
 prefetcher off and 0 with it on (hardware's equivalent window is roughly 7 and
 4). The remaining gap is the cost of a prefetch hit when the buffer is empty:
