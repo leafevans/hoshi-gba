@@ -192,6 +192,13 @@ prescaler 64/256/1024 configurations, while the matching `1xv`/`16xv` timer
 readings pass; that points at instruction fetch cost inside the measured loop
 rather than at preset-cascade semantics.
 
+The alyosha prefetcher cluster was measured the same way: the emulator's first
+timer read against the suite's expected value gives deltas of -9, 0, +2, +3, +5,
+-1, -6 and -9 cycles across the ROMs. The signs disagree, so no single fetch or
+buffer rule explains them; matching the cluster needs the cartridge prefetcher
+modelled per cycle together with the instruction pipeline, which is the same
+whole-machine exactness the timer count-up section needs.
+
 Two hw-test cases conflict with the mGBA timing section and stay open for that
 reason. `bus/128kb-boundary` expects an immediate transfer from IWRAM code to
 occupy the bus, while the mGBA suite's `Trivial DMA`/`Short DMA` cases in the
