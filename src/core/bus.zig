@@ -130,6 +130,9 @@ pub const Bus = struct {
     /// Cycles of the current instruction that already reached the timer clock
     /// and the prefetch burst.
     ticked: u32 = 0,
+    /// True while an instruction handler runs, so data accesses tick the
+    /// instruction clock and instruction prefetches do not.
+    in_execution: bool = false,
     /// Absolute cycle at which each channel's pending timer interrupt becomes
     /// deliverable (zero when that channel has no request in flight).
     timer_irq_at: [4]u64 = @splat(0),
@@ -243,6 +246,7 @@ pub const Bus = struct {
     /// Halfword and word reads align the address down; ARM7TDMI rotates
     /// unaligned word reads (handled by the CPU for LDR, or here if needed).
     pub fn read(self: *Bus, comptime T: type, address: u32) Error!T {
+        if (self.use_fetch_unit and self.in_execution and self.waitstates.prefetch) self.tick(1);
         const aligned = address & ~@as(u32, @sizeOf(T) - 1);
         if (self.routesEeprom(aligned)) return @truncate(try self.readEepromHalf());
         if (aligned >= rom_base and aligned < 0x0e00_0000) {
@@ -334,6 +338,7 @@ pub const Bus = struct {
     /// Write a value of type T (u8, u16, or u32) to the guest bus.
     /// Halfword and word writes force-align the address down.
     pub fn write(self: *Bus, comptime T: type, address: u32, value: T) Error!void {
+        if (self.use_fetch_unit and self.in_execution) self.tick(1);
         const aligned = address & ~@as(u32, @sizeOf(T) - 1);
         if (self.routesEeprom(aligned)) {
             try self.writeEepromHalf(@truncate(value), 1);

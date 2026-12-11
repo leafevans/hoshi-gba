@@ -420,7 +420,9 @@ pub const Cpu = struct {
             } else {
                 bus.timer_phase = fetch;
             }
+            bus.in_execution = true;
             const cycles = try thumb_table[half >> 6](self, bus, half);
+            bus.in_execution = false;
             return self.finish(bus, pc, half, fetch, cycles);
         }
         self.pipeline_pc = pc +% 8;
@@ -438,6 +440,8 @@ pub const Cpu = struct {
             self.regs[15] = pc +% 4;
             return 1 + fetch;
         }
+        bus.in_execution = true;
+        defer bus.in_execution = false;
         const idx = (((word >> 20) & 0xff) << 4) | ((word >> 4) & 0xf);
         const glitched = self.ldm_glitch_pending;
         self.ldm_glitch_pending = false;
