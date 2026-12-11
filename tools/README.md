@@ -168,6 +168,16 @@ Standing the loop body up on its own in IWRAM gives exactly the documented
 one/three/one/three cycle sequence, eight cycles per turn, so the instructions
 themselves are not short.
 
+The count-up differences resolve cleanly into a prescaler phase: against the
+suite table the first interrupt comes 56, 184 and 184 cycles early at prescaler
+64, 256 and 1024, and those map onto one absolute phase (184 mod 1024). The
+hardware prescaler therefore free-runs on the system clock, while the emulator
+clears the phase on enable. Seeding the phase from the emulator's own cycle does
+not work because the emulator's absolute cycle has drifted tens of cycles from
+the hardware run the table was recorded on (the two calibration points disagree
+by 18 cycles), so matching this section needs whole-machine cycle exactness
+rather than a local model.
+
 The obvious missing ARM7TDMI feature is the load-use interlock, since the loop
 loads a register and tests it immediately. Implementing it (one internal cycle
 when the next instruction reads the loaded register) costs the suite far more
