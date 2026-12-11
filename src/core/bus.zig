@@ -183,7 +183,12 @@ pub const Bus = struct {
     fn timerStartOffset(self: *const Bus) i32 {
         const wide = !self.code_thumb;
         const seq = self.waitstates.seq(self.code_addr, wide);
-        if (self.waitstates.prefetch) return if (seq > 0) -1 else 0;
+        if (self.waitstates.prefetch) {
+            // The cycle-level unit accounts its own start phase; the legacy
+            // credit model needs the one-cycle head start it was tuned with.
+            if (self.use_fetch_unit) return 0;
+            return if (seq > 0) -1 else 0;
+        }
         return @as(i32, @intCast(self.waitstates.nonseq(self.code_addr, wide))) - @as(i32, @intCast(seq));
     }
 
