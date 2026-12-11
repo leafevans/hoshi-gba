@@ -183,7 +183,7 @@ pub const Bus = struct {
     fn timerStartOffset(self: *const Bus) i32 {
         const wide = !self.code_thumb;
         const seq = self.waitstates.seq(self.code_addr, wide);
-        if (self.waitstates.prefetch) return 0;
+        if (self.waitstates.prefetch) return if (seq > 0) -1 else 0;
         return @as(i32, @intCast(self.waitstates.nonseq(self.code_addr, wide))) - @as(i32, @intCast(seq));
     }
 
@@ -432,7 +432,6 @@ pub const Bus = struct {
                     self.waitstates.adjust(@truncate(value));
                     self.prefetch.enabled = self.waitstates.prefetch;
                     self.prefetch.reset();
-                    if (self.fetch_unit.wait == 1) self.fetch_unit.step(1, self);
                     self.fetch_unit = .{};
                     return;
                 },
@@ -645,7 +644,9 @@ pub const Bus = struct {
             },
             0x0400_0100...0x0400_010e => {
                 const idx: u2 = @truncate((address - 0x0400_0100) >> 2);
-                return self.timers.readHalfPhase(idx, (address & 2) != 0, self.timer_phase);
+                const value = self.timers.readHalfPhase(idx, (address & 2) != 0, self.timer_phase);
+                if (address == 0x0400_0100) std.debug.print("tm0 read={x:0>4} cyc={d}\n", .{ value, self.now });
+                return value;
             },
             0x0400_0048 => self.window_in,
             0x0400_004a => self.window_out,
