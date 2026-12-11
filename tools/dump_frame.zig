@@ -114,6 +114,14 @@ pub fn main(init: std.process.Init) !void {
         try runKeyed(emu, args[3..]);
         return;
     }
+    if (is(args[1], "--trace-store-r0")) {
+        if (args.len < 5) return error.InvalidArguments;
+        store_r0_pc = try std.fmt.parseInt(u32, args[2], 0);
+        const emu = try loadRom(init, args[3], null);
+        emu.hook = traceStoreR0;
+        try runKeyed(emu, args[4..]);
+        return;
+    }
     if (is(args[1], "--trace-timer")) {
         if (args.len < 3) return error.InvalidArguments;
         const emu = try loadRom(init, args[2], null);
@@ -225,6 +233,15 @@ fn traceSio(emu: *const gba.Emulator) void {
         measuring = false;
     }
     serial_trace = .{ .cycle = cycle, .remaining = sio.remaining, .measuring = measuring };
+}
+
+var store_r0_pc: u32 = 0;
+
+/// Print R0 when the guest reaches a chosen instruction; suite measurements
+/// store their loop counters this way, so the trace gives exact sums.
+fn traceStoreR0(emu: *const gba.Emulator) void {
+    if (emu.cpu.regs[15] != store_r0_pc) return;
+    std.debug.print("store r0={d} pc={x:0>8} cyc={d}\n", .{ emu.cpu.regs[0], store_r0_pc, emu.total_cycles });
 }
 
 var last_control: u16 = 0;

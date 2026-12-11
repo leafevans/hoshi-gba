@@ -146,6 +146,13 @@ console-specific model, so they stay as known gaps rather than guessed passes.
 
 ## Additional coverage
 
+The count-up loop sums were measured with `--trace-store-r0` at the two suite
+instructions that store them (0x03000730 and 0x030007BC) and compared against the
+suite's own table: the model runs 1-16 loop turns long on the prescaler 64/256/1024
+configurations. Making the prescaler free-run instead of clearing it on enable
+regressed the section to 484/936, so the phase reset is right and the remaining
+gap is in loop instruction cost.
+
 The r94 Timer count-up section reads its expected values from the mGBA suite
 source ([src/timers.c](https://github.com/mgba-emu/suite/blob/master/src/timers.c)).
 Its remaining failures are all `1xs`/`16xs` loop iteration counts on the
