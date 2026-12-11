@@ -96,7 +96,7 @@ pub const Emulator = struct {
             if (ticked == 0) {
                 self.bus.advanceTimers(self.bus.now + charge, cycles -| charge, started);
             } else {
-                self.bus.advanceTimers(self.bus.now + ticked, (cycles -| ticked) -| charge, 0);
+                self.bus.advanceTimers(self.bus.now + ticked, (cycles -| ticked) -| charge, started);
             }
             // Direct sound plays one FIFO sample per selected timer overflow.
             if (self.bus.timers.last_overflows & 1 != 0) self.bus.sound.timerOverflow(0);

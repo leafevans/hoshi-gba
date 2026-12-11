@@ -413,7 +413,13 @@ pub const Cpu = struct {
             // After an internal load, the prefetch buffer serves the next ALU
             // instruction in the slow slots, so its fetch costs one cycle less.
             if (self.previous_internal_load and slowSequentialSlot(bus) and !thumbUsesMemory(half)) fetch -|= 1;
-            bus.timer_phase = fetch;
+            if (bus.use_fetch_unit) {
+                // Take the fetch cycles through the instruction clock instead of
+                // the timer-phase shortcut.
+                bus.tick(fetch);
+            } else {
+                bus.timer_phase = fetch;
+            }
             const cycles = try thumb_table[half >> 6](self, bus, half);
             return self.finish(bus, pc, half, fetch, cycles);
         }
@@ -423,7 +429,11 @@ pub const Cpu = struct {
         bus.open_bus = @truncate(bus.prefetch_word);
         self.instruction = word;
         const fetch = self.fetchWait(bus, pc, true);
-        bus.timer_phase = fetch;
+        if (bus.use_fetch_unit) {
+            bus.tick(fetch);
+        } else {
+            bus.timer_phase = fetch;
+        }
         if (!self.condition(@truncate(word >> 28))) {
             self.regs[15] = pc +% 4;
             return 1 + fetch;
