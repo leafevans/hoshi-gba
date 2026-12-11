@@ -32,15 +32,23 @@ fn transferUnit(bus: anytype, ch: *Dma.Channel, src_ctrl: u2, dst_ctrl: u2, rema
             }
         }
     } else if (ch.is32Bit()) {
+        // A word transfer latches whatever the read drives, including open bus,
+        // and writes the latch; only a driven read replaces the bus latch the
+        // instruction after the transfer sees.
         const open_bus = bus.dmaOpenBus(u32, src);
-        const value = try bus.readDma(u32, src);
-        try bus.write(u32, dst, value);
-        if (!open_bus) bus.dma_bus = value;
+        ch.latch = try bus.readDma(u32, src);
+        try bus.write(u32, dst, ch.latch);
+        if (!open_bus) bus.dma_bus = ch.latch;
     } else {
-        const open_bus = bus.dmaOpenBus(u16, src);
-        const value = try bus.readDma(u16, src);
+        // Halfword transfers latch only sources at or above EWRAM, duplicating
+        // the half into both lanes; the destination's alignment picks the lane.
+        if (src >= 0x0200_0000) {
+            const half = try bus.readDma(u16, src);
+            ch.latch = @as(u32, half) | (@as(u32, half) << 16);
+        }
+        const value: u16 = @truncate(ch.latch >> @as(u5, @intCast((dst & 2) * 8)));
         try bus.write(u16, dst, value);
-        if (!open_bus) bus.dma_bus = @as(u32, value) | (@as(u32, value) << 16);
+        if (src >= 0x0200_0000) bus.dma_bus = (ch.latch & 0xffff) | (ch.latch << 16);
     }
     // The cartridge bus always streams forward: the GBA ignores the source
     // control bits for ROM sources, which the test suite checks.
@@ -68,6 +76,8 @@ pub const Dma = struct {
         count: u16 = 0,
         control: u16 = 0,
 
+        /// 32-bit data latch: the value a read from unreadable space returns.
+        latch: u32 = 0,
         internal_src: u32 = 0,
         internal_dst: u32 = 0,
         internal_count: u32 = 0,
