@@ -96,12 +96,34 @@ python -B tools/compat/run_jsmolka.py --profile png183 --suite .zig-cache/png183
 | Profile | ROM manifest | Pass | Guest fail | Undetermined | Runner error |
 | --- | --- | ---: | ---: | ---: | ---: |
 | [jsmolka](https://github.com/jsmolka/gba-tests) | [13 ROMs](compat/jsmolka-roms.json) | 8 | 2 | 3 | 0 |
-| [Alyosha](https://github.com/alyosha-tas/gba-tests) | [133 ROMs](compat/alyosha-roms.json) | 29 | 91 | 11 | 2 |
-| [png183](https://github.com/png183/gba-tests) | [60 ROMs](compat/png183-roms.json) | 8 | 41 | 7 | 4 |
+| [Alyosha](https://github.com/alyosha-tas/gba-tests) | [133 ROMs](compat/alyosha-roms.json) | 29 | 91 | 13 | 0 |
+| [png183](https://github.com/png183/gba-tests) | [60 ROMs](compat/png183-roms.json) | 8 | 42 | 10 | 0 |
 
 These are ROM-level results using built-in HLE, not per-instruction scores.
 An unrecognized screen is not a pass. Keep unsafe ROMs in emulation and
 follow the upstream hardware warnings.
+
+## Screen-read suites
+
+hw-test and Hades print their results through the libgba console, so the runner
+reads the 240x160 frame, locates the glyph table inside the ROM, and decodes the
+text; no OCR model or font copy is involved. Fetch a checkout, check out the
+pinned commit from the manifest, and run:
+
+```powershell
+git clone https://github.com/nba-emu/hw-test.git .zig-cache/hwt
+python -B tools/compat/run_screen_suite.py --profile hw-test --suite .zig-cache/hwt --core zig-out/bin/hoshi_dump_frame.exe --out .zig-cache/hwtest-check --revision $(git rev-parse HEAD)
+```
+
+| Profile | ROM manifest | Pass | Guest fail | Undetermined | Runner error |
+| --- | --- | ---: | ---: | ---: | ---: |
+| [NanoBoyAdvance hw-test](https://github.com/nba-emu/hw-test) | [17 ROMs](compat/screen-suite-roms.json) | 2 | 8 | 7 | 0 |
+| [Hades-Tests](https://github.com/hades-emu/Hades-Tests) | [10 ROMs](compat/screen-suite-roms.json) | 1 | 9 | 0 | 0 |
+
+Superseded cases live in hw-test's `archive` directory and are not scored. A
+screen with no console text (pixel comparisons) or a menu that waits for input is
+undetermined, not a pass. The Hades cheat-device cases need a cheat engine, which
+the core does not implement.
 
 ## Additional coverage
 
@@ -110,8 +132,7 @@ results or requiring external ROMs in CI.
 
 | Test | Integration status |
 | --- | --- |
-| NanoBoyAdvance hw-test | Not integrated; pin the cases and verify their expected results first. |
-| Hades-Tests | Not integrated; identify the result protocol for each case. |
+| AGBEEG Aging | Not integrated; requires a locally supplied ROM and diagnostic checklist. |
 | AGBEEG Aging | Not integrated; requires a locally supplied ROM and diagnostic checklist. |
 | AGS Aging Cart decompilation | Test-logic reference; run a locally supplied diagnostic ROM separately. |
 | CiroteMark | Not integrated; record performance metrics separately from accuracy. |

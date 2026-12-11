@@ -1,0 +1,41 @@
+{
+  "hw-test": {
+    "repo": "nba-emu/hw-test",
+    "commit": "3932a0e54dbb5d94b84798d2d5e462e080b95599",
+    "roms": {
+      "bus/128kb-boundary/128kb-boundary.gba": "e4397b9d87fd8f3f9e77ef02f8bd3ba326897849fd6e832f7e805c1e1b64b8b1",
+      "dma/burst-into-tears/burst-into-tears.gba": "803ce6e7d444ad4a1397fb12bee1e2144aa5e95731ff31e9c2d68077e45958ce",
+      "dma/force-nseq-access/force-nseq-access.gba": "e623d15dc8962731f38e5a467689f88cf49a270d367cbbb970203d11f186eb8b",
+      "dma/latch/latch.gba": "4e3a6510d30a67afe1b0e8bc8de4676bbbabeef5c0f0f3e960ff25c4c082373b",
+      "dma/start-delay/start-delay.gba": "dfd922caac35579b1ea2ef60aa2c12b92f7025ae9f17c75fee053f2c870ed9c8",
+      "haltcnt/haltcnt.gba": "819b7968c4dc781b868eb2b97c12c17773d7cadd2e54fdd2a934112b1f191374",
+      "irq/irq-delay/irq-delay.gba": "70d36ec5765f21a6a1690a14fe046d377f51283901a6d15958ca0b5a6147b125",
+      "ppu/bgpd/bgpd.gba": "beafeec621abd2dc9dd4cb8e0bf310c2b8c69ee0295945506dc74b19767016c3",
+      "ppu/bgx/bgx.gba": "4c27a5091974980b73128bbe5ba86c99ab6779b649352e5973363e0b17dcf304",
+      "ppu/dispcnt-latch/dispcnt-latch.gba": "77672a9940828a6d0a4facbf8af6caef80dae3298c72d4a9ff088bddbaa05618",
+      "ppu/greenswap/greenswap.gba": "17c5701b342525515c0278f504d812fc6fa028ae542c1a25cb79c0d794e44880",
+      "ppu/ram-access-timing/ram-access-timing.gba": "b7a7b370721c771c6ccf9e1a338b475e1881890f37d5c9a672bc67e92b89de12",
+      "ppu/sprite-hmosaic/sprite-hmosaic.gba": "792fe1398ffa6f94c9096559d9f5babad2d5a3fdb48babc42ffd634966d6d28f",
+      "ppu/status-irq-dma/status-irq-dma.gba": "c441a13a5ffe5eabcfa9b392a53e5ead1e1c7d731c4f0b3a3334ee3650f59ed4",
+      "ppu/vram-mirror/vram-mirror.gba": "f8eedd949da40ed544ceeb5d9f3ab0812d45c2f4fe4e9a3613ca6e4356d9642b",
+      "timer/reload/reload.gba": "ce1c32a560aa46e3070e7a9745102c0168380d3d1c100032fd5ff4ebe9fd6947",
+      "timer/start-stop/start-stop.gba": "c25f0a63e7b9a350163dc8d683dd081934b65295f06a9079109ab709b9b785a7"
+    }
+  },
+  "hades": {
+    "repo": "hades-emu/Hades-Tests",
+    "commit": "29e196ca948209fe33197b548ebb50972dc2efa8",
+    "roms": {
+      "roms/bios-openbus.gba": "8f6c9504025aaf9216ffa09976937064ca72341d0e4da2c5193ed953adcb0dce",
+      "roms/cheat-codebreaker-advance.gba": "261324143cec76b87b454a8621dd5e076dc91791a1160d394c063af5b4824d48",
+      "roms/cheat-codebreaker-basic.gba": "5ee6fb0d3c4cc1f32fbf8bdbd1e8cba12753a3cf2c78e4f12f4d6c15484bb67c",
+      "roms/cheat-gameshark-advance.gba": "265374ec8203c2165ebd59138c7f101c321bc61a2422a1c5362bbfa41a3a7706",
+      "roms/cheat-gameshark-basic.gba": "4725552f30db023bdd5eda525482dc26248b904c8fe6d8436f991f758185e0f5",
+      "roms/cheat-parv3-advance.gba": "f5e96e2efa4cfa5a2052c0b9426da69d46810df3397c779dcec976bfd24681d1",
+      "roms/cheat-parv3-basic.gba": "1e566f34f6863b570766518578e10eea82046f5cdd52257054abaaf84ff6211e",
+      "roms/dma-latch.gba": "a78671981a765a66ec4df61d2b77d7ef035eab38d2c55a6d638fbbd928657db5",
+      "roms/dma-start-delay.gba": "2d8c7ee28dd54da8378b43cc3f256a298102ad590de45c9f1f3c34a56f03a669",
+      "roms/timer-basic.gba": "ff2d03f0e57d1d2006288464d7feff621cedd8d59896cab5301358a226454f3a"
+    }
+  }
+}
