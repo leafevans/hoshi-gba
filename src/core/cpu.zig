@@ -458,8 +458,7 @@ pub const Cpu = struct {
 
     /// Apply the prefetch credit and trace the final accounting.
     fn finish(self: *Cpu, bus: *Bus, pc: u32, opcode: u32, fetch: u32, cycles: u32) u32 {
-        _ = bus;
-        const credit = self.prefetch_credit;
+        const credit = if (bus.use_fetch_unit) 0 else self.prefetch_credit;
         self.prefetch_credit = 0;
         const total = (cycles + fetch) -| credit;
         if (self.trace_steps > 0 and (self.trace_lo == 0 or (pc >= self.trace_lo and pc < self.trace_hi))) {

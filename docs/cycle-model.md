@@ -132,6 +132,8 @@ correction has to be conditional on the wait-state slot (the same
 `slowSequentialSlot` conditions the handler already uses), not global.
 ### Phase A progress log
 
+- prefetch credit ledger: DISABLED under `use_fetch_unit` (the unit drives the
+  burst itself); Timing 1371 -> 1373/2020, delta total 1848 -> 1841.
 - long multiply: DONE (commit "drop the legacy multiply slot extra");
   delta total 1958 -> 1848, the umlal/umull/smlal/smull clusters vanish.
 - ldmia diagnostics (delta by config, from the run above): the first ldmia
