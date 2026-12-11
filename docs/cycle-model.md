@@ -169,3 +169,12 @@ slot, add one inside it) was tried and rejected: the delta total worsens from
 the right place for the whole correction either. The next attempt should
 compare the unit state at each LDM unit against the expected `count`-dependent
 values test by test.
+### Probe reading (current cycle model)
+
+`tests/fixtures/probes/fetch_probe` reads 7 cycles with the prefetcher off and 2
+with it on. Hardware's equivalent window (the suite calibration entry with the
+same instruction sequence shape) is about 7 and 4, so the cycle model is still
+two cycles short on the very first fetch after the WAITCNT write. That deficit
+lines up with the short BIOS/ldr deltas and with the C loop reading, and it is
+the narrowest target for the next iteration: make that single fetch pay the
+non-sequential cost while the unit is empty.
