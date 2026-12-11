@@ -42,10 +42,12 @@ First release to be tagged `0.1.0`.
   `hoshi_frame_width`, `hoshi_frame_height`) so hosts size their buffers from
   the machine. GB and GBC tags are reserved and rejected until those cores exist.
 - Cheat codes: GameShark (8/16/32-bit writes, ROM patches, if-equal and
-  if-equal-block conditions, the GameShark button) and CodeBreaker (OR, AND, and
-  add assigns, writes, and its comparison conditions) evaluated when the guest
-  reaches the hook address the list names. Hosts supply decrypted lists; nothing
-  is applied unless one is loaded.
+  if-equal-block conditions, the GameShark button), CodeBreaker (OR, AND, and
+  add assigns, writes, and its comparison conditions), and Pro Action Replay v3
+  (assign/indirect/add at three widths, comparisons and blocks, I/O writes, ROM
+  patches, the button, and fill) evaluated when the guest reaches the hook
+  address the list names. Hosts supply decrypted lists; nothing is applied
+  unless one is loaded.
 - Headless tooling: frame export, save dumps, and full test-suite console and
   numeric logs, plus PC, timer, serial, and per-instruction timing traces.
 - Android audio output over a streaming `AudioTrack`, and a settings card with

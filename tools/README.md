@@ -124,11 +124,11 @@ python -B tools/compat/run_screen_suite.py --profile hw-test --suite .zig-cache/
 | Profile | ROM manifest | Pass | Guest fail | Undetermined |
 | --- | --- | ---: | ---: | ---: |
 | [NanoBoyAdvance hw-test](https://codeberg.org/nba-emu/hw-test) | [18 ROMs](compat/screen-suite-roms.json) | 8 | 3 | 7 |
-| [Hades-Tests](https://github.com/hades-emu/Hades-Tests) | [10 ROMs](compat/screen-suite-roms.json) | 5 | 4 | 0 |
+| [Hades-Tests](https://github.com/hades-emu/Hades-Tests) | [10 ROMs](compat/screen-suite-roms.json) | 7 | 3 | 0 |
 
 A decrypted code list shipped beside the suite under `cheat/` is loaded
-automatically, and the two GS-button ROMs run with SELECT held, which is what
-Hades maps the cheat device's button to. Superseded cases live in hw-test's
+automatically, and the GS-button ROMs run with SELECT held, which is what Hades
+maps the cheat device's button to. Superseded cases live in hw-test's
 `archive` directory and are not scored. A
 screen with no console text (pixel comparisons) or a menu that waits for input is
 undetermined, not a pass. The Hades cheat-device cases need a cheat engine, which
@@ -136,12 +136,6 @@ the core does not implement.
 
 ## Known differences
 
-- The two PARv3 cheat ROMs are not supported yet. Its codes mirror the assigned
-  value across the data bus, its indirect forms add an offset to the pointer, and
-  ROM patches arrive as multi-word pairs. The recorded decode: action in the top
-  nibble, width in the next (0/2/4 = 8/16/32-bit), address as
-  `(x & 0xFFFFF) | ((x << 4) & 0x0F000000)`, and a `0xC4` hook. A first pass
-  reached 2/4 on the basic ROM before it was backed out.
 - Hades `dma-latch` scores 2/4. The first two cases check a per-channel DMA
   latch and pass; the last two want the open bus as one value that any access
   can drive, ordered against the instruction fetch, which the core does not

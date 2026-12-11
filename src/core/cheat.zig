@@ -9,8 +9,7 @@
 //! lines; the list is evaluated once each time the guest reaches the hook
 //! address the list names.
 //!
-//! Code types follow mGBA's `GBA/cheats/gameshark.c`; the top nibble of the
-//! first word selects the operation:
+//! The top nibble of the first word selects the operation:
 //!   0x0/0x1/0x2 - 8/16/32-bit write to `word1 & 0x0FFFFFFF`
 //!   0x6         - ROM patch at `0x08000000 | ((word1 & 0xFFFFFF) << 1)`
 //!   0xD         - if equal: address in word1, value in word2, skips one code
@@ -29,7 +28,7 @@ pub const Cheat = struct {
     /// Which code format the list is written in.
     kind: Kind = .gameshark,
 
-    pub const Kind = enum { gameshark, codebreaker };
+    pub const Kind = enum { gameshark, codebreaker, parv3 };
 
     pub const Code = struct { address: u32 = 0, value: u32 = 0 };
 
@@ -52,11 +51,15 @@ pub const Cheat = struct {
             const value = std.fmt.parseUnsigned(u32, second, 16) catch continue;
             if (self.count == max_codes) return error.TooManyCodes;
             if (second.len == 4) self.kind = .codebreaker;
+            if (second.len == 8 and address >> 24 == 0xc4) self.kind = .parv3;
             if (self.kind == .gameshark and address >> 28 == 0xF) {
                 self.hook = 0x0800_0000 | (address & 0x01ff_ffff);
             }
             if (self.kind == .codebreaker and address >> 28 == 0x1) {
                 self.hook = 0x0800_0000 | (address & 0x00ff_ffff);
+            }
+            if (self.kind == .parv3 and address >> 24 == 0xc4) {
+                self.hook = 0x0800_0000 | (address & 0x00ff_fffe);
             }
             self.codes[self.count] = .{ .address = address, .value = value };
             self.count += 1;
@@ -68,6 +71,7 @@ pub const Cheat = struct {
     /// guest key mask; the GameShark button is SELECT, as Hades maps it.
     pub fn apply(self: *const Cheat, bus: anytype, keys: u16) void {
         if (self.kind == .codebreaker) return self.applyCodeBreaker(bus, keys);
+        if (self.kind == .parv3) return self.applyParv3(bus, keys);
         var index: usize = 0;
         while (index < self.count) : (index += 1) {
             const code = self.codes[index];
@@ -116,6 +120,187 @@ pub const Cheat = struct {
                 else => {},
             }
         }
+    }
+
+    /// Pro Action Replay v3. The action is the top nibble, the width the next two
+    /// bits, and the address comes from
+    /// `(x & 0xFFFFF) | ((x << 4) & 0x0F000000)`.
+    fn applyParv3(self: *const Cheat, bus: anytype, keys: u16) void {
+        var index: usize = 0;
+        while (index < self.count) {
+            const op1 = self.codes[index].address;
+            const op2 = self.codes[index].value;
+            if (op1 == 0) {
+                // Special opcode: patch, button, fill, else, or endif.
+                const top = op2 & 0xff00_0000;
+                switch (top) {
+                    0x1800_0000, 0x1a00_0000, 0x1c00_0000, 0x1e00_0000 => {
+                        const value = if (index + 1 < self.count) self.codes[index + 1].address & 0xffff else 0;
+                        bus.patchRomHalf(0x0800_0000 | ((op2 & 0xff_ffff) << 1), @truncate(value));
+                        index += 1;
+                    },
+                    0x1000_0000, 0x1200_0000, 0x1400_0000 => {
+                        const width: u2 = switch (top) {
+                            0x1000_0000 => 0,
+                            0x1200_0000 => 1,
+                            else => 2,
+                        };
+                        if (keys & 0x0004 != 0) {
+                            const value = if (index + 1 < self.count) self.codes[index + 1].address else 0;
+                            parv3Write(bus, parv3Addr(op2), width, value);
+                        }
+                        index += 1;
+                    },
+                    0x8000_0000, 0x8200_0000, 0x8400_0000 => {
+                        const width: u2 = switch (top) {
+                            0x8000_0000 => 0,
+                            0x8200_0000 => 1,
+                            else => 2,
+                        };
+                        const value = if (index + 1 < self.count) self.codes[index + 1].address else 0;
+                        parv3Write(bus, parv3Addr(op2), width, value);
+                        index += 1;
+                    },
+                    0x6000_0000 => {
+                        // Else: in the true branch, jump past the matching endif.
+                        index = self.parv3EndIf(index);
+                    },
+                    else => {},
+                }
+            } else if (op1 >> 24 == 0xc4) {
+                // The hook itself.
+            } else if (op1 & 0x3800_0000 != 0) {
+                // Condition. A failed NEXT skips its guarded codes.
+                const action = op1 & 0xc000_0000;
+                const width: u2 = parv3Width(op1);
+                const operand = parv3Mask(width) & op2;
+                const current = parv3Read(bus, parv3Addr(op1), width);
+                // A width code of 3 marks a condition that never holds.
+                const never = (op1 & 0x0600_0000) == 0x0600_0000;
+                const holds = !never and parv3Condition(op1 & 0x3800_0000, current, operand, width);
+                if (!holds) {
+                    switch (action) {
+                        0x0000_0000 => index += 1, // NEXT
+                        0x4000_0000 => index += 2, // NEXT_TWO
+                        else => index = self.parv3ElseOrEnd(index), // BLOCK
+                    }
+                }
+            } else {
+                const width: u2 = parv3Width(op1);
+                const address = parv3Addr(op1);
+                const operand = parv3Mask(width) & op2;
+                switch (op1 & 0xc000_0000) {
+                    0x0000_0000 => {
+                        // Assign, repeated `(op2 >> width * 8) + 1` times.
+                        const stride: u32 = @as(u32, 1) << @intCast(width);
+                        var repeat: u32 = 1;
+                        if (width < 2) {
+                            const shift: u5 = @intCast((@as(u32, width) + 1) * 8);
+                            repeat = (op2 >> shift) + 1;
+                        }
+                        var i: u32 = 0;
+                        while (i < repeat) : (i += 1) parv3Write(bus, address +% i * stride, width, operand);
+                    },
+                    0x4000_0000 => {
+                        // Indirect: the word at the address points at the target.
+                        const target = bus.read(u32, address) catch 0;
+                        const stride: u32 = @as(u32, 1) << @intCast(width);
+                        const step: u32 = if (width < 2) op2 >> @intCast((@as(u32, width) + 1) * 8) else 0;
+                        parv3Write(bus, target +% step * stride, width, operand);
+                    },
+                    0x8000_0000 => {
+                        const current = parv3Read(bus, address, width);
+                        parv3Write(bus, address, width, current +% operand);
+                    },
+                    else => {
+                        // IO write: C6 writes a halfword, C7 a word.
+                        const io_width: u2 = if (((op1 >> 24) & 1) == 0) 1 else 2;
+                        parv3Write(bus, 0x0400_0000 | (op1 & 0xf_ffff), io_width, op2);
+                    },
+                }
+            }
+            index += 1;
+        }
+    }
+
+    /// Address of the else/endif that closes the block opened at `start`.
+    fn parv3ElseOrEnd(self: *const Cheat, start: usize) usize {
+        var i = start + 1;
+        while (i < self.count) : (i += 1) {
+            if (self.codes[i].address != 0) continue;
+            const top = self.codes[i].value & 0xff00_0000;
+            if (top == 0x6000_0000 or top == 0x4000_0000) return i;
+        }
+        return self.count;
+    }
+
+    /// Index just past the endif that closes the current block.
+    fn parv3EndIf(self: *const Cheat, start: usize) usize {
+        var i = start + 1;
+        while (i < self.count) : (i += 1) {
+            if (self.codes[i].address == 0 and (self.codes[i].value & 0xff00_0000) == 0x4000_0000) return i;
+        }
+        return self.count;
+    }
+
+    fn parv3Addr(op: u32) u32 {
+        return (op & 0xf_ffff) | ((op << 4) & 0x0f00_0000);
+    }
+
+    fn parv3Width(op: u32) u2 {
+        return switch ((op & 0x0600_0000) >> 25) {
+            0 => 0,
+            1 => 1,
+            else => 2,
+        };
+    }
+
+    fn parv3Mask(width: u2) u32 {
+        return switch (width) {
+            0 => 0xff,
+            1 => 0xffff,
+            else => 0xffff_ffff,
+        };
+    }
+
+    fn parv3Condition(cond: u32, current: u32, operand: u32, width: u2) bool {
+        const signed_current = parv3SignExtend(current, width);
+        const signed_operand = parv3SignExtend(operand, width);
+        return switch (cond) {
+            0x0800_0000 => current == operand,
+            0x1000_0000 => current != operand,
+            0x1800_0000 => signed_current < signed_operand,
+            0x2000_0000 => signed_current > signed_operand,
+            0x2800_0000 => current < operand,
+            0x3000_0000 => current > operand,
+            0x3800_0000 => (current & operand) != 0,
+            else => false,
+        };
+    }
+
+    /// Widen a width-masked value to its signed 32-bit form.
+    fn parv3SignExtend(value: u32, width: u2) i32 {
+        return switch (width) {
+            0 => @as(i32, @as(i8, @bitCast(@as(u8, @truncate(value))))),
+            1 => @as(i32, @as(i16, @bitCast(@as(u16, @truncate(value))))),
+            else => @bitCast(value),
+        };
+    }
+
+    fn parv3Write(bus: anytype, address: u32, width: u2, value: u32) void {
+        switch (width) {
+            0 => bus.write(u8, address, @truncate(value)) catch {},
+            1 => bus.write(u16, address, @truncate(value)) catch {},
+            else => bus.write(u32, address, value) catch {},
+        }
+    }
+
+    fn parv3Read(bus: anytype, address: u32, width: u2) u32 {
+        return switch (width) {
+            0 => bus.read(u8, address) catch 0,
+            1 => bus.read(u16, address) catch 0,
+            else => bus.read(u32, address) catch 0,
+        };
     }
 
     /// CodeBreaker codes act on a 16-bit word: OR, AND, and add assign, 8- and

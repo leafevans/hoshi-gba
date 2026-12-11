@@ -12,7 +12,11 @@ import sys
 
 # The GS-button cases need the emulated cheat device's button held; Hades maps
 # that button to SELECT, so those runs hold it for every frame.
-ROM_KEYS = {"cheat-gameshark-advance.gba": 0x04, "cheat-codebreaker-advance.gba": 0x04}
+ROM_KEYS = {
+    "cheat-gameshark-advance.gba": 0x04,
+    "cheat-codebreaker-advance.gba": 0x04,
+    "cheat-parv3-advance.gba": 0x04,
+}
 
 FRAME_WIDTH = 240
 FRAME_HEIGHT = 160
