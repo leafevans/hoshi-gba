@@ -65,9 +65,15 @@ ares pays one prefetch step plus a blocking wait, and the emulator still returns
 too few cycles there. Calibration proceeds against the expected tables in the
 mGBA suite sources (`src/timing.c`, `src/dma.c`, `src/misc-edge.c`).
 
-The next concrete step is to make `FetchUnit.read` charge ares' prefetch step
-plus the blocking wait exactly, re-check the probe against 7/4, then drive
-`timing-deltas.py` to zero before flipping the switch. DMA and interrupt
+NanoBoyAdvance's prefetch model was also ported and measured, since its author
+wrote the alyosha tests: eight halfword slots in Thumb, four word slots in ARM, a
+one-cycle buffered fetch, a countdown wait for the opcode being prefetched, and
+the one-cycle stop penalty for data accesses. On its own the port scored worse
+(absolute delta total about 2865 against 2066 for the ares model) because NBA
+drives every cycle through its scheduler; reproducing it needs the per-cycle CPU
+pipeline, not a drop-in unit. The ares-based unit is therefore the branch's
+baseline, and the next step is to run the instruction bodies themselves through
+the burst (internal cycles, LDM/STM sequences) instead of charging them in bulk. DMA and interrupt
 interaction timing follows with the same workflow.
 
 Use Python 3.8+ and Zig 0.17.1. Download the official archive below and
