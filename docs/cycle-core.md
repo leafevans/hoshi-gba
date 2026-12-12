@@ -179,3 +179,54 @@ Do not retry these without new evidence.
 - No accuracy feature beyond what the suites measure.
 - No behavioural change for the default model during the migration.
 - No component keeps its own clock.
+
+## Cycle-stepped core (branch `cycle-handlers`)
+
+The branch carries a second core in `src/core/cycle.zig` that charges every
+access where it happens instead of summing a handler's cost at the end. It runs
+only when a host calls `Emulator.enableCycleCore`, and the frame dumper turns it
+on with `HOSHI_CYCLE_CORE=1`:
+
+```sh
+HOSHI_CYCLE_CORE=1 ./zig-out/bin/hoshi_dump_frame.exe path/to/rom.gba out.rgb555 0 0
+```
+
+The default core and every published suite score are untouched.
+
+What the new core does today:
+
+| area | state |
+| --- | --- |
+| ARM data processing, single and halfword transfers, LDM/STM, multiplies, branches, BX | done |
+| Thumb decode (shifts, ALU, hi-register/bx, loads and stores, PUSH/POP, LDMIA/STMIA, branches, BL) | done |
+| Exceptions: IRQ and SWI entry, banked stacks, return through SPSR | done |
+| BIOS calls: Div, DivArm, Sqrt, GetBiosChecksum, CpuSet, CpuFastSet, IntrWait, LZ77, RLE | done |
+| Clock: timers see each instruction's cycles in order; a transfer due mid-instruction runs then and stalls the CPU | done |
+| mGBA suite through the new core | stops after about 298 frames |
+
+Both cartridge fixtures (ARM and Thumb Mode 3) draw their frames through this
+core in the integration tests, and the unit tests pin the timer ordering, the
+exception round trip, the block transfers, and the BIOS calls.
+
+### Defects found by running the suite
+
+Each one stopped the suite earlier:
+
+1. PUSH/POP read their fields from the low byte instead of the top byte.
+2. The SP adjustment only accepted the add encoding, not `sub sp, #imm`.
+3. The Thumb `010001` group (BX and the hi-register moves) ran as ALU operations,
+   so BX did not jump and every function-pointer call fell through.
+4. A Thumb `pop {pc}` did not select the instruction set from the loaded address.
+5. ARM ADC, SBC, and RSC were missing, so the first 64-bit add stopped the suite.
+6. A Thumb BL applied its high offset to `first half + 2` instead of `+ 4`, so
+   the target landed two bytes early.
+
+### Remaining lead
+
+The suite now runs to about frame 298 and then jumps into the cartridge header.
+A PC history shows the jump comes from a `bx r0` whose value was popped from the
+stack, so some caller passes a bad target; per-instruction comparison against the
+aggregate core is blocked because the two enter interrupts at different points
+(the aggregate delays the entry), which offsets the instruction streams by one.
+Aligning the interrupt sampling is the next step before the comparison can serve
+as an oracle.
