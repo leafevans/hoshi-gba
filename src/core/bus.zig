@@ -157,9 +157,7 @@ pub const Bus = struct {
 
     pub fn advanceTimers(self: *Bus, start: u64, cycles: u32, skip: u4) void {
         self.irq_flags |= self.timers.advanceTimed(cycles, skip, start + timer_repeat_irq_cycles, &self.timer_irq_at);
-        for (self.timers.sound_overflows, 0..) |count, timer| {
-            for (0..count) |_| self.sound.timerOverflow(timer);
-        }
+        self.sound.clockFifos(self.timers.sound_overflows);
     }
 
     /// Deliver FIFO clocks before mixing the sample at the end of each slice.
@@ -198,11 +196,6 @@ pub const Bus = struct {
         };
     }
 
-    /// When a store enables a timer, the next instruction fetch refills the
-    /// pipeline. The timer counts that refill, so give it the same head start
-    /// the real timer receives: the code region's N-minus-S difference, or one
-    /// cycle less than sequential when the cartridge prefetches it.
-    /// The scheduler clock; components migrating to absolute deadlines read it.
     pub inline fn clock(self: *const Bus) u64 {
         return self.scheduler.now;
     }
@@ -212,9 +205,7 @@ pub const Bus = struct {
         self.ticked = 0;
     }
 
-    /// Advance the timer clock and the prefetch burst by `cycles` relative to
-    /// the start of the current instruction. The emulator subtracts the ticked
-    /// cycles from what it advances when the instruction finishes.
+    /// Track elapsed bus cycles so retirement charges only the remainder.
     pub fn tick(self: *Bus, cycles: u32) void {
         if (cycles == 0) return;
         const start = self.clock() + self.ticked;

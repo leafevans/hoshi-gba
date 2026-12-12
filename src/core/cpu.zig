@@ -351,7 +351,7 @@ pub const Core = struct {
                 if (channel.overlaps_cpu) return;
                 break;
             }
-        }
+        } else return;
         const completion = self.bus.dma.runPendingWithCpu(self.bus) catch return;
         if (completion.cycles == 0) {
             self.bus.irq_flags |= completion.irq_mask;

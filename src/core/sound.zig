@@ -109,12 +109,13 @@ pub const Sound = struct {
             self.current = 0;
         }
 
-        /// Advance one sample; the selected timer's overflow rate clocks this.
-        fn step(self: *Fifo) void {
-            if (self.count == 0) return;
-            self.current = @bitCast(self.bytes[self.read]);
-            self.read = (self.read + 1) % fifo_capacity;
-            self.count -= 1;
+        fn consume(self: *Fifo, clocks: u32) void {
+            const consumed = @min(self.count, clocks);
+            if (consumed == 0) return;
+            self.read = (self.read + consumed) % self.bytes.len;
+            self.count -= consumed;
+            // The DAC holds the last byte when the queue runs dry.
+            self.current = @bitCast(self.bytes[(self.read + self.bytes.len - 1) % self.bytes.len]);
         }
     };
 
@@ -500,13 +501,11 @@ pub const Sound = struct {
         return available;
     }
 
-    /// Clock the direct-sound channels whose selected timer overflowed. The
-    /// hardware plays one FIFO sample per timer overflow.
-    pub fn timerOverflow(self: *Sound, timer: usize) void {
-        for (&self.fifo, 0..) |*fifo, channel| {
-            const select: u16 = @as(u16, 1) << @as(u4, @intCast(6 + channel));
-            const selected: usize = if (self.control[1] & select != 0) 1 else 0;
-            if (selected == timer) fifo.step();
+    pub fn clockFifos(self: *Sound, overflows: [2]u32) void {
+        if (overflows[0] == 0 and overflows[1] == 0) return;
+        inline for (&self.fifo, 0..) |*fifo, channel| {
+            const timer: u1 = @truncate(self.control[1] >> (6 + channel));
+            fifo.consume(overflows[timer]);
         }
     }
 
@@ -574,12 +573,28 @@ test "envelope steps the square volume down to silence" {
     try std.testing.expectEqual(@as(u4, 0), sound.square[0].volume);
 }
 
+test "bulk FIFO clocks preserve order across wrap and hold the last sample" {
+    var fifo: Sound.Fifo = .{};
+    for (0..fifo_capacity) |i| fifo.push(@intCast(i));
+    fifo.consume(fifo_capacity - 1);
+    fifo.push(0x81);
+    fifo.push(0x82);
+    fifo.consume(2);
+    try std.testing.expectEqual(@as(i8, -127), fifo.current);
+    try std.testing.expectEqual(@as(usize, 1), fifo.count);
+    fifo.consume(512);
+    fifo.consume(1);
+    try std.testing.expectEqual(@as(i8, -126), fifo.current);
+    try std.testing.expectEqual(@as(usize, 0), fifo.count);
+    try std.testing.expectEqual(fifo.write, fifo.read);
+}
+
 test "direct sound A plays the queued FIFO bytes" {
     var sound: Sound = .{};
     sound.writeHalf(0x0400_0084, 0x0080);
     sound.writeHalf(0x0400_0082, 0x0004 | 0x0008 | 0x0200 | 0x0400); // A on, both sides, 100%
     sound.writeHalf(0x0400_00a0, 0x0101);
-    sound.timerOverflow(0);
+    sound.clockFifos(.{ 1, 0 });
     sound.advance(cycles_per_sample * 2);
     var samples: [4]i16 = undefined;
     try std.testing.expectEqual(@as(usize, 4), sound.readSamples(&samples));
@@ -591,9 +606,9 @@ test "direct sound follows the selected timer" {
     var sound: Sound = .{};
     sound.writeHalf(0x0400_0082, 0x0400 | 0x0040); // A enabled, clocked by timer 1
     sound.writeHalf(0x0400_00a0, 0x0303);
-    sound.timerOverflow(0); // timer 0 is not selected
+    sound.clockFifos(.{ 1, 0 }); // timer 0 is not selected
     try std.testing.expectEqual(@as(usize, 2), sound.fifo[0].count);
-    sound.timerOverflow(1);
+    sound.clockFifos(.{ 0, 1 });
     try std.testing.expectEqual(@as(usize, 1), sound.fifo[0].count);
     try std.testing.expectEqual(@as(i8, 3), sound.fifo[0].current);
 }
