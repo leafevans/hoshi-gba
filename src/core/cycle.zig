@@ -898,7 +898,9 @@ pub const Core = struct {
             // First half: the high offset is applied to the next instruction.
             var high: i32 = @intCast(op & 0x7ff);
             if (high & 0x400 != 0) high -= 0x800;
-            self.bl_base = self.regs[15] +% @as(u32, @bitCast(high << 12));
+            // The PC reads as `first half + 4`; `regs[15]` is already past the
+            // first half, so the remaining two bytes are added here.
+            self.bl_base = self.regs[15] +% 2 +% @as(u32, @bitCast(high << 12));
             return;
         }
         const low: u32 = @as(u32, op & 0x7ff) << 1;
@@ -1234,4 +1236,16 @@ test "CpuSet fills a halfword region" {
     var cycles: u32 = 0;
     try core.biosCall(0x0b, &cycles);
     try std.testing.expectEqual(@as(u16, 0xbeef), try bus.read(u16, 0x0200_0104));
+}
+
+test "thumb BL uses the first half's PC plus four" {
+    // The pair at 0x08022a5a encodes `bl 0x0802ac58`; moved to the start of a
+    // ROM the same encoding must land 0x81fe bytes later.
+    const rom = [_]u8{ 0x08, 0xf0, 0xfd, 0xf8 };
+    var bus: Bus = .{ .rom = &rom };
+    var core = Core.init(&bus);
+    core.cpsr |= 0x20;
+    _ = try core.step();
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 0x0800_81fe), core.regs[15]);
 }
