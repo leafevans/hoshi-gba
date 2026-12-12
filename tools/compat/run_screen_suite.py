@@ -156,6 +156,38 @@ def run_rom(core, rom, frame_path, frames, cheats, key_mask=0):
     return completed.returncode
 
 
+def compare_frame(frame, reference, digest):
+    from PIL import Image
+
+    if sha256(reference) != digest:
+        raise ValueError(f"reference SHA-256 mismatch: {reference}")
+    data = frame.read_bytes()
+    size = FRAME_WIDTH * FRAME_HEIGHT
+    if len(data) != size * 2:
+        raise ValueError("invalid RGB555 frame length")
+    with Image.open(reference) as image:
+        if image.size != (FRAME_WIDTH, FRAME_HEIGHT):
+            return {
+                "status": "undetermined",
+                "reason": "non-native reference requires visual review",
+                "reference_size": list(image.size),
+                "reference_sha256": digest,
+                "frame_sha256": sha256(frame),
+            }
+        pixels = image.convert("RGB").tobytes()
+    different = 0
+    for i in range(size):
+        r, g, b = pixels[i * 3 : i * 3 + 3]
+        expected = (r >> 3) | ((g >> 3) << 5) | ((b >> 3) << 10)
+        actual = data[i * 2] | ((data[i * 2 + 1] & 127) << 8)
+        different += actual != expected
+    return {
+        "status": "fail" if different else "pass",
+        "different_pixels": different,
+        "reference_sha256": digest,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--suite", type=pathlib.Path, required=True)
@@ -165,7 +197,19 @@ def main():
     parser.add_argument("--revision", required=True)
     parser.add_argument("--frames", type=int, default=600)
     parser.add_argument("--only", help="run one ROM by its manifest path")
+    parser.add_argument(
+        "--compare-frames",
+        action="store_true",
+        help="compare pinned hw-test PNGs (requires Pillow)",
+    )
     args = parser.parse_args()
+    references = {}
+    if args.compare_frames and args.profile == "hw-test":
+        references = json.loads(
+            pathlib.Path(__file__)
+            .with_name("screen-references.json")
+            .read_text(encoding="utf-8")
+        )
 
     core = args.core.resolve(strict=True)
     suite = args.suite.resolve(strict=True)
@@ -195,6 +239,13 @@ def main():
         )
         if exit_code != 0:
             results[name] = {"status": "runner-error", "exit_code": exit_code}
+            continue
+        if name in references:
+            results[name] = compare_frame(
+                frame_path, rom.with_name("expected.png"), references[name]
+            )
+            if results[name]["status"] == "pass":
+                frame_path.unlink()
             continue
         cells = cell_glyphs(frame_path.read_bytes())
         table = find_font(rom.read_bytes(), cells)

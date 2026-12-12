@@ -32,6 +32,47 @@ class ClassifyTests(unittest.TestCase):
         )
 
 
+class ComparisonTests(unittest.TestCase):
+    def test_equal_totals_do_not_hide_regressions(self):
+        from compare_reports import compare
+
+        a = {"results": {"a": {"status": "pass"}, "b": {"status": "fail"}}}
+        b = {"results": {"b": {"status": "pass"}, "a": {"status": "fail"}}}
+        self.assertEqual(
+            [c["kind"] for c in compare("hades", a, b)], ["regression", "gain"]
+        )
+        with self.assertRaises(ValueError):
+            compare("hades", a, {"results": {}})
+
+    def test_native_reference_and_non_native_review(self):
+        import tempfile
+
+        from run_screen_suite import compare_frame, sha256
+
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow is optional")
+        with tempfile.TemporaryDirectory() as tmp:
+            frame = pathlib.Path(tmp) / "frame.rgb555"
+            ref = pathlib.Path(tmp) / "expected.png"
+            frame.write_bytes(bytes(240 * 160 * 2))
+            image = Image.new("RGB", (240, 160))
+            image.save(ref)
+            self.assertEqual(compare_frame(frame, ref, sha256(ref))["status"], "pass")
+            image.putpixel((0, 0), (255, 0, 0))
+            image.save(ref)
+            self.assertEqual(
+                compare_frame(frame, ref, sha256(ref))["different_pixels"], 1
+            )
+            image.resize((480, 320)).save(ref)
+            self.assertEqual(
+                compare_frame(frame, ref, sha256(ref))["status"], "undetermined"
+            )
+            with self.assertRaises(ValueError):
+                compare_frame(frame, ref, "bad digest")
+
+
 class DecodeTests(unittest.TestCase):
     def test_unknown_glyphs_become_question_marks(self):
         cells = [[b"\x01" * 8] * 8]

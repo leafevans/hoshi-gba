@@ -1,0 +1,7 @@
+{
+  "ppu/bgpd/bgpd.gba": "5064ebb4fe41cb8ebb43a05768900e504af30e65d292e12e3e00fa222276fc2c",
+  "ppu/bgx/bgx.gba": "6e0af7654f9b8f51c499bf762091176ad4b198287aed15a96962ca1a5a9dcb43",
+  "ppu/dispcnt-latch/dispcnt-latch.gba": "b69616eb68a5963a0e723c8ca9a866ba7b09e29d0bae4557d759a6efac25f037",
+  "ppu/greenswap/greenswap.gba": "ae36a3a48a95bf66a2d93567079940ccb0534b312c67d696b13afbf4a6c387bd",
+  "ppu/sprite-hmosaic/sprite-hmosaic.gba": "068892db719f411f4958009917323ac2b4f6dd0fd197d41eaef9275b07b86073"
+}
