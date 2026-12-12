@@ -103,7 +103,7 @@ that accepts that format.
 | --- | --- |
 | `probes/fetch_probe.s` | The mGBA START/END window with the prefetcher off and on, published as Mode 3 pixels. |
 | `probes/loop_probe.s`, `loop_mem_probe.s`, `loop_lit_probe.s`, `loop_dense_probe.s`, `loop_long_probe.s` | Loop throughput as the body grows through data accesses, literals, and instruction count. |
-| `probes/c_loop_probe.s`, `.c` | A compiler-generated C loop, the cycle-model regression target. |
+| `probes/c_loop_probe.s`, `.c` | A compiler-generated C loop, the timing regression target. |
 | `probes/bg_reenable.s` | Four relative restart delays, each with zero or one disabled scanline. |
 | `probes/hblank_handoff.s` | Loop entry across eight phases, with LDR or single-register LDMIA. |
 | `probes/hblank_dma_priority.s` | Two HBlank DMA channels sampling TM0 on the same visible lines. |

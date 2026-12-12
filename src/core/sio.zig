@@ -49,6 +49,9 @@ pub fn isRegister(address: u32) bool {
 }
 
 pub const Sio = struct {
+    /// Six clocks to start the internal divider, including the control write.
+    pub const startup_after_write: u32 = 6 - 1;
+
     siocnt: u16 = 0,
     rcnt: u16 = 0x8000,
     /// SIODATA32 low and high halves; only meaningful in normal 32-bit mode.

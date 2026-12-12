@@ -21,8 +21,6 @@ const usage =
     "  hoshi_dump_frame --trace-sio <rom.gba> <key-mask>...\n" ++
     "  hoshi_dump_frame --trace-timing <steps> <rom.gba> <key-mask>...\n" ++
     "\n" ++
-    "Prefix any mode with --cycle-model to run the experimental per-cycle timing\n" ++
-    "path (Bus.use_fetch_unit). Measurements are only comparable within one model.\n" ++
     "Prefix any mode with --cheats <file> to load a decrypted GameShark code list.\n";
 
 /// Debug-console and save-bus capture used by the test harnesses.
@@ -59,14 +57,6 @@ const Capture = struct {
 
 pub fn main(init: std.process.Init) !void {
     var args = try init.minimal.args.toSlice(init.arena.allocator());
-    if (args.len > 1 and is(args[1], "--cycle-model")) {
-        cycle_model = true;
-        args = args[1..];
-    }
-    // The suite runners only take a core path, so the same switch is reachable
-    // through the environment.
-    if (init.environ_map.get("HOSHI_CYCLE_MODEL") != null) cycle_model = true;
-    if (init.environ_map.get("HOSHI_CYCLE_CORE") != null) cycle_core = true;
     if (args.len > 2 and is(args[1], "--cheats")) {
         cheat_path = args[2];
         args = args[2..];
@@ -85,7 +75,7 @@ pub fn main(init: std.process.Init) !void {
         if (frames == 0) return error.InvalidArguments;
         const emu = try loadRom(init, args[2], null);
         for (0..frames) |i| try runFrame(emu, i + 1);
-        std.debug.print("completed {d} frame(s); guest pc=0x{x:0>8}; test results not evaluated\n", .{ frames, activePc(emu) });
+        std.debug.print("completed {d} frame(s); guest pc=0x{x:0>8}; test results not evaluated\n", .{ frames, emu.cpu.regs[15] });
         return;
     }
     if (is(args[1], "--sram")) {
@@ -116,9 +106,9 @@ pub fn main(init: std.process.Init) !void {
             try runFrame(emu, number);
             const bios_if = emu.bus.read(u16, 0x0300_7ff8) catch 0xffff;
             std.debug.print("frame {d}: pc={x:0>8} cpsr={x:0>8} lr={x:0>8} sp={x:0>8} ie={x} if={x} ime={x} bios_if={x}\n", .{
-                number,            activePc(emu),
-                activeCpsr(emu),   activeLr(emu),
-                activeSp(emu),     emu.bus.ie,
+                number,            emu.cpu.regs[15],
+                emu.cpu.cpsr,      emu.cpu.regs[14],
+                emu.cpu.regs[13],  emu.bus.ie,
                 emu.bus.irq_flags, emu.bus.ime,
                 bios_if,
             });
@@ -150,16 +140,18 @@ pub fn main(init: std.process.Init) !void {
     if (is(args[1], "--trace-range")) {
         if (args.len < 6) return error.InvalidArguments;
         const emu = try loadRom(init, args[4], null);
-        emu.cpu.trace_steps = 1_000_000_000;
-        emu.cpu.trace_lo = try std.fmt.parseInt(u32, args[2], 0);
-        emu.cpu.trace_hi = try std.fmt.parseInt(u32, args[3], 0);
+        emu.hook = traceInstruction;
+        trace_steps = 1_000_000_000;
+        trace_lo = try std.fmt.parseInt(u32, args[2], 0);
+        trace_hi = try std.fmt.parseInt(u32, args[3], 0);
         try runKeyed(emu, args[5..]);
         return;
     }
     if (is(args[1], "--trace-timing")) {
         if (args.len < 4) return error.InvalidArguments;
         const emu = try loadRom(init, args[3], null);
-        emu.cpu.trace_steps = try std.fmt.parseInt(u32, args[2], 0);
+        emu.hook = traceInstruction;
+        trace_steps = try std.fmt.parseInt(u32, args[2], 0);
         try runKeyed(emu, args[4..]);
         return;
     }
@@ -180,8 +172,6 @@ fn loadRom(init: std.process.Init, rom_path: []const u8, bios_path: ?[]const u8)
     const rom = try std.Io.Dir.cwd().readFileAlloc(init.io, rom_path, allocator, .limited(gba.max_rom_size + 1));
     const emu = try allocator.create(gba.Emulator);
     try emu.init(rom);
-    emu.bus.use_fetch_unit = cycle_model;
-    if (cycle_core) emu.enableCycleCore();
     if (cheat_path) |path| {
         const text = try std.Io.Dir.cwd().readFileAlloc(init.io, path, allocator, .limited(1 << 20));
         try emu.loadCheats(text);
@@ -190,22 +180,6 @@ fn loadRom(init: std.process.Init, rom_path: []const u8, bios_path: ?[]const u8)
         emu.bus.bios = try std.Io.Dir.cwd().readFileAlloc(init.io, path, allocator, .limited(0x4000 + 1));
     }
     return emu;
-}
-
-fn activePc(emu: *const gba.Emulator) u32 {
-    return if (emu.use_cycle_core) emu.cycle_core.regs[15] else emu.cpu.regs[15];
-}
-
-fn activeCpsr(emu: *const gba.Emulator) u32 {
-    return if (emu.use_cycle_core) emu.cycle_core.cpsr else emu.cpu.cpsr;
-}
-
-fn activeLr(emu: *const gba.Emulator) u32 {
-    return if (emu.use_cycle_core) emu.cycle_core.regs[14] else emu.cpu.regs[14];
-}
-
-fn activeSp(emu: *const gba.Emulator) u32 {
-    return if (emu.use_cycle_core) emu.cycle_core.regs[13] else emu.cpu.regs[13];
 }
 
 /// Step one frame at a time; each key-mask applies to one frame.
@@ -265,7 +239,8 @@ fn traceSio(emu: *const gba.Emulator) void {
         std.debug.print("serial completion={d} observed={d} pc={x:0>8} if={}\n", .{ serial_trace.cycle + serial_trace.remaining, cycle, pc, irq });
     }
     if (irq and pc == 0x18) std.debug.print("serial IRQ vector={d}\n", .{cycle});
-    if (irq and !emu.cpu.isThumb() and emu.cpu.instruction == 0xef02_0000 and sio.remaining == 0 and cycle - serial_trace.cycle > 3) {
+    const instruction = emu.cpu.instruction;
+    if (irq and emu.cpu.cpsr & 0x20 == 0 and instruction == 0xef02_0000 and sio.remaining == 0 and cycle - serial_trace.cycle > 3) {
         std.debug.print("halt returns={d} pc={x:0>8} cost={d}\n", .{ cycle, pc, cycle - serial_trace.cycle });
     }
     if (measuring and !timer.enabled()) {
@@ -275,14 +250,19 @@ fn traceSio(emu: *const gba.Emulator) void {
     serial_trace = .{ .cycle = cycle, .remaining = sio.remaining, .measuring = measuring };
 }
 
-/// Set by --cycle-model: run the experimental per-cycle timing path.
-var cycle_model = false;
-
 /// Code list from --cheats, loaded into every emulator the tool creates.
 var cheat_path: ?[]const u8 = null;
 
-/// Run the cycle-stepped core instead of the aggregate CPU (HOSHI_CYCLE_CORE).
-var cycle_core = false;
+var trace_steps: u32 = 0;
+var trace_lo: u32 = 0;
+var trace_hi: u32 = 0;
+
+fn traceInstruction(emu: *const gba.Emulator) void {
+    const pc = emu.cpu.regs[15];
+    if (trace_steps == 0 or emu.dma_stall != 0 or pc < trace_lo or (trace_hi != 0 and pc >= trace_hi)) return;
+    trace_steps -= 1;
+    std.debug.print("pc={x:0>8} cpsr={x:0>8} cycle={d}\n", .{ pc, emu.cpu.cpsr, emu.total_cycles });
+}
 
 var store_r0_pc: u32 = 0;
 
@@ -290,7 +270,8 @@ var store_r0_pc: u32 = 0;
 /// store their loop counters this way, so the trace gives exact sums.
 fn traceStoreR0(emu: *const gba.Emulator) void {
     if (emu.cpu.regs[15] != store_r0_pc) return;
-    std.debug.print("store r0={d} pc={x:0>8} cyc={d}\n", .{ emu.cpu.regs[0], store_r0_pc, emu.total_cycles });
+    const r0 = emu.cpu.regs[0];
+    std.debug.print("store r0={d} pc={x:0>8} cyc={d}\n", .{ r0, store_r0_pc, emu.total_cycles });
 }
 
 var last_control: u16 = 0;

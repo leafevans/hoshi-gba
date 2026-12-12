@@ -5,1212 +5,677 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! ARM7TDMI interpreter supporting ARM and Thumb instruction sets, banked modes,
-//! and GBA hardware alignment/shifter edge cases.
+//! ARM7TDMI interpreter. Fetches, data transfers and internal cycles advance the bus in execution order.
 const std = @import("std");
 const arm_mul = @import("arm_mul.zig");
-const bus_mod = @import("bus.zig");
-const bios_mod = @import("bios.zig");
 const irq_mod = @import("irq.zig");
 const video_mod = @import("video.zig");
+const bus_mod = @import("bus.zig");
+const bios_mod = @import("bios.zig");
 const Bus = bus_mod.Bus;
 
 pub const Error = bus_mod.Error || error{UnsupportedInstruction};
 
-/// BIOS flag word in IWRAM where acknowledged interrupt sources are recorded.
-pub const bios_flag_word: u32 = 0x0300_7ff8;
-/// Branch targets lose their low bit in Thumb state and their low two in ARM.
-const pc_align_thumb: u32 = 0xffff_fffe;
-const pc_align_arm: u32 = 0xffff_fffc;
-
-pub const Mode = enum(u5) {
-    user = 0x10,
-    fiq = 0x11,
-    irq = 0x12,
-    supervisor = 0x13,
-    abort = 0x17,
-    undefined = 0x1b,
-    system = 0x1f,
-
-    fn bankIndex(self: Mode) ?usize {
-        return switch (self) {
-            .user, .system => 0,
-            .fiq => 1,
-            .irq => 2,
-            .supervisor => 3,
-            .abort => 4,
-            .undefined => 5,
-        };
-    }
-
-    fn fromBits(bits: u5) ?Mode {
-        return switch (bits) {
-            0x10 => .user,
-            0x11 => .fiq,
-            0x12 => .irq,
-            0x13 => .supervisor,
-            0x17 => .abort,
-            0x1b => .undefined,
-            0x1f => .system,
-            else => null,
-        };
-    }
-};
-
-pub const Cpu = struct {
+pub const Core = struct {
     regs: [16]u32 = @splat(0),
-    cpsr: u32 = @backingInt(Mode.system),
+    /// Only the condition flags and the mode bits are modelled so far.
+    cpsr: u32 = 0x1f,
+    /// True when the next fetch continues a sequential instruction stream.
+    sequential_fetch: bool = false,
+    /// Cartridge cycles available to the next sequential fetch during internal data beats.
+    fetch_overlap: u32 = 0,
+    data_accessed: bool = false,
+    user_load_pending: bool = false,
+    user_load_visible: bool = false,
+    /// Saved program status of the current mode.
     spsr: u32 = 0,
-    banked_sp: [6]u32 = @splat(0),
-    banked_lr: [6]u32 = @splat(0),
-    banked_spsr: [6]u32 = @splat(0),
-    banked_r8_r12_usr: [5]u32 = @splat(0),
-    banked_r8_r12_fiq: [5]u32 = @splat(0),
-    /// ARM7TDMI erratum: the instruction after an LDM^ (a user-bank load whose
-    /// list has no PC) reads the OR of the user and current bank for the banked
-    /// registers. The glitch lasts exactly one instruction.
-    ldm_glitch_pending: bool = false,
-    /// Active transient values while the glitched instruction executes.
-    ldm_glitch: ?LdmGlitch = null,
-    instruction: ?u32 = null,
-    /// IRQ sources latched for the current BIOS handler invocation; the stub
-    /// acknowledges them on return so a handler that never writes REG_IF
-    /// cannot re-enter forever.
+    /// Swap R8-R12 on each transition across the FIQ bank boundary.
+    inactive_high: [5]u32 = @splat(0),
+    banks: [6]Bank = initialBanks(),
+    /// Remaining propagation time for a continuously asserted IRQ line.
+    irq_delay: ?u32 = null,
+    ime_pipeline: ?u2 = null,
+    irq_from_unmask: bool = false,
+    /// Interrupt sources latched for the BIOS dispatcher; acknowledged on return
+    /// so a handler that never writes REG_IF cannot re-enter forever.
     bios_irq_ack: u16 = 0,
-    /// Cycles the CPU keeps executing after an IRQ is raised before it enters
-    /// the exception. The request is sampled at instruction boundaries, so a
-    /// handler never preempts the instruction stream the instant a peripheral
-    /// sets REG_IF.
-    irq_latency: u32 = 0,
-    irq_steps: u32 = 0,
-    /// The current entry came from an IME unmask, which uses its own BIOS cost.
-    irq_unmasked_entry: bool = false,
-    irq_armed: bool = false,
-    /// The BIOS halt loop keeps the SWI instruction resident; the entry-time
-    /// flag discard happens once, not on every poll.
+    /// IntrWait keeps the SWI resident; the entry-time flag discard happens once.
     intr_waiting: bool = false,
-    /// True when the previous step retired no guest instruction (an interrupt
-    /// entry or the BIOS stub), so a still-pending request is entered at once.
-    step_was_busy: bool = false,
-    /// Address of the instruction being executed; data accesses add the code
-    /// region's timing penalty relative to that address.
-    fetch_addr: u32 = 0,
-    /// Multi-cycle instructions do not fetch ahead, so the next instruction
-    /// fetch is non-sequential instead of sequential.
-    next_fetch_nonseq: bool = false,
-    /// Cycles the prefetcher covered during this instruction; subtracted from
-    /// the instruction's total so a stall can also make an access cheaper.
-    prefetch_credit: u32 = 0,
-    /// The current instruction performs a load (set by its data access).
-    current_load: bool = false,
-    /// That load targeted the cartridge.
-    current_load_rom: bool = false,
-    /// The previous instruction performed a load from non-cartridge memory.
-    previous_internal_load: bool = false,
-    /// One cycle the next non-sequential fetch does not pay.
-    next_fetch_discount: u32 = 0,
-    /// A store follows a branch that refilled the pipeline.
-    store_after_branch: bool = false,
+    /// The instruction currently executing, for fault reports.
+    instruction: ?u32 = null,
+    bus: *Bus,
 
-    /// PC value the pipeline exposes while the instruction executes (current
-    /// instruction plus the pipeline offset); the prefetcher tracks it.
-    pipeline_pc: u32 = 0,
-    /// Number of instructions to print timing details for (0 = off).
-    trace_steps: u32 = 0,
-    /// When set, only instructions in [trace_lo, trace_hi) are traced.
-    trace_lo: u32 = 0,
-    trace_hi: u32 = 0,
+    const Mode = enum(u5) {
+        user = 0x10,
+        fiq = 0x11,
+        irq = 0x12,
+        supervisor = 0x13,
+        abort = 0x17,
+        undefined_instruction = 0x1b,
+        system = 0x1f,
 
-    const flag_n: u32 = 1 << 31;
-    const flag_z: u32 = 1 << 30;
-    const flag_c: u32 = 1 << 29;
-    const flag_v: u32 = 1 << 28;
-    const flag_i: u32 = 1 << 7;
-    const flag_f: u32 = 1 << 6;
-    const flag_t: u32 = 1 << 5;
-
-    pub fn init() Cpu {
-        var cpu: Cpu = .{};
-        cpu.regs[13] = 0x0300_7f00;
-        cpu.regs[15] = bus_mod.rom_base;
-        cpu.banked_sp[0] = 0x0300_7f00;
-        cpu.banked_sp[2] = 0x0300_7fa0; // IRQ SP
-        cpu.banked_sp[3] = 0x0300_7fe0; // SVC SP
-        return cpu;
-    }
-
-    pub inline fn isThumb(self: *const Cpu) bool {
-        return self.cpsr & flag_t != 0;
-    }
-
-    pub inline fn flagN(self: *const Cpu) bool {
-        return self.cpsr & flag_n != 0;
-    }
-
-    pub inline fn flagZ(self: *const Cpu) bool {
-        return self.cpsr & flag_z != 0;
-    }
-
-    pub inline fn flagC(self: *const Cpu) bool {
-        return self.cpsr & flag_c != 0;
-    }
-
-    pub inline fn flagV(self: *const Cpu) bool {
-        return self.cpsr & flag_v != 0;
-    }
-
-    fn setFlag(self: *Cpu, mask: u32, on: bool) void {
-        if (on) self.cpsr |= mask else self.cpsr &= ~mask;
-    }
-
-    pub fn currentMode(self: *const Cpu) Mode {
-        return Mode.fromBits(@truncate(self.cpsr)) orelse .system;
-    }
-
-    pub fn setMode(self: *Cpu, new_mode: Mode) void {
-        const old_mode = self.currentMode();
-        if (old_mode == new_mode) return;
-        const old_bank = old_mode.bankIndex() orelse 0;
-        const new_bank = new_mode.bankIndex() orelse 0;
-
-        if (old_mode == .fiq or new_mode == .fiq) {
-            if (old_mode == .fiq) {
-                self.banked_r8_r12_fiq = self.regs[8..13].*;
-                self.regs[8..13].* = self.banked_r8_r12_usr;
-            } else {
-                self.banked_r8_r12_usr = self.regs[8..13].*;
-                self.regs[8..13].* = self.banked_r8_r12_fiq;
-            }
-        }
-
-        if (old_bank != new_bank) {
-            self.banked_sp[old_bank] = self.regs[13];
-            self.banked_lr[old_bank] = self.regs[14];
-            self.banked_spsr[old_bank] = self.spsr;
-
-            self.regs[13] = self.banked_sp[new_bank];
-            self.regs[14] = self.banked_lr[new_bank];
-            self.spsr = self.banked_spsr[new_bank];
-        }
-
-        self.cpsr = (self.cpsr & ~@as(u32, 0x1f)) | @backingInt(new_mode);
-    }
-
-    fn writeCpsr(self: *Cpu, value: u32) void {
-        const mode_bits: u5 = @truncate(value);
-        if (Mode.fromBits(mode_bits)) |m| {
-            self.setMode(m);
-        }
-        self.cpsr = (value & ~@as(u32, 0x1f)) | (self.cpsr & 0x1f);
-    }
-
-    /// Banked registers the erratum reaches: FIQ keeps r8-r12 in its own bank,
-    /// every other privileged mode banks only r13/r14.
-    const first_fiq_banked = 8;
-    const fiq_banked_count = 5;
-    const register_sp = 13;
-    const register_lr = 14;
-    /// Index of the user/system bank in banked_sp and banked_lr.
-    const user_bank_index = 0;
-
-    /// Transient register values the LDM^ erratum exposes for one instruction.
-    const LdmGlitch = struct {
-        mode: Mode,
-        count: usize = 0,
-        indices: [fiq_banked_count]u4 = undefined,
-        before: [fiq_banked_count]u32 = undefined,
-        after: [fiq_banked_count]u32 = undefined,
-
-        fn expose(self: *LdmGlitch, cpu: *Cpu, index: u4, user_value: u32) void {
-            self.indices[self.count] = index;
-            self.before[self.count] = cpu.regs[index];
-            self.after[self.count] = cpu.regs[index] | user_value;
-            cpu.regs[index] = self.after[self.count];
-            self.count += 1;
+        fn bank(self: Mode) usize {
+            return switch (self) {
+                .user, .system => 0,
+                .fiq => 1,
+                .irq => 2,
+                .supervisor => 3,
+                .abort => 4,
+                .undefined_instruction => 5,
+            };
         }
     };
+    const Bank = struct { sp: u32 = 0, lr: u32 = 0, spsr: u32 = 0 };
+    const fiq_mode: u5 = @backingInt(Mode.fiq);
+    const undefined_vector: u32 = 0x04;
 
-    fn applyLdmGlitch(self: *Cpu) LdmGlitch {
-        var glitch: LdmGlitch = .{ .mode = self.currentMode() };
-        switch (glitch.mode) {
-            .fiq => for (0..fiq_banked_count) |i| {
-                glitch.expose(
-                    self,
-                    @intCast(first_fiq_banked + i),
-                    self.banked_r8_r12_usr[i],
-                );
-            },
-            .user, .system => {},
-            else => {
-                glitch.expose(self, register_sp, self.banked_sp[user_bank_index]);
-                glitch.expose(self, register_lr, self.banked_lr[user_bank_index]);
-            },
-        }
-        return glitch;
+    fn initialBanks() [6]Bank {
+        var banks: [6]Bank = @splat(.{});
+        banks[Mode.system.bank()].sp = 0x0300_7f00;
+        banks[Mode.irq.bank()].sp = 0x0300_7fa0;
+        banks[Mode.supervisor.bank()].sp = 0x0300_7fe0;
+        return banks;
     }
 
-    /// A register value from before the transient OR was applied.
-    fn glitchFree(self: *const Cpu, index: u4) u32 {
-        if (self.ldm_glitch) |glitch| {
-            for (0..glitch.count) |i| {
-                if (glitch.indices[i] == index) return glitch.before[i];
-            }
-        }
-        return self.regs[index];
+    pub fn init(bus: *Bus) Core {
+        var core: Core = .{ .bus = bus };
+        // The BIOS hands control to the cartridge at 0x08000000 with the
+        // system stack already pointing into IWRAM.
+        core.regs[15] = 0x0800_0000;
+        core.regs[13] = core.banks[Mode.system.bank()].sp;
+        return core;
     }
 
-    fn restoreLdmGlitch(self: *Cpu, glitch: LdmGlitch) void {
-        // A mode change swapped the banks, so the transient values are gone.
-        if (self.currentMode() != glitch.mode) return;
-        for (0..glitch.count) |i| {
-            const index = glitch.indices[i];
-            // A value the instruction wrote stays; an untouched OR is transient.
-            if (self.regs[index] == glitch.after[i]) self.regs[index] = glitch.before[i];
-        }
-    }
-
-    /// Enter the undefined-instruction exception. ARM7TDMI vectors to 0x04 in
-    /// ARM state with IRQ disabled, and LR holds the instruction after the
-    /// faulting one: BLX and coprocessor accesses are undefined on ARMv4T.
-    fn raiseUndefined(self: *Cpu) Error!u32 {
-        const old_cpsr = self.cpsr;
-        const return_addr = self.regs[15] +% (if (self.isThumb()) @as(u32, 2) else 4);
-        self.setMode(.undefined);
-        self.spsr = old_cpsr;
-        self.regs[14] = return_addr;
-        self.setFlag(flag_i, true);
-        self.setFlag(flag_t, false);
-        self.regs[15] = 0x0000_0004;
-        return 2;
-    }
-
-    pub fn raiseIrq(self: *Cpu) void {
-        const old_cpsr = self.cpsr;
-        const return_addr = self.regs[15] +% 4;
-        self.setMode(.irq);
-        self.spsr = old_cpsr;
-        self.regs[14] = return_addr;
-        self.setFlag(flag_i, true);
-        self.setFlag(flag_t, false);
-        self.regs[15] = 0x0000_0018;
-    }
-
-    // Fallback delay for sources without a timestamp.
-    const irq_entry_cycles: u32 = 5;
-    /// A request that an IME write unmasked is sampled at instruction
-    /// boundaries; hw-test's irq-delay case pins the resulting 92/112/120 cycles.
-    const irq_unmask_steps: u32 = 2;
-    /// Halt exit: BIOS halt loop unwinds through the BIOS return path.
-    const halt_exit_cycles: u32 = 32;
-    /// Halt entered from a BIOS service and woken by an already pending source.
-    const halt_immediate_cycles: u32 = 45;
-    /// Cycles the service still needs after a timer overflow wakes the CPU.
-    const halt_timer_resume_cycles: u32 = 40;
+    /// BIOS flag word: registers the acknowledged interrupt sources.
+    const bios_flag_word: u32 = 0x0300_7ff8;
+    /// Where the guest installs its IRQ handler.
+    const bios_irq_handler: u32 = 0x0300_7ffc;
+    /// Interrupt vector and the dispatcher's epilogue slot. The real BIOS
+    /// prologue runs at 0x128 and sets LR to 0x138 before calling the handler.
+    const irq_vector: u32 = 0x0000_0018;
+    const bios_irq_return: u32 = 0x0000_0138;
+    /// Cycles the HLE dispatcher charges for its prologue and epilogue.
     const bios_entry_cycles: u32 = 17;
-    const bios_entry_cycles_unmasked: u32 = 16;
-    // Six stack reads plus LDM setup/internal cycles, then a PC refill.
+    // HLE estimates for unwinding the BIOS wait loops, excluding charged fetches.
+    const halt_resume_cycles: u32 = 32 - 3;
+    const intr_wait_resume_cycles: u32 = 40;
     const bios_exit_cycles: u32 = 8 + 3;
-    /// Instructions the pipeline holds ahead of the one executing; read-only
-    /// I/O reports that slot as open bus.
-    const prefetch_thumb_bytes: u32 = 4;
-    const prefetch_arm_bytes: u32 = 8;
-    /// The service path rejoins the caller through a short stub; its last
-    /// fetched word stays in the BIOS fetch stream.
-    const bios_service_prefetch: u32 = 0xE3A0_2004;
 
-    pub fn step(self: *Cpu, bus: *Bus) Error!u32 {
-        bus.beginInstruction();
-        bus.cpu_dma_sample = null;
-        defer bus.dma_bus_pending = false;
-        bus.timer_phase = 0;
-        self.prefetch_credit = 0;
-        const pending = if ((self.cpsr & flag_i) == 0 and (bus.ime & 1) != 0) bus.ie & bus.irq_flags else 0;
-        var deferred = false;
-        var timers: u4 = @truncate(pending >> 3);
-        while (timers != 0) {
-            const index = @ctz(timers);
-            const at = bus.timer_irq_at[index];
-            if (at != 0) {
-                if (bus.now >= at) {
-                    bus.timer_irq_at[index] = 0;
-                    return self.enterIrq(bus);
-                }
-                deferred = true;
-            }
-            timers &= timers - 1;
-        }
-        if (pending == 0) {
-            self.irq_latency = 0;
-            self.irq_steps = 0;
-            self.irq_armed = false;
-            bus.ime_unmasked = false;
-        } else if (!deferred) {
-            if (self.irq_armed and self.irq_latency == 0 and self.irq_steps == 0) {
-                self.irq_armed = false;
-                return self.enterIrq(bus);
-            }
-            if (!self.irq_armed) {
-                self.irq_armed = true;
-                if (bus.ime_unmasked) {
-                    self.irq_steps = irq_unmask_steps;
-                    self.irq_latency = 0;
-                } else {
-                    self.irq_steps = 0;
-                    // A request still pending when the previous step retired no
-                    // guest instruction (the BIOS handler tail) is entered at once;
-                    // a request raised by a retiring instruction drains the pipeline.
-                    self.irq_latency = if (self.step_was_busy) 0 else irq_entry_cycles;
-                }
+    /// Read a register as an instruction operand. During ARM execution
+    /// `regs[15]` holds `pc + 4`, but the PC register reads `pc + 8`; in
+    /// Thumb mode it holds `pc + 2` and reads `pc + 4`.
+    fn readReg(self: *const Core, index: u4) u32 {
+        if (index == 15) return self.regs[15] +% (if (self.cpsr & 0x20 != 0) @as(u32, 2) else @as(u32, 4));
+        const value = self.regs[index];
+        // ARM7TDMI briefly drives both banks after a privileged user-bank LDM.
+        if (self.user_load_visible) {
+            const mode: u5 = @truncate(self.cpsr);
+            if (mode == fiq_mode and index >= 8 and index <= 12) return value | self.inactive_high[index - 8];
+            if (mode == 0x12 or mode == 0x13) {
+                if (index == 13) return value | self.banks[Mode.user.bank()].sp;
+                if (index == 14) return value | self.banks[Mode.user.bank()].lr;
             }
         }
-        const cycles = try self.stepInstruction(bus);
-        if (self.irq_latency > 0) self.irq_latency -|= cycles;
-        if (self.irq_steps > 0) self.irq_steps -= 1;
+        return value;
+    }
+
+    /// Execute one instruction and return the cycles it took.
+    pub fn step(self: *Core) Error!u32 {
+        // A ROM instruction fetch uses the cartridge bus, not the internal
+        // data bus. Retire the DMA latch after a data access or an internal fetch.
+        self.bus.cpu_dma_sample = null;
+        self.data_accessed = false;
+        defer if (self.data_accessed or self.bus.code_addr < bus_mod.rom_base) {
+            self.bus.dma_bus_pending = false;
+        };
+        self.bus.data_cycle_paid = true;
+        defer self.bus.data_cycle_paid = false;
+        self.instruction = null;
+        self.user_load_visible = self.user_load_pending;
+        self.user_load_pending = false;
+        defer self.user_load_visible = false;
+        self.sampleIrq();
+        // IME unmasking an existing request drains two pipeline slots. Their
+        // duration depends on the instruction stream, not just elapsed cycles.
+        if (self.irq_delay == null or self.cpsr & 0x80 != 0) {
+            self.ime_pipeline = null;
+            self.bus.ime_unmasked = false;
+        } else if (self.bus.ime_unmasked) {
+            self.ime_pipeline = 2;
+            self.bus.ime_unmasked = false;
+        }
+        const ready = if (self.ime_pipeline) |slots| slots == 0 else self.irq_delay == 0;
+        if (self.ime_pipeline) |*slots| slots.* -|= 1;
+        if (self.cpsr & 0x80 == 0 and ready) {
+            self.irq_from_unmask = self.ime_pipeline != null;
+            self.ime_pipeline = null;
+            var cycles: u32 = 0;
+            self.irq_delay = null;
+            // The BIOS handler records the acknowledged sources in the IWRAM
+            // flag word that IntrWait polls after the guest clears REG_IF.
+            self.bios_irq_ack = self.bus.ie & self.bus.irq_flags;
+            self.bus.irq_guest_ack = 0;
+            const bios_if = try self.bus.read(u16, bios_flag_word);
+            try self.bus.write(u16, bios_flag_word, bios_if | self.bios_irq_ack);
+            self.enterException(irq_vector, self.regs[15] +% 4, 0x12, &cycles);
+            return cycles;
+        }
+        // The BIOS interrupt dispatcher is emulated rather than executed: with
+        // an HLE BIOS the vector region reads as open bus, so its prologue and
+        // epilogue are intercepted here.
+        if (self.bus.bios.len == 0 and self.cpsr & 0x3f == 0x12 and (self.regs[15] == irq_vector or self.regs[15] == bios_irq_return)) {
+            var cycles: u32 = 0;
+            try self.biosIrqStub(self.regs[15], &cycles);
+            return cycles;
+        }
+        if (self.cpsr & 0x20 != 0) return self.thumbStep();
+        const pc = self.regs[15] & 0xffff_fffc;
+        var cycles: u32 = 0;
+        // A broken instruction stream pays a non-sequential ROM access.
+        const fetch_wait = if (!self.sequential_fetch and (pc >> 24) >= 0x08)
+            self.bus.waitstates.nonseq(pc, true)
+        else
+            self.bus.waitstates.seq(pc, true);
+        self.chargeFetch(&cycles, pc, fetch_wait);
+        const word = try self.bus.read(u32, pc);
+        self.bus.code_addr = pc;
+        self.bus.code_thumb = false;
+        // The pipeline holds the next instruction word; read-only I/O and
+        // unmapped reads report it as open bus (GBATEK).
+        self.bus.prefetch_word = self.bus.read(u32, pc +% 8) catch self.bus.prefetch_word;
+        self.bus.open_bus = @truncate(self.bus.prefetch_word);
+        // The pipeline's internal cycle.
+        self.charge(&cycles, 1);
+        self.regs[15] = pc +% 4;
+        self.sequential_fetch = true;
+        self.instruction = word;
+
+        const cond: u4 = @truncate(word >> 28);
+        if (!self.condition(cond)) return cycles;
+
+        // Halfword transfers, multiplies, and block transfers share the
+        // data-processing encoding and are told apart by their fixed bits.
+        // Multiplies share the bit pattern of halfword transfers and are told
+        // apart by bits 6:5, which are zero for a multiply.
+        if (word & 0x0fc0_00f0 == 0x0000_0090) {
+            try self.multiply(word, &cycles);
+            return cycles;
+        }
+        if (word & 0x0f80_00f0 == 0x0080_0090) {
+            try self.longMultiply(word, &cycles);
+            return cycles;
+        }
+        if (word & 0x0fb0_0ff0 == 0x0100_0090) {
+            try self.swap(word, &cycles);
+            return cycles;
+        }
+        if (word & 0x0e00_0000 == 0 and word & 0x90 == 0x90) {
+            try self.halfTransfer(word, &cycles);
+            return cycles;
+        }
+        // SWI runs the BIOS service directly; without a BIOS image the vector
+        // would fault.
+        if (word & 0x0f00_0000 == 0x0f00_0000) {
+            try self.biosCall(@truncate(word >> 16), &cycles);
+            return cycles;
+        }
+        // With EmbeddedICE disabled the MRC data bus is undriven. MRC to
+        // R15 transfers only NZCV; it does not branch.
+        if (word & 0x0f00_0f10 == 0x0e00_0e10) {
+            if (word & (1 << 20) != 0) {
+                const rd: u4 = @truncate(word >> 12);
+                const value = self.bus.prefetch_word;
+                if (rd == 15) {
+                    const nzcv: u32 = 0xf000_0000;
+                    self.cpsr = (self.cpsr & ~nzcv) | (value & nzcv);
+                } else self.regs[rd] = value;
+                self.chargeInternal(&cycles, 2);
+            }
+            return cycles;
+        }
+        // MRS and MSR move between the status registers and the register file.
+        if (word & 0x0fbf_0fff == 0x010f_0000) {
+            self.mrs(word);
+            return cycles;
+        }
+        if (word & 0x0fb0_fff0 == 0x0120_f000 or word & 0x0fb0_f000 == 0x0320_f000) {
+            self.msr(word);
+            return cycles;
+        }
+        if (word & 0x0fff_fff0 == 0x012f_ff30) {
+            self.undefinedInstruction(&cycles);
+            return cycles;
+        }
+        if (word & 0x0fff_fff0 == 0x012f_ff10) {
+            const rm: u4 = @truncate(word);
+            self.exchange(self.readReg(rm), &cycles);
+            return cycles;
+        }
+        switch ((word >> 25) & 0x7) {
+            0, 1 => {
+                try self.dataProcessing(word);
+                if (!self.sequential_fetch) self.charge(&cycles, 2 + self.bus.waitstates.branch(self.regs[15], self.cpsr & 0x20 == 0));
+            },
+            2, 3 => try self.singleTransfer(word, &cycles),
+            4 => try self.blockTransfer(word, &cycles),
+            5 => try self.branch(word, &cycles),
+            else => self.undefinedInstruction(&cycles),
+        }
         return cycles;
     }
 
-    /// Enter the emulated BIOS interrupt dispatcher.
-    fn enterIrq(self: *Cpu, bus: *Bus) Error!u32 {
-        self.instruction = null;
-        // An interrupt between the load and the next instruction drops the glitch.
-        self.ldm_glitch_pending = false;
-        // The BIOS IRQ handler records the acknowledged sources in 0x03007FF8,
-        // which is what IntrWait polls after the guest handler clears REG_IF.
-        self.bios_irq_ack = bus.ie & bus.irq_flags;
-        bus.irq_guest_ack = 0;
-        const bios_if = try bus.read(u16, bios_flag_word);
-        try bus.write(u16, bios_flag_word, bios_if | self.bios_irq_ack);
-        self.raiseIrq();
-        self.step_was_busy = true;
-        self.irq_unmasked_entry = bus.ime_unmasked;
-        bus.ime_unmasked = false;
-        return 3;
+    fn exchange(self: *Core, target: u32, cycles: *u32) void {
+        const thumb = target & 1 != 0;
+        self.setThumb(thumb);
+        self.regs[15] = target & (if (thumb) @as(u32, 0xffff_fffe) else @as(u32, 0xffff_fffc));
+        self.charge(cycles, 2 + self.bus.waitstates.branch(self.regs[15], !thumb));
+        self.fetch_overlap = 0;
+        self.sequential_fetch = true;
     }
 
-    fn stepInstruction(self: *Cpu, bus: *Bus) Error!u32 {
-        const pc = self.regs[15];
-        if (!self.isThumb() and (pc == 0x0000_0018 or pc == 0x0000_0020)) {
-            self.instruction = null;
-            self.step_was_busy = true;
-            return try self.stepBiosIrqStub(bus, pc);
-        }
-        self.instruction = null;
-        self.step_was_busy = false;
-        self.fetch_addr = pc;
-        self.previous_internal_load = self.current_load and !self.current_load_rom;
-        self.current_load = false;
-        self.current_load_rom = false;
-        bus.code_addr = pc;
-        bus.code_thumb = self.isThumb();
-        if (self.isThumb()) {
-            self.pipeline_pc = pc +% 4;
-            const half = try bus.read(u16, pc);
-            self.instruction = half;
-            // The pipeline holds the instruction two slots ahead, which is what
-            // read-only I/O reports as open bus.
-            bus.prefetch_word = bus.read(u16, pc +% prefetch_thumb_bytes) catch @truncate(bus.prefetch_word);
-            bus.open_bus = @truncate(bus.prefetch_word);
-            var fetch = self.fetchWait(bus, pc, false);
-            // After an internal load, the prefetch buffer serves the next ALU
-            // instruction in the slow slots, so its fetch costs one cycle less.
-            if (self.previous_internal_load and slowSequentialSlot(bus) and !thumbUsesMemory(half)) fetch -|= 1;
-            if (bus.use_fetch_unit) {
-                // Take the fetch cycles through the instruction clock instead of
-                // the timer-phase shortcut.
-                bus.tick(fetch);
-            } else {
-                bus.timer_phase = fetch;
+    fn sampleIrq(self: *Core) void {
+        if (self.bus.ime & 1 == 0 or self.bus.ie & self.bus.irq_flags == 0) {
+            self.irq_delay = null;
+        } else if (self.irq_delay == null) self.irq_delay = 5;
+    }
+
+    fn tick(self: *Core, count: u32) void {
+        self.sampleIrq();
+        // The clock edge that raises IF is the first propagation cycle.
+        // Split waits only while a timer can assert an unmasked IRQ.
+        if (self.irq_delay == null and self.bus.ime & 1 != 0 and
+            self.bus.ie & 0x78 != 0 and self.bus.timers.enabledMask() != 0)
+        {
+            for (0..count) |_| {
+                self.bus.tick(1);
+                self.sampleIrq();
+                if (self.irq_delay) |*remaining| remaining.* -|= 1;
             }
-            bus.in_execution = true;
-            const cycles = try thumb_table[half >> 6](self, bus, half);
-            bus.in_execution = false;
-            return self.finish(bus, pc, half, fetch, cycles);
+            return;
         }
-        self.pipeline_pc = pc +% 8;
-        const word = try bus.read(u32, pc);
-        bus.prefetch_word = bus.read(u32, pc +% prefetch_arm_bytes) catch bus.prefetch_word;
-        bus.open_bus = @truncate(bus.prefetch_word);
-        self.instruction = word;
-        const fetch = self.fetchWait(bus, pc, true);
-        if (bus.use_fetch_unit) {
-            bus.tick(fetch);
-        } else {
-            bus.timer_phase = fetch;
-        }
-        if (!self.condition(@truncate(word >> 28))) {
-            self.regs[15] = pc +% 4;
-            return 1 + fetch;
-        }
-        bus.in_execution = true;
-        defer bus.in_execution = false;
-        const idx = (((word >> 20) & 0xff) << 4) | ((word >> 4) & 0xf);
-        const glitched = self.ldm_glitch_pending;
-        self.ldm_glitch_pending = false;
-        if (glitched) {
-            self.ldm_glitch = self.applyLdmGlitch();
-            const cycles = try arm_table[idx](self, bus, word);
-            self.restoreLdmGlitch(self.ldm_glitch.?);
-            self.ldm_glitch = null;
-            return self.finish(bus, pc, word, fetch, cycles);
-        }
-        const cycles = try arm_table[idx](self, bus, word);
-        return self.finish(bus, pc, word, fetch, cycles);
+        if (self.irq_delay) |*remaining| remaining.* -|= count;
+        self.bus.tick(count);
+        self.sampleIrq();
     }
 
-    /// Apply the prefetch credit and trace the final accounting.
-    fn finish(self: *Cpu, bus: *Bus, pc: u32, opcode: u32, fetch: u32, cycles: u32) u32 {
-        const credit = if (bus.use_fetch_unit) 0 else self.prefetch_credit;
-        self.prefetch_credit = 0;
-        const total = (cycles + fetch) -| credit;
-        if (self.trace_steps > 0 and (self.trace_lo == 0 or (pc >= self.trace_lo and pc < self.trace_hi))) {
-            self.trace_steps -= 1;
-            std.debug.print("T pc={x:0>8} op={x:0>8} fetch={d} body={d} credit={d} total={d}\n", .{ pc, opcode, fetch, cycles, credit, total });
+    /// Internal data beats leave the cartridge available for sequential prefetch.
+    fn chargeData(self: *Core, cycles: *u32, address: u32, wait: u32) void {
+        self.data_accessed = true;
+        const cartridge = address >= 0x0800_0000 and address < 0x1000_0000;
+        const pc = self.bus.code_addr;
+        if (cartridge and self.bus.waitstates.prefetch and self.fetch_overlap != 0 and
+            pc >= 0x0800_0000 and pc < 0x0e00_0000)
+        {
+            // A Game Pak data access waits for an in-flight halfword's final cycle.
+            const duty = 1 + self.bus.waitstates.seq(pc, false);
+            if (self.fetch_overlap < 8 * duty and self.fetch_overlap % duty == duty - 1) self.charge(cycles, 1);
         }
-        return total;
+        if (!self.bus.waitstates.prefetch or cartridge) {
+            self.sequential_fetch = false;
+            self.fetch_overlap = 0;
+        } else if (self.sequential_fetch) {
+            self.fetch_overlap +|= wait;
+        }
+        self.charge(cycles, wait);
     }
 
-    fn fetchWait(self: *Cpu, bus: *Bus, pc: u32, wide: bool) u32 {
-        if (bus.use_fetch_unit and bus.waitstates.prefetch) {
-            if (!isCartridgeRom(pc)) {
-                bus.fetch_unit.reset();
-            } else {
-                const window: u8 = @truncate(pc >> 25);
-                const sequential = bus.cart_burst and bus.cart_burst_window == window and !self.next_fetch_nonseq;
-                self.next_fetch_nonseq = false;
-                bus.cart_burst = true;
-                bus.cart_burst_window = window;
-                const nonseq16 = bus.waitstates.nonseq(pc, false);
-                const seq16 = bus.waitstates.seq(pc, false);
-                const per_opcode: u32 = if (wide) 2 else 1;
-                switch (bus.fetch_unit.probe(pc)) {
-                    .hit => return 1,
-                    .pending => |wait| return wait,
-                    .miss => {
-                        const cost = if (sequential)
-                            per_opcode * seq16
-                        else
-                            nonseq16 + @as(u32, if (wide) seq16 else 0);
-                        bus.tick(cost);
-                        bus.fetch_unit.engage(pc, wide, per_opcode * seq16);
-                        return cost;
-                    },
-                }
+    fn chargeFetch(self: *Core, cycles: *u32, pc: u32, wait: u32) void {
+        const overlap = self.fetch_overlap;
+        self.fetch_overlap = 0;
+        const streaming = self.sequential_fetch and self.bus.waitstates.prefetch and
+            pc >= 0x0800_0000 and pc < 0x0e00_0000;
+        // A buffered fetch still consumes its CPU beat, during which the
+        // cartridge can work on the following halfword. Keep unused progress
+        // up to the eight-halfword capacity of the Game Pak buffer.
+        if (streaming) {
+            const half_cycles = 1 + self.bus.waitstates.seq(pc, false);
+            self.fetch_overlap = @min(overlap, 8 * half_cycles) -| wait;
+        }
+        self.charge(cycles, if (streaming) wait -| overlap else wait);
+    }
+
+    /// Charge cycles to the bus clock and to this instruction.
+    fn charge(self: *Core, cycles: *u32, wait: u32) void {
+        self.tick(wait);
+        cycles.* += wait;
+        self.runDma(cycles);
+    }
+
+    /// A transfer that became due during the charged cycles starts now: its
+    /// duration is CPU stall time, and the clock advances through it so timers
+    /// and the prefetch unit keep moving.
+    fn runDma(self: *Core, cycles: *u32) void {
+        // The frame loop resumes an overlapping DMA after the CPU data beat.
+        for (&self.bus.dma.channels) |*channel| {
+            if (channel.pending) {
+                if (channel.overlaps_cpu) return;
+                break;
             }
         }
-        if (self.next_fetch_nonseq) {
-            self.next_fetch_nonseq = false;
-            const discount = self.next_fetch_discount;
-            self.next_fetch_discount = 0;
-            return bus.waitstates.nonseq(pc, wide) -| discount;
+        const completion = self.bus.dma.runPendingWithCpu(self.bus) catch return;
+        if (completion.cycles == 0) {
+            self.bus.irq_flags |= completion.irq_mask;
+            return;
         }
-        return bus.waitstates.seq(pc, wide);
+        self.tick(completion.cycles);
+        self.bus.irq_flags |= completion.irq_mask;
+        cycles.* += completion.cycles;
     }
 
-    /// Let the cartridge prefetch cover part of a wait: while the CPU is busy the
-    /// cartridge fetches ahead, so the effective wait can be shorter than the
-    /// region's timing. The saving is credited against the instruction total.
-    fn creditPrefetch(self: *Cpu, bus: *Bus, raw: i32) u32 {
-        if (bus.use_fetch_unit and bus.waitstates.prefetch and isCartridgeRom(self.fetch_addr)) return 0;
-        if (!bus.waitstates.prefetch or !isCartridgeRom(self.fetch_addr)) return 0;
-        const adjusted = bus.prefetch.stallData(
-            self.pipeline_pc,
-            raw,
-            bus.waitstates.seq(self.fetch_addr, false),
-            bus.waitstates.nonseq(self.fetch_addr, false),
-        );
-        if (adjusted >= raw) return 0;
-        const saving: u32 = @intCast(raw - adjusted);
-        self.prefetch_credit +|= saving;
-        return saving;
-    }
-
-    /// Extra cycles a data access costs on top of the instruction's base timing:
-    /// the target region's non-sequential wait plus the code region's
-    /// non-sequential/sequential difference.
-    fn dataWait(self: *Cpu, bus: *Bus, address: u32, wide: bool) u32 {
-        return self.accessWait(bus, address, wide, false);
-    }
-
-    /// Stores use one internal cycle; loads use two.
-    fn storeWait(self: *Cpu, bus: *Bus, address: u32, wide: bool) u32 {
-        return self.accessWait(bus, address, wide, true);
-    }
-
-    fn accessWait(self: *Cpu, bus: *Bus, address: u32, wide: bool, write: bool) u32 {
-        if (bus.use_fetch_unit) {
-            // The access occupies the bus for its region's time; a load then
-            // spends one internal cycle before the value is used. Charging it
-            // here lets the timer and the prefetch countdown see it at the
-            // moment of the access.
-            const cycles = bus.waitstates.nonseq(address, wide) + @as(u32, if (write) 0 else 1);
-            bus.tick(cycles);
-            bus.fetch_unit.reset();
-            return cycles;
-        }
-        const wait = bus.waitstates.data(self.fetch_addr, address, wide);
-        // A cartridge access keeps the bus busy, so it does not benefit from
-        // the cartridge's own prefetching; other targets do. The stalled wait
-        // counts the internal cycles plus the target region's first access.
-        if (!write) {
-            self.current_load = true;
-            self.current_load_rom = address >= bus_mod.rom_base;
-        } else if (self.store_after_branch and self.isThumb() and slowSequentialSlot(bus)) {
-            self.prefetch_credit +|= 1;
-        }
-        self.store_after_branch = false;
-        if (address >= bus_mod.rom_base) {
-            // A ROM load straight after an internal load pays one more cycle in
-            // the 16-bit slow-prefetch slots.
-            if (!write and self.isThumb() and self.previous_internal_load and slowSequentialSlot(bus)) return wait + 1;
-            return wait;
-        }
-        const raw = bus.waitstates.nonseq(address, wide) + @as(u32, if (write) 1 else 2);
-        const saving = self.creditPrefetch(bus, @intCast(raw));
-        // The 16-bit fetch leaves one less cycle for the cartridge to cover a
-        // load in the slots that shorten the sequential time.
-        if (!write and saving > 0 and self.isThumb() and slowSequentialSlot(bus)) self.prefetch_credit -|= 1;
-        return wait;
-    }
-
-    /// True in the WAITCNT slots that shorten the cartridge's sequential time
-    /// (WS0 seq = 1), where the prefetch buffer covers fewer multiply cycles.
-    fn slowSequentialSlot(bus: *const Bus) bool {
-        return bus.waitstates.prefetch and (bus.waitstates.raw & 0x10) != 0;
-    }
-
-    /// Thumb instructions that perform a data access (load literal, load/store
-    /// register or immediate, SP-relative, multiple).
-    fn thumbUsesMemory(op: u16) bool {
-        if (op >> 12 == 4) return op & 0x0800 != 0; // load literal
-        return switch (op >> 12) {
-            0x5, 0x6, 0x7, 0x8, 0x9, 0xc => true,
+    fn condition(self: *Core, cond: u4) bool {
+        const n = self.cpsr & (1 << 31) != 0;
+        const z = self.cpsr & (1 << 30) != 0;
+        const c = self.cpsr & (1 << 29) != 0;
+        const v = self.cpsr & (1 << 28) != 0;
+        return switch (cond) {
+            0x0 => z,
+            0x1 => !z,
+            0x2 => c,
+            0x3 => !c,
+            0x4 => n,
+            0x5 => !n,
+            0x6 => v,
+            0x7 => !v,
+            0x8 => c and !z,
+            0x9 => !c or z,
+            0xa => n == v,
+            0xb => n != v,
+            0xc => !z and n == v,
+            0xd => z or n != v,
+            0xe => true,
             else => false,
         };
     }
 
-    fn isCartridgeRom(address: u32) bool {
-        return address >> 24 >= 0x08 and address >> 24 <= 0x0d;
+    fn setFlags(self: *Core, result: u32, carry: bool, overflow: bool) void {
+        var cpsr = self.cpsr & ~@as(u32, 0xf000_0000);
+        if (result & 0x8000_0000 != 0) cpsr |= 1 << 31;
+        if (result == 0) cpsr |= 1 << 30;
+        if (carry) cpsr |= 1 << 29;
+        if (overflow) cpsr |= 1 << 28;
+        self.cpsr = cpsr;
     }
 
-    /// Refill cost of a branch to `target`.
-    fn branchWait(self: *Cpu, bus: *Bus, target: u32, wide: bool) u32 {
-        self.store_after_branch = true;
-        if (bus.use_fetch_unit) return 0;
-        return bus.waitstates.branch(target, wide);
+    /// Set N and Z from a result, leaving C and V alone (Thumb logical ALU).
+    fn setNzResult(self: *Core, result: u32) void {
+        self.setNZ(result & 0x8000_0000 != 0, result == 0);
     }
 
-    /// Extra cycles for an LDM/STM burst: each unit pays its region's timing,
-    /// a load also pays one cycle for the non-sequential start.
-    fn burstWait(self: *Cpu, bus: *Bus, address: u32, count: u32, store: bool) u32 {
-        if (count == 0) return 0;
-        const waits = bus.waitstates;
-        // Each unit pays its own region's timing; crossing into another region
-        // restarts the non-sequential access.
-        var total = waits.nonseq(address, true);
-        var previous = address >> 24;
-        var i: u32 = 1;
-        while (i < count) : (i += 1) {
-            const next = address +% i * 4;
-            const region = next >> 24;
-            if (region == previous) {
-                total += waits.seq(next, true);
-            } else {
-                total += waits.nonseq(next, true);
-                previous = region;
-            }
-        }
-        // A load pays one cycle for the non-sequential start; a store streams
-        // immediately.
-        if (!store) total += 1;
-        // A burst that reaches the cartridge keeps the bus busy, so the
-        // prefetcher cannot cover any of it. The boundary adds one cycle in the
-        // slot that matches the number of units left in the previous region.
-        const end = address +% count * 4;
-        if (address < bus_mod.rom_base and end == bus_mod.rom_base and self.isThumb()) {
-            if (bus.waitstates.prefetch) {
-                self.prefetch_credit +|= if (bus.waitstates.raw & 0x04 != 0) 3 else 4;
-            }
-            return total;
-        }
-        if (address < bus_mod.rom_base and end > bus_mod.rom_base) {
-            if (bus.waitstates.prefetch and end > bus_mod.rom_base + 4) {
-                const odd = ((bus_mod.rom_base - address) >> 2 & 1) == 1;
-                const slow = (bus.waitstates.raw & 0x10) != 0;
-                if (odd == slow) total += 1;
-            }
-            return total;
-        }
-        if (address >= bus_mod.rom_base) return total;
-        // The stalled wait also covers each unit's internal cycle. In the slow
-        // sequential slots the buffer saturates quickly: it covers the first
-        // few sequential units and no more.
-        const raw: i32 = @intCast(total + (count - 1));
-        const bit2 = bus.waitstates.raw & 0x04 != 0;
-        if (slowSequentialSlot(bus)) {
-            // The non-sequential slot leaves one less covered cycle.
-            const credit: u32 = @intCast(@min(raw + 4, 6));
-            self.prefetch_credit +|= if (bit2) credit -| 1 else credit;
-        } else {
-            _ = self.creditPrefetch(bus, raw);
-            // Short bursts cover one more cycle; a six-register load covers one
-            // less than the stall formula assumes.
-            if (bus.waitstates.prefetch) {
-                if (count <= 2) {
-                    self.prefetch_credit +|= 1;
-                } else if (!store and count >= 6) {
-                    self.prefetch_credit -|= 1;
+    /// Set C from a computed carry, leaving N, Z, and V alone.
+    fn setCarry(self: *Core, carry: bool) void {
+        self.cpsr = (self.cpsr & ~@as(u32, 0x2000_0000)) | (if (carry) @as(u32, 0x2000_0000) else 0);
+    }
+
+    /// Set N and Z from the result and C from the shifter; V is untouched
+    /// (ARM logical data processing and the Thumb shifts).
+    fn setNzCarry(self: *Core, result: u32, carry: bool) void {
+        const v = self.cpsr & 0x1000_0000;
+        self.setFlags(result, carry, false);
+        self.cpsr = (self.cpsr & ~@as(u32, 0x1000_0000)) | v;
+    }
+
+    /// A value and the carry the barrel shifter produced with it.
+    const Shifted = struct { value: u32, carry: bool };
+
+    /// Barrel shifter. `by_reg` tells a shift of zero apart: a register-specified
+    /// zero leaves the value alone, while an immediate zero means a 32-bit shift.
+    fn shift(value: u32, kind: u2, raw_amount: u8, by_reg: bool, carry_in: bool) Shifted {
+        var amount: u8 = raw_amount;
+        if (!by_reg and amount == 0 and kind != 0) amount = 32;
+        switch (kind) {
+            0 => { // LSL
+                if (amount == 0) return .{ .value = value, .carry = carry_in };
+                if (amount < 32) {
+                    const n: u5 = @intCast(amount);
+                    const below: u5 = @intCast(32 - @as(u32, amount));
+                    return .{ .value = value << n, .carry = (value >> below) & 1 != 0 };
                 }
-            }
+                return .{ .value = 0, .carry = if (amount == 32) value & 1 != 0 else false };
+            },
+            1 => { // LSR
+                if (amount == 0) return .{ .value = value, .carry = carry_in };
+                if (amount < 32) {
+                    const n: u5 = @intCast(amount);
+                    const below: u5 = @intCast(amount - 1);
+                    return .{ .value = value >> n, .carry = (value >> below) & 1 != 0 };
+                }
+                return .{ .value = 0, .carry = if (amount == 32) value >> 31 != 0 else false };
+            },
+            2 => { // ASR
+                if (amount == 0) return .{ .value = value, .carry = carry_in };
+                const signed: i32 = @bitCast(value);
+                if (amount < 32) {
+                    const n: u5 = @intCast(amount);
+                    const below: u5 = @intCast(amount - 1);
+                    return .{ .value = @bitCast(signed >> n), .carry = (value >> below) & 1 != 0 };
+                }
+                return .{ .value = if (signed < 0) 0xffff_ffff else 0, .carry = signed < 0 };
+            },
+            else => { // ROR
+                if (!by_reg and raw_amount == 0) {
+                    // ROR #0 encodes RRX: the carry enters at bit 31.
+                    return .{
+                        .value = (value >> 1) | (@as(u32, @intFromBool(carry_in)) << 31),
+                        .carry = value & 1 != 0,
+                    };
+                }
+                if (amount == 0) return .{ .value = value, .carry = carry_in };
+                const rot: u8 = amount & 31;
+                if (rot == 0) return .{ .value = value, .carry = value >> 31 != 0 };
+                const amount5: u5 = @intCast(rot);
+                const rotated = std.math.rotr(u32, value, amount5);
+                return .{ .value = rotated, .carry = rotated >> 31 != 0 };
+            },
         }
-        return total;
     }
 
-    /// BIOS IntrWait/VBlankIntrWait. The handler acknowledges sources by setting
-    /// bits in the BIOS flag word at 0x0300_7FF8; the call only returns once the
-    /// requested bits appear there. While waiting, the CPU is in the BIOS halt
-    /// loop, which re-enables IME before testing the flags (hle-bios.s).
-    fn biosIntrWait(self: *Cpu, bus: *Bus, discard: bool, mask: u16, insn_size: u32) Error!u32 {
-        var flag = try bus.read(u16, bios_flag_word);
-        if (!self.intr_waiting) {
-            if (discard) {
-                flag &= ~mask;
-                try bus.write(u16, bios_flag_word, flag);
-            }
-            self.intr_waiting = true;
+    fn operand2(self: *Core, word: u32, carry_in: bool) Shifted {
+        if (word & (1 << 25) != 0) {
+            const imm = word & 0xff;
+            const rot: u5 = @intCast(((word >> 8) & 0xf) * 2);
+            const value = std.math.rotr(u32, imm, rot);
+            return .{ .value = value, .carry = if (rot == 0) carry_in else value >> 31 != 0 };
         }
-        bus.ime = 1;
-        // No acknowledged source yet: stay halted. The instruction re-executes
-        // after the interrupt entry that acknowledges the request.
-        if (flag & mask == 0) return 3;
-        self.intr_waiting = false;
-        try bus.write(u16, bios_flag_word, flag & ~mask);
-        self.regs[15] +%= insn_size;
-        return 3;
-    }
-
-    /// BIOS CpuSet: copy or fill control[0..20] units, 16- or 32-bit.
-    fn biosCpuSet(self: *Cpu, bus: *Bus) Error!u32 {
-        // The service refuses a source below EWRAM (BIOS and unmapped space)
-        // and returns without touching the destination.
-        if (self.regs[0] < 0x0200_0000) return 0;
-        const control = self.regs[2];
-        const count: u32 = control & 0x1f_ffff;
-        // Control bit 26 selects 32-bit units; bit 24 selects fill.
-        const word = control & (1 << 26) != 0;
-        const fill = control & (1 << 24) != 0;
-        var src = self.regs[0];
-        var dst = self.regs[1];
-        if (count == 0) return 0;
-        const fill_value: u32 = if (!fill) 0 else if (word)
-            try bus.readDma(u32, src)
-        else
-            try cpuSetReadHalf(bus, src);
-        var cycles: u32 = 0;
-        for (0..count) |i| {
-            const wide = word;
-            const first = (i & 7) == 0;
-            if (first) {
-                cycles += bus.waitstates.nonseq(src, wide) + bus.waitstates.nonseq(dst, true);
-            } else {
-                cycles += bus.waitstates.seq(src, wide) + bus.waitstates.seq(dst, true);
-            }
-            cycles += 3;
-            if (word) {
-                // The copy engine reads across the bus, so an address no unit
-                // drives returns its latch instead of the CPU prefetch.
-                const value: u32 = if (fill) fill_value else try bus.readDma(u32, src);
-                try bus.write(u32, dst, value);
-                if (!fill) src +%= 4;
-                dst +%= 4;
-            } else {
-                const value: u16 = if (fill) @truncate(fill_value) else try cpuSetReadHalf(bus, src);
-                try bus.write(u16, dst, value);
-                if (!fill) src +%= 2;
-                dst +%= 2;
-            }
-        }
-        return cycles;
-    }
-
-    fn cpuSetReadHalf(bus: *Bus, src: u32) Error!u16 {
-        // An odd source reads its byte zero-extended.
-        return if (src & 1 != 0) try bus.readDma(u8, src) else bus.readDma(u16, src);
-    }
-
-    /// BIOS CpuFastSet: 32-bit copy of control[0..20] words, rounded up to
-    /// a multiple of eight; bit 24 fills instead of copying.
-    fn biosCpuFastSet(self: *Cpu, bus: *Bus) Error!u32 {
-        // See biosCpuSet: a source below EWRAM is rejected.
-        if (self.regs[0] < 0x0200_0000) return 0;
-        const control = self.regs[2];
-        const requested = control & 0x1f_ffff;
-        const count = (requested + 7) & ~@as(u32, 7);
-        const fill = control & (1 << 24) != 0;
-        var src = self.regs[0];
-        var dst = self.regs[1];
-        if (count == 0) return 0;
-        const fill_value = if (fill) try bus.readDma(u32, src) else 0;
-        var cycles: u32 = 0;
-        for (0..count) |i| {
-            // The BIOS copies eight words per loop iteration: one
-            // non-sequential access, then seven streaming ones, on both sides.
-            const first = (i & 7) == 0;
-            if (first) {
-                cycles += bus.waitstates.nonseq(src, true) + bus.waitstates.nonseq(dst, true);
-            } else {
-                cycles += bus.waitstates.seq(src, true) + bus.waitstates.seq(dst, true);
-            }
-            cycles += 3;
-            const value: u32 = if (fill) fill_value else try bus.readDma(u32, src);
-            try bus.write(u32, dst, value);
-            if (!fill) src +%= 4;
-            dst +%= 4;
-        }
-        return cycles;
-    }
-
-    fn stepBiosIrqStub(self: *Cpu, bus: *Bus, pc: u32) Error!u32 {
-        const entry_cycles = if (self.irq_unmasked_entry) bios_entry_cycles_unmasked else bios_entry_cycles;
-        if (pc == 0x0000_0018) {
-            const saved = [_]u32{ self.regs[0], self.regs[1], self.regs[2], self.regs[3], self.regs[12], self.regs[14] };
-            var sp = self.regs[13] -% @as(u32, saved.len * 4);
-            self.regs[13] = sp;
-            for (saved) |val| {
-                try bus.write(u32, sp, val);
-                sp +%= 4;
-            }
-            const handler = try bus.read(u32, 0x0300_7ffc);
-            self.regs[14] = 0x0000_0020;
-            if (handler == 0) {
-                self.regs[15] = 0x0000_0020;
-            } else {
-                const thumb = handler & 1 != 0;
-                self.setFlag(flag_t, thumb);
-                self.regs[15] = handler & (if (thumb) @as(u32, pc_align_thumb) else pc_align_arm);
-            }
-            bus.bios_prefetch = 0xe25e_f004;
-            return entry_cycles;
-        }
-        // Keep the HLE fallback for unacknowledged sources, but preserve
-        // requests raised again after the guest cleared the old flag.
-        bus.irq_flags &= ~(self.bios_irq_ack & ~bus.irq_guest_ack);
-        self.bios_irq_ack = 0;
-        var sp = self.regs[13];
-        const restore_regs = [_]u4{ 0, 1, 2, 3, 12, 14 };
-        for (restore_regs) |reg| {
-            self.regs[reg] = try bus.read(u32, sp);
-            sp +%= 4;
-        }
-        self.regs[13] = sp;
-        const ret_pc = self.regs[14] -% 4;
-        self.writeCpsr(self.spsr);
-        self.regs[15] = ret_pc;
-        bus.bios_prefetch = 0xe55e_c002;
-        return bios_exit_cycles;
-    }
-
-    fn condition(self: *const Cpu, cond: u4) bool {
-        if (cond == 15) return false;
-        const yes = switch (@as(u3, @truncate(cond >> 1))) {
-            0 => self.flagZ(),
-            1 => self.flagC(),
-            2 => self.flagN(),
-            3 => self.flagV(),
-            4 => self.flagC() and !self.flagZ(),
-            5 => self.flagN() == self.flagV(),
-            6 => !self.flagZ() and self.flagN() == self.flagV(),
-            7 => true,
-        };
-        return yes != (cond & 1 != 0);
-    }
-
-    fn armReg(self: *const Cpu, index: u4, pc_offset: u32) u32 {
-        return self.regs[index] +% (if (index == 15) pc_offset else 0);
-    }
-
-    fn setNz(self: *Cpu, result: u32) void {
-        self.setFlag(flag_n, result >> 31 != 0);
-        self.setFlag(flag_z, result == 0);
-    }
-
-    fn setAddFlags(self: *Cpu, a: u32, b: u32, result: u32) void {
-        self.setNz(result);
-        self.setFlag(flag_c, result < a);
-        self.setFlag(flag_v, (~(a ^ b) & (a ^ result)) >> 31 != 0);
-    }
-
-    fn setAdcFlags(self: *Cpu, a: u32, b: u32, carry_in: bool, result: u32) void {
-        const wide: u64 = @as(u64, a) + @as(u64, b) + @intFromBool(carry_in);
-        self.setNz(result);
-        self.setFlag(flag_c, wide > 0xffff_ffff);
-        self.setFlag(flag_v, (~(a ^ b) & (a ^ result)) >> 31 != 0);
-    }
-
-    fn setSubFlags(self: *Cpu, a: u32, b: u32, result: u32) void {
-        self.setNz(result);
-        self.setFlag(flag_c, a >= b);
-        self.setFlag(flag_v, ((a ^ b) & (a ^ result)) >> 31 != 0);
-    }
-
-    fn setSbcFlags(self: *Cpu, a: u32, b: u32, carry_in: bool, result: u32) void {
-        const borrow: u64 = @intFromBool(!carry_in);
-        self.setNz(result);
-        self.setFlag(flag_c, @as(u64, a) >= @as(u64, b) + borrow);
-        self.setFlag(flag_v, ((a ^ b) & (a ^ result)) >> 31 != 0);
-    }
-
-    // --- ARM Decoder Table (4096 entries) ---
-
-    const ArmFn = *const fn (*Cpu, *Bus, u32) Error!u32;
-
-    const arm_table: [4096]ArmFn = blk: {
-        @setEvalBranchQuota(20000);
-        var table: [4096]ArmFn = undefined;
-        for (0..4096) |i| {
-            const hi = (i >> 4) & 0xff; // bits 27..20
-            const lo = i & 0xf; // bits 7..4
-            table[i] = decodeArmEntry(hi, lo);
-        }
-        break :blk table;
-    };
-
-    fn decodeArmEntry(hi: usize, lo: usize) ArmFn {
-        // BX: 0001_0010 ... 0001
-        if (hi == 0x12 and lo == 0x1) return armBx;
-        // SWP / SWPB: 0001_0B00 ... 1001
-        if ((hi & 0xfb) == 0x10 and lo == 0x9) return armSwp;
-        // MUL / MLA: 0000_00AS ... 1001
-        if ((hi & 0xfc) == 0x00 and lo == 0x9) return armMul;
-        // UMULL / UMLAL / SMULL / SMLAL: 0000_1UAS ... 1001
-        if ((hi & 0xf8) == 0x08 and lo == 0x9) return armMulLong;
-        // Halfword / Signed transfer: 000P_UWL ... 1SH1 (lo has bit3=1, bit0=1, SH != 00)
-        if ((hi & 0xe0) == 0x00 and (lo & 0x9) == 0x9 and (lo & 0x6) != 0) return armHalfTransfer;
-        // MRS: 0001_0R00 ... 0000
-        if ((hi & 0xfb) == 0x10 and lo == 0x0) return armMrs;
-        // MSR: 0001_0R10 ... 0000 or 0011_0R10
-        if (((hi & 0xfb) == 0x12 and lo == 0x0) or (hi & 0xfb) == 0x32) return armMsr;
-        // SWI: 1111_xxxx
-        if ((hi >> 4) == 0x0f) return armSwi;
-        // Data Processing: 00I_opcode_S
-        if ((hi & 0xc0) == 0x00) {
-            if ((hi & 0x20) == 0 and (lo & 0x9) == 0x9) return armUnimplemented;
-            return armDataProcessing;
-        }
-        // Single Data Transfer: 01I_P_U_B_W_L
-        if ((hi & 0xc0) == 0x40) {
-            if ((hi & 0x20) != 0 and (lo & 0x1) != 0) return armUnimplemented;
-            return armSingleTransfer;
-        }
-        // Block Data Transfer: 100P_U_S_W_L
-        if ((hi & 0xe0) == 0x80) return armBlockTransfer;
-        // Branch / Branch with Link: 101L
-        if ((hi & 0xe0) == 0xa0) return armBranch;
-        return armUnimplemented;
-    }
-
-    fn armUnimplemented(self: *Cpu, _: *Bus, _: u32) Error!u32 {
-        return self.raiseUndefined();
-    }
-
-    fn armBx(self: *Cpu, bus: *Bus, word: u32) Error!u32 {
-        if (word & 0x0fff_fff0 != 0x012f_ff10) return self.raiseUndefined();
         const rm: u4 = @truncate(word);
-        const dest = self.armReg(rm, 8);
-        const thumb = dest & 1 != 0;
-        self.setFlag(flag_t, thumb);
-        self.regs[15] = dest & (if (thumb) @as(u32, pc_align_thumb) else pc_align_arm);
-        return 3 + self.branchWait(bus, self.regs[15], !thumb);
+        const value = self.readReg(rm);
+        if (word & (1 << 4) != 0) {
+            // Register-specified shift.
+            const rs: u4 = @truncate(word >> 8);
+            return shift(if (rm == 15) value +% 4 else value, @truncate(word >> 5), @truncate(self.readReg(rs)), true, carry_in);
+        }
+        // Immediate shift amount is bits 11:7.
+        return shift(value, @truncate(word >> 5), @truncate((word >> 7) & 0x1f), false, carry_in);
     }
 
-    fn armBranch(self: *Cpu, bus: *Bus, word: u32) Error!u32 {
-        const pc = self.regs[15];
-        const offset: i24 = @bitCast(@as(u24, @truncate(word)));
-        if (word & (1 << 24) != 0) self.regs[14] = pc +% 4;
-        self.regs[15] = pc +% 8 +% @as(u32, @bitCast(@as(i32, offset) * 4));
-        return 3 + self.branchWait(bus, self.regs[15], true);
-    }
-
-    fn armMrs(self: *Cpu, _: *Bus, word: u32) Error!u32 {
-        if (word & 0x0fbf_0fff != 0x010f_0000) return self.raiseUndefined();
+    /// MRS: move CPSR or SPSR into a general register.
+    fn mrs(self: *Core, word: u32) void {
+        const use_spsr = word & (1 << 22) != 0;
         const rd: u4 = @truncate(word >> 12);
-        if (rd == 15) return self.raiseUndefined();
-        const use_spsr = word & (1 << 22) != 0;
+        if (rd == 15) return; // Unpredictable; do not branch.
         self.regs[rd] = if (use_spsr) self.spsr else self.cpsr;
-        self.regs[15] +%= 4;
-        return 1;
     }
 
-    fn armMsr(self: *Cpu, _: *Bus, word: u32) Error!u32 {
-        const imm = word & (1 << 25) != 0;
+    /// MSR: write the fsx/control fields of CPSR or SPSR. The field mask bits
+    /// are c = bit 16, x = bit 17, s = bit 18, f = bit 19.
+    fn msr(self: *Core, word: u32) void {
+        const immediate = word & (1 << 25) != 0;
         const use_spsr = word & (1 << 22) != 0;
-        const value: u32 = if (imm) blk: {
-            const rot: u5 = @as(u5, @truncate(word >> 8)) *% 2;
+        const value: u32 = if (immediate) blk: {
+            const rot: u5 = @intCast(((word >> 8) & 0xf) * 2);
             break :blk std.math.rotr(u32, word & 0xff, rot);
-        } else blk: {
-            if (word & 0x0000_0ff0 != 0) return self.raiseUndefined();
-            break :blk self.armReg(@truncate(word), 8);
-        };
+        } else self.readReg(@as(u4, @truncate(word)));
+        const mode = @as(u5, @truncate(self.cpsr));
 
         var mask: u32 = 0;
-        if (word & (1 << 19) != 0) mask |= 0xf000_0000; // f (flags)
-        if (word & (1 << 18) != 0) mask |= 0x0f00_0000; // s
-        if (word & (1 << 17) != 0) mask |= 0x00ff_0000; // x
-        if (word & (1 << 16) != 0 and self.currentMode() != .user) mask |= 0x0000_00ff; // c
+        // The s and x fields are reserved on the ARM7TDMI and stay unchanged.
+        if (word & (1 << 19) != 0) mask |= 0xf000_0000; // f
+        if (word & (1 << 16) != 0 and mode != 0x10) mask |= 0x0000_00ff; // c
 
         if (use_spsr) {
-            if (self.currentMode() != .user and self.currentMode() != .system) {
+            if (mode != 0x10 and mode != 0x1f) {
                 self.spsr = (self.spsr & ~mask) | (value & mask);
             }
+            return;
+        }
+        // MSR cannot directly change the T bit on the ARM7TDMI.
+        mask &= ~@as(u32, 0x20);
+        if (mask == 0) return;
+        if (mask & 0xff != 0) {
+            const target = @as(u5, @truncate(value));
+            if (std.enums.fromInt(Mode, target) != null) {
+                self.switchMode(target);
+                self.cpsr = (self.cpsr & ~mask) | (value & mask);
+            } else {
+                // An invalid mode field leaves the mode bits unchanged.
+                const kept = self.cpsr & 0x1f;
+                self.cpsr = ((self.cpsr & ~mask) | (value & mask) & ~@as(u32, 0x1f)) | kept;
+            }
         } else {
-            // MSR cannot directly change the T bit on ARM7TDMI.
-            mask &= ~flag_t;
-            self.writeCpsr((self.cpsr & ~mask) | (value & mask));
+            self.cpsr = (self.cpsr & ~mask) | (value & mask);
         }
-        self.regs[15] +%= 4;
-        return 1;
     }
 
-    const Shifted = struct { value: u32, carry: bool, extra_cycle: u32 };
-
-    fn shifterOperand(self: *const Cpu, word: u32) Shifted {
-        if (word & (1 << 25) != 0) {
-            const rot: u5 = @as(u5, @truncate(word >> 8)) *% 2;
-            const res = std.math.rotr(u32, word & 0xff, rot);
-            return .{
-                .value = res,
-                .carry = if (rot == 0) self.flagC() else res >> 31 != 0,
-                .extra_cycle = 0,
-            };
+    fn switchMode(self: *Core, new_mode: u5) void {
+        const from = std.enums.fromInt(Mode, @as(u5, @truncate(self.cpsr))) orelse return;
+        const to = std.enums.fromInt(Mode, new_mode) orelse return;
+        if (from == to) return;
+        if (from == .fiq or to == .fiq) std.mem.swap([5]u32, self.regs[8..13], &self.inactive_high);
+        if (from.bank() != to.bank()) {
+            self.banks[from.bank()] = .{ .sp = self.regs[13], .lr = self.regs[14], .spsr = self.spsr };
+            const next = self.banks[to.bank()];
+            self.regs[13] = next.sp;
+            self.regs[14] = next.lr;
+            self.spsr = next.spsr;
         }
-
-        const rm: u4 = @truncate(word);
-        const shift_type: u2 = @truncate(word >> 5);
-        const by_reg = word & (1 << 4) != 0;
-
-        if (by_reg) {
-            // Register-specified shift reads PC + 12 when Rm or Rn is R15.
-            const val = self.armReg(rm, 12);
-            const rs: u4 = @truncate(word >> 8);
-            const shift: u8 = @truncate(self.armReg(rs, 12));
-            if (shift == 0) return .{ .value = val, .carry = self.flagC(), .extra_cycle = 1 };
-
-            const s5: u5 = @truncate(shift);
-            const res: Shifted = switch (shift_type) {
-                0 => if (shift < 32)
-                    .{ .value = val << s5, .carry = (val >> @as(u5, @intCast(32 - @as(u6, s5)))) & 1 != 0, .extra_cycle = 1 }
-                else if (shift == 32)
-                    .{ .value = 0, .carry = val & 1 != 0, .extra_cycle = 1 }
-                else
-                    .{ .value = 0, .carry = false, .extra_cycle = 1 },
-                1 => if (shift < 32)
-                    .{ .value = val >> s5, .carry = (val >> @as(u5, @intCast(shift - 1))) & 1 != 0, .extra_cycle = 1 }
-                else if (shift == 32)
-                    .{ .value = 0, .carry = val >> 31 != 0, .extra_cycle = 1 }
-                else
-                    .{ .value = 0, .carry = false, .extra_cycle = 1 },
-                2 => if (shift < 32)
-                    .{ .value = @bitCast(@as(i32, @bitCast(val)) >> s5), .carry = (val >> @as(u5, @intCast(shift - 1))) & 1 != 0, .extra_cycle = 1 }
-                else
-                    .{ .value = if (val >> 31 != 0) 0xffff_ffff else 0, .carry = val >> 31 != 0, .extra_cycle = 1 },
-                3 => if (s5 == 0)
-                    .{ .value = val, .carry = val >> 31 != 0, .extra_cycle = 1 }
-                else
-                    .{ .value = std.math.rotr(u32, val, s5), .carry = (val >> @as(u5, @intCast(s5 - 1))) & 1 != 0, .extra_cycle = 1 },
-            };
-            return res;
-        }
-
-        const val = self.armReg(rm, 8);
-        const amount: u5 = @truncate(word >> 7);
-        const sign = val >> 31 != 0;
-        return switch (shift_type) {
-            0 => if (amount == 0)
-                .{ .value = val, .carry = self.flagC(), .extra_cycle = 0 }
-            else
-                .{ .value = val << amount, .carry = (val >> (0 -% amount)) & 1 != 0, .extra_cycle = 0 },
-            1 => if (amount == 0)
-                .{ .value = 0, .carry = sign, .extra_cycle = 0 }
-            else
-                .{ .value = val >> amount, .carry = (val >> (amount - 1)) & 1 != 0, .extra_cycle = 0 },
-            2 => if (amount == 0)
-                .{ .value = if (sign) 0xffff_ffff else 0, .carry = sign, .extra_cycle = 0 }
-            else
-                .{ .value = @bitCast(@as(i32, @bitCast(val)) >> amount), .carry = (val >> (amount - 1)) & 1 != 0, .extra_cycle = 0 },
-            3 => if (amount == 0)
-                .{ .value = (val >> 1) | (@as(u32, @intFromBool(self.flagC())) << 31), .carry = val & 1 != 0, .extra_cycle = 0 }
-            else
-                .{ .value = std.math.rotr(u32, val, amount), .carry = (val >> (amount - 1)) & 1 != 0, .extra_cycle = 0 },
-        };
+        self.cpsr = (self.cpsr & ~@as(u32, 0x1f)) | new_mode;
     }
 
-    fn armDataProcessing(self: *Cpu, _: *Bus, word: u32) Error!u32 {
+    fn undefinedInstruction(self: *Core, cycles: *u32) void {
+        self.enterException(undefined_vector, self.regs[15], @backingInt(Mode.undefined_instruction), cycles);
+    }
+
+    fn dataProcessing(self: *Core, word: u32) Error!void {
         const op: u4 = @truncate(word >> 21);
         const set_flags = word & (1 << 20) != 0;
         const rn: u4 = @truncate(word >> 16);
         const rd: u4 = @truncate(word >> 12);
-        const reg_shift = (word & (1 << 25) == 0) and (word & (1 << 4) != 0);
+        const carry_in = self.cpsr & (1 << 29) != 0;
+        const operand = self.operand2(word, carry_in);
+        const reg_shift = word & (1 << 25) == 0 and word & (1 << 4) != 0;
+        const a = if (reg_shift and rn == 15) self.regs[15] +% 8 else self.readReg(rn);
+        const b = operand.value;
+        var result: u32 = 0;
+        var carry: bool = operand.carry;
+        var overflow = false;
 
-        const shifted = self.shifterOperand(word);
-        const a = self.armReg(rn, if (reg_shift) 12 else 8);
-        const b = shifted.value;
-        const c_in: u32 = @intFromBool(self.flagC());
-
-        const writes_result = switch (op) {
-            8, 9, 10, 11 => false,
-            else => true,
+        switch (op) {
+            0x0 => result = a & b, // AND
+            0x1 => result = a ^ b, // EOR
+            0x2 => { // SUB
+                result = a -% b;
+                carry = a >= b;
+                overflow = ((a ^ b) & (a ^ result) & 0x8000_0000) != 0;
+            },
+            0x3 => { // RSB
+                result = b -% a;
+                carry = b >= a;
+                overflow = ((b ^ a) & (b ^ result) & 0x8000_0000) != 0;
+            },
+            0x4 => { // ADD
+                const wide = @as(u64, a) + @as(u64, b);
+                result = @truncate(wide);
+                carry = wide > 0xffff_ffff;
+                overflow = (~(a ^ b) & (a ^ result) & 0x8000_0000) != 0;
+            },
+            0x5 => { // ADC
+                const wide = @as(u64, a) + @as(u64, b) + @as(u64, @intFromBool(carry_in));
+                result = @truncate(wide);
+                carry = wide > 0xffff_ffff;
+                overflow = (~(a ^ b) & (a ^ result) & 0x8000_0000) != 0;
+            },
+            0x6 => { // SBC
+                const borrow: u64 = @intFromBool(!carry_in);
+                const wide = @as(u64, a) -% @as(u64, b) -% borrow;
+                result = @truncate(wide);
+                carry = @as(u64, a) >= @as(u64, b) + borrow;
+                overflow = ((a ^ b) & (a ^ result) & 0x8000_0000) != 0;
+            },
+            0x7 => { // RSC
+                const borrow: u64 = @intFromBool(!carry_in);
+                const wide = @as(u64, b) -% @as(u64, a) -% borrow;
+                result = @truncate(wide);
+                carry = @as(u64, b) >= @as(u64, a) + borrow;
+                overflow = ((b ^ a) & (b ^ result) & 0x8000_0000) != 0;
+            },
+            0x8 => { // TST
+                result = a & b;
+                self.setNzCarry(result, operand.carry);
+                self.restoreSpsrForCompare(rd);
+                return;
+            },
+            0x9 => { // TEQ
+                result = a ^ b;
+                self.setNzCarry(result, operand.carry);
+                self.restoreSpsrForCompare(rd);
+                return;
+            },
+            0xa => { // CMP
+                result = a -% b;
+                carry = a >= b;
+                overflow = ((a ^ b) & (a ^ result) & 0x8000_0000) != 0;
+                self.setFlags(result, carry, overflow);
+                self.restoreSpsrForCompare(rd);
+                return;
+            },
+            0xb => { // CMN
+                const wide = @as(u64, a) + @as(u64, b);
+                result = @truncate(wide);
+                carry = wide > 0xffff_ffff;
+                overflow = (~(a ^ b) & (a ^ result) & 0x8000_0000) != 0;
+                self.setFlags(result, carry, overflow);
+                self.restoreSpsrForCompare(rd);
+                return;
+            },
+            0xc => result = a | b, // ORR
+            0xd => result = b, // MOV
+            0xe => result = a & ~b, // BIC
+            0xf => result = ~b, // MVN
+        }
+        if (set_flags) switch (op) {
+            0x0, 0x1, 0xc, 0xd, 0xe, 0xf => self.setNzCarry(result, operand.carry),
+            else => self.setFlags(result, carry, overflow),
         };
-
-        const result: u32 = switch (op) {
-            0, 8 => a & b, // AND, TST
-            1, 9 => a ^ b, // EOR, TEQ
-            2, 10 => a -% b, // SUB, CMP
-            3 => b -% a, // RSB
-            4, 11 => a +% b, // ADD, CMN
-            5 => a +% b +% c_in, // ADC
-            6 => a -% b -% @intFromBool(!self.flagC()), // SBC
-            7 => b -% a -% @intFromBool(!self.flagC()), // RSC
-            12 => a | b, // ORR
-            13 => b, // MOV
-            14 => a & ~b, // BIC
-            15 => ~b, // MVN
-        };
-
-        if (writes_result) self.regs[rd] = result;
-
-        if (set_flags) {
+        if (op != 0x8 and op != 0x9 and op != 0xa and op != 0xb) {
             if (rd == 15) {
-                // Test/compare encodings can restore SPSR without writing PC.
-                if (self.currentMode() != .user and self.currentMode() != .system) {
-                    self.writeCpsr(self.spsr);
-                }
+                self.regs[15] = result;
+                self.sequential_fetch = false;
+                if (set_flags) self.returnFromException();
             } else {
-                switch (op) {
-                    0, 1, 8, 9, 12, 13, 14, 15 => {
-                        self.setNz(result);
-                        self.setFlag(flag_c, shifted.carry);
-                    },
-                    2, 10 => self.setSubFlags(a, b, result),
-                    3 => self.setSubFlags(b, a, result),
-                    4, 11 => self.setAddFlags(a, b, result),
-                    5 => self.setAdcFlags(a, b, self.flagC(), result),
-                    6 => self.setSbcFlags(a, b, self.flagC(), result),
-                    7 => self.setSbcFlags(b, a, self.flagC(), result),
-                }
+                self.regs[rd] = result;
             }
         }
-
-        if (writes_result and rd == 15) {
-            if (self.isThumb()) self.regs[15] &= pc_align_thumb else self.regs[15] &= pc_align_arm;
-            return 3 + shifted.extra_cycle;
-        }
-        self.regs[15] +%= 4;
-        return 1 + shifted.extra_cycle;
     }
 
-    /// Internal cycles an ARM7TDMI multiply spends on its multiplier operand:
-    /// one per significant byte, counting sign-extension bytes as insignificant
-    /// for signed multiplies.
-    fn multiplyCycles(multiplier: u32, signed: bool) u32 {
-        const one: u32 = 1;
-        const high8 = multiplier & 0xffff_ff00;
-        const high16 = multiplier & 0xffff_0000;
-        const high24 = multiplier & 0xff00_0000;
-        if (signed) {
-            if (high8 == 0xffff_ff00 or high8 == 0) return one;
-            if (high16 == 0xffff_0000 or high16 == 0) return 2;
-            if (high24 == 0xff00_0000 or high24 == 0) return 3;
-        } else {
-            if (high8 == 0) return one;
-            if (high16 == 0) return 2;
-            if (high24 == 0) return 3;
-        }
-        return 4;
-    }
-
-    fn armMul(self: *Cpu, bus: *Bus, word: u32) Error!u32 {
-        const accumulate = word & (1 << 21) != 0;
-        const set_flags = word & (1 << 20) != 0;
-        const rd: u4 = @truncate(word >> 16);
-        const rn: u4 = @truncate(word >> 12);
-        const rs: u4 = @truncate(word >> 8);
+    fn swap(self: *Core, word: u32, cycles: *u32) Error!void {
+        const rn: u4 = @truncate(word >> 16);
+        const rd: u4 = @truncate(word >> 12);
         const rm: u4 = @truncate(word);
-        if (rd == 15) return self.raiseUndefined();
-
-        const rm_val = self.armReg(rm, 8);
-        const rs_val = self.armReg(rs, 8);
-        const product = if (accumulate)
-            arm_mul.mla(rm_val, rs_val, self.armReg(rn, 8))
-        else
-            arm_mul.mul(rm_val, rs_val);
-        self.regs[rd] = @truncate(product.value);
-        if (set_flags) {
-            self.setNz(self.regs[rd]);
-            // Hardware leaves the shifter's carry-out in C after a multiply.
-            self.setFlag(flag_c, product.carry);
-        }
-        self.regs[15] +%= 4;
-        self.next_fetch_nonseq = true;
-        // 1S + (m + 1 for an accumulate) internal cycles; the fetch charge is
-        // added by the caller.
-        const internal = multiplyCycles(rs_val, true) + @intFromBool(accumulate);
-        _ = self.creditPrefetch(bus, @intCast(internal));
-        // The cartridge cannot prefetch past the buffer during a long multiply;
-        // the internal cycles beyond the covered ones stay visible.
-        const extra: u32 = if (!bus.use_fetch_unit and slowSequentialSlot(bus) and internal > 3) internal - 3 else 0;
-        return 1 + internal + extra;
+        if (rn == 15 or rd == 15) return error.UnsupportedInstruction;
+        const address = self.readReg(rn);
+        const value = if (rm == 15) self.readReg(rm) else self.regs[rm];
+        const byte = word & (1 << 22) != 0;
+        const beat = 1 + self.bus.waitstates.nonseq(address, !byte);
+        self.chargeData(cycles, address, beat);
+        const previous: u32 = if (byte) try self.bus.read(u8, address) else std.math.rotr(u32, try self.bus.read(u32, address), @as(u5, @intCast((address & 3) * 8)));
+        // SWP owns the bus until the write completes, even if DMA becomes due.
+        self.tick(beat);
+        cycles.* += beat;
+        if (byte) try self.bus.write(u8, address, @truncate(value)) else try self.bus.write(u32, address, value);
+        self.regs[rd] = previous;
+        self.chargeInternal(cycles, 1);
     }
 
-    fn armMulLong(self: *Cpu, bus: *Bus, word: u32) Error!u32 {
-        const signed = word & (1 << 22) != 0;
-        const accumulate = word & (1 << 21) != 0;
-        const set_flags = word & (1 << 20) != 0;
-        const rd_hi: u4 = @truncate(word >> 16);
-        const rd_lo: u4 = @truncate(word >> 12);
-        const rs: u4 = @truncate(word >> 8);
-        const rm: u4 = @truncate(word);
-        if (rd_hi == 15 or rd_lo == 15) return self.raiseUndefined();
-        // Equal halves are unpredictable; hardware writes the low word first, so
-        // the high word lands last.
-
-        const m_val = self.armReg(rm, 8);
-        const s_val = self.armReg(rs, 8);
-        const acc_lo = self.regs[rd_lo];
-        const acc_hi = self.regs[rd_hi];
-        const product = if (accumulate)
-            (if (signed)
-                arm_mul.smlal(acc_lo, acc_hi, m_val, s_val)
-            else
-                arm_mul.umlal(acc_lo, acc_hi, m_val, s_val))
-        else if (signed)
-            arm_mul.smull(m_val, s_val)
-        else
-            arm_mul.umull(m_val, s_val);
-
-        self.regs[rd_lo] = @truncate(product.value);
-        self.regs[rd_hi] = @truncate(product.value >> 32);
-        if (set_flags) {
-            self.setFlag(flag_n, product.value >> 63 != 0);
-            self.setFlag(flag_z, product.value == 0);
-            // The long multiply leaves the multiplier's carry-out in C.
-            self.setFlag(flag_c, product.carry);
-        }
-        self.regs[15] +%= 4;
-        self.next_fetch_nonseq = true;
-        // 1S + m internal cycles, plus one more when accumulating.
-        const internal = multiplyCycles(s_val, signed) + if (accumulate) @as(u32, 2) else 1;
-        _ = self.creditPrefetch(bus, @intCast(internal));
-        var extra: u32 = 0;
-        if (!bus.use_fetch_unit) {
-            if (slowSequentialSlot(bus)) {
-                if (internal > 3) extra = internal - 3;
-            } else if (bus.waitstates.prefetch and accumulate and internal > 5) {
-                extra = internal - 5;
-            }
-        }
-        return 1 + internal + extra;
-    }
-
-    fn armSingleTransfer(self: *Cpu, bus: *Bus, word: u32) Error!u32 {
+    fn singleTransfer(self: *Core, word: u32, cycles: *u32) Error!void {
         const reg_offset = word & (1 << 25) != 0;
         const pre = word & (1 << 24) != 0;
         const up = word & (1 << 23) != 0;
@@ -1219,400 +684,107 @@ pub const Cpu = struct {
         const load = word & (1 << 20) != 0;
         const rn: u4 = @truncate(word >> 16);
         const rd: u4 = @truncate(word >> 12);
-
+        // A register offset is shifted immediately; bit 4 is reserved.
         const offset: u32 = if (reg_offset) blk: {
-            const rm: u4 = @truncate(word);
-            const val = self.armReg(rm, 8);
+            const value = self.readReg(@as(u4, @truncate(word)));
             const amount: u5 = @truncate(word >> 7);
-            const sign = val >> 31 != 0;
+            const sign = value >> 31 != 0;
             break :blk switch (@as(u2, @truncate(word >> 5))) {
-                0 => val << amount,
-                1 => if (amount == 0) 0 else val >> amount,
-                2 => if (amount == 0) (if (sign) 0xffff_ffff else 0) else @bitCast(@as(i32, @bitCast(val)) >> amount),
-                3 => if (amount == 0) (val >> 1) | (@as(u32, @intFromBool(self.flagC())) << 31) else std.math.rotr(u32, val, amount),
+                0 => value << amount,
+                1 => if (amount == 0) 0 else value >> amount,
+                2 => if (amount == 0) (if (sign) @as(u32, 0xffff_ffff) else 0) else @bitCast(@as(i32, @bitCast(value)) >> amount),
+                3 => if (amount == 0)
+                    (value >> 1) | (@as(u32, @intFromBool(self.cpsr & (1 << 29) != 0)) << 31)
+                else
+                    std.math.rotr(u32, value, amount),
             };
         } else word & 0xfff;
-
-        const base = self.armReg(rn, 8);
+        const base = self.readReg(rn);
         const adjusted = if (up) base +% offset else base -% offset;
-        const addr = if (pre) adjusted else base;
+        const address = if (pre) adjusted else base;
         const wide = !byte_mode;
-        const wait = if (load) self.dataWait(bus, addr, wide) else self.storeWait(bus, addr, wide);
-
+        self.chargeData(cycles, address, self.bus.waitstates.nonseq(address, wide) + @as(u32, @intFromBool(!load)));
         if (load) {
-            const val: u32 = if (byte_mode)
-                try bus.read(u8, addr)
-            else blk: {
-                const raw = try bus.read(u32, addr);
-                const rot: u5 = @intCast((addr & 3) * 8);
-                break :blk std.math.rotr(u32, raw, rot);
+            const value: u32 = if (byte_mode) try self.bus.read(u8, address) else blk: {
+                // Unaligned word loads rotate the aligned word.
+                const raw = try self.bus.read(u32, address);
+                break :blk std.math.rotr(u32, raw, @as(u5, @intCast((address & 3) * 8)));
             };
             if (!pre or writeback) self.regs[rn] = adjusted;
-            self.regs[rd] = val;
-            if (rd == 15) {
-                self.regs[15] &= pc_align_arm;
-                return 5 + wait + self.branchWait(bus, self.regs[15], true);
-            }
+            self.regs[rd] = value;
+            // Loads spend one internal cycle before the value is available.
+            self.chargeInternal(cycles, 2);
+            // Loading PC branches; the pipeline refills at the target.
+            if (rd == 15) self.sequential_fetch = false;
         } else {
-            const stored = self.armReg(rd, 12);
-            if (byte_mode) {
-                try bus.write(u8, addr, @truncate(stored));
-            } else {
-                try bus.write(u32, addr, stored);
-            }
+            // A stored PC reads as the instruction address plus 12.
+            const value = if (rd == 15) self.regs[15] +% 8 else self.regs[rd];
+            if (byte_mode) try self.bus.write(u8, address, @truncate(value)) else try self.bus.write(u32, address, value);
             if (!pre or writeback) self.regs[rn] = adjusted;
         }
-
-        self.regs[15] +%= 4;
-        return (if (load) @as(u32, 3) else 2) + wait;
     }
 
-    fn armHalfTransfer(self: *Cpu, bus: *Bus, word: u32) Error!u32 {
+    fn halfTransfer(self: *Core, word: u32, cycles: *u32) Error!void {
         const pre = word & (1 << 24) != 0;
         const up = word & (1 << 23) != 0;
-        const imm_mode = word & (1 << 22) != 0;
+        const immediate = word & (1 << 22) != 0;
         const writeback = word & (1 << 21) != 0;
         const load = word & (1 << 20) != 0;
         const rn: u4 = @truncate(word >> 16);
         const rd: u4 = @truncate(word >> 12);
         const sh: u2 = @truncate(word >> 5);
-
-        const offset: u32 = if (imm_mode)
-            ((word >> 4) & 0xf0) | (word & 0xf)
-        else
-            self.armReg(@truncate(word), 8);
-
-        const base = self.armReg(rn, 8);
+        const high: u32 = (word >> 4) & 0xf0;
+        const offset = if (immediate) high | (word & 0xf) else self.readReg(@as(u4, @truncate(word)));
+        const base = self.readReg(rn);
         const adjusted = if (up) base +% offset else base -% offset;
-        const addr = if (pre) adjusted else base;
-        const wait = if (load) self.dataWait(bus, addr, false) else self.storeWait(bus, addr, false);
-
+        const address = if (pre) adjusted else base;
+        // Sample the load at the beginning of its data beat. Stores commit at the end.
+        self.chargeData(cycles, address, self.bus.waitstates.nonseq(address, false) + @as(u32, @intFromBool(!load)));
         if (load) {
-            const val: u32 = switch (sh) {
+            const value: u32 = switch (sh) {
                 1 => blk: {
-                    const raw: u32 = try bus.readCpuHalf(addr);
-                    break :blk if (addr & 1 != 0) std.math.rotr(u32, raw, 8) else raw;
+                    const raw: u32 = try self.bus.readCpuHalf(address);
+                    break :blk if (address & 1 != 0) std.math.rotr(u32, raw, 8) else raw;
                 },
-                2 => @bitCast(@as(i32, @as(i8, @bitCast(try bus.read(u8, addr))))),
-                3 => if (addr & 1 != 0)
-                    @bitCast(@as(i32, @as(i8, @bitCast(try bus.read(u8, addr)))))
+                2 => @bitCast(@as(i32, @as(i8, @bitCast(try self.bus.read(u8, address))))),
+                3 => if (address & 1 != 0)
+                    @bitCast(@as(i32, @as(i8, @bitCast(try self.bus.read(u8, address)))))
                 else
-                    @bitCast(@as(i32, @as(i16, @bitCast(try bus.readCpuHalf(addr))))),
-                0 => unreachable,
+                    @bitCast(@as(i32, @as(i16, @bitCast(try self.bus.readCpuHalf(address))))),
+                else => return error.UnsupportedInstruction, // LDRD/STRD are ARMv5TE
             };
             if (!pre or writeback) self.regs[rn] = adjusted;
-            self.regs[rd] = val;
-            if (rd == 15) {
-                self.regs[15] &= pc_align_arm;
-                return 5 + wait + self.branchWait(bus, self.regs[15], true);
-            }
+            self.regs[rd] = value;
+            self.chargeInternal(cycles, 2); // data beat and load interlock
+            if (rd == 15) self.sequential_fetch = false;
         } else {
-            // STRD/LDRD are ARMv5TE encodings; ARM7TDMI treats them as undefined.
-            if (sh != 1) return self.raiseUndefined();
-            try bus.write(u16, addr, @truncate(self.armReg(rd, 12)));
+            if (sh != 1) return self.undefinedInstruction(cycles);
+            const value = if (rd == 15) self.regs[15] +% 8 else self.regs[rd];
+            try self.bus.write(u16, address, @truncate(value));
             if (!pre or writeback) self.regs[rn] = adjusted;
         }
-
-        self.regs[15] +%= 4;
-        return (if (load) @as(u32, 3) else 2) + wait;
     }
 
-    fn armBlockTransfer(self: *Cpu, bus: *Bus, word: u32) Error!u32 {
-        const pre = word & (1 << 24) != 0;
-        const up = word & (1 << 23) != 0;
-        const psr_user = word & (1 << 22) != 0;
-        const writeback = word & (1 << 21) != 0;
-        const load = word & (1 << 20) != 0;
-        const rn: u4 = @truncate(word >> 16);
-        const rlist: u16 = @truncate(word);
-
-        const base = self.armReg(rn, 8);
-        const empty = rlist == 0;
-        const count: u32 = if (empty) 16 else @popCount(rlist);
-        const total_bytes = count * 4;
-        const final_base = if (up) base +% total_bytes else base -% total_bytes;
-
-        var addr: u32 = if (up)
-            (if (pre) base +% 4 else base)
-        else
-            (if (pre) final_base else final_base +% 4);
-
-        const user_bank = psr_user and (!load or (rlist & (1 << 15) == 0));
-        const saved_mode = self.currentMode();
-        if (user_bank and saved_mode != .user and saved_mode != .system) {
-            self.setMode(.user);
-        }
-        defer if (user_bank and saved_mode != self.currentMode()) {
-            self.setMode(saved_mode);
-        };
-
-        var cycles: u32 = 1;
-        const wait = self.burstWait(bus, addr, count, !load);
-        if (empty) {
-            if (load) {
-                self.regs[15] = try bus.read(u32, addr) & pc_align_arm;
-                if (writeback) self.regs[rn] = final_base;
-                return 5 + wait + self.branchWait(bus, self.regs[15], true);
-            } else {
-                try bus.write(u32, addr, self.armReg(15, 12));
-                if (writeback) self.regs[rn] = final_base;
-                self.regs[15] +%= 4;
-                self.next_fetch_nonseq = true;
-                return 3 + wait;
-            }
-        }
-
-        const first_reg: u4 = @intCast(@ctz(rlist));
-        var i: u5 = 0;
-        while (i < 16) : (i += 1) {
-            const bit = @as(u16, 1) << @as(u4, @intCast(i));
-            if (rlist & bit == 0) continue;
-            const reg_idx: u4 = @intCast(i);
-            if (load) {
-                self.regs[reg_idx] = try bus.read(u32, addr);
-            } else {
-                const val = if (reg_idx == rn and writeback and reg_idx != first_reg)
-                    final_base
-                else
-                    self.armReg(reg_idx, 12);
-                try bus.write(u32, addr, val);
-            }
-            addr +%= 4;
-            cycles += 1;
-        }
-
-        if (writeback and (!load or (rlist & (@as(u16, 1) << rn) == 0))) {
-            self.regs[rn] = final_base;
-        }
-
-        if (load and psr_user and rlist & (1 << 15) == 0 and
-            saved_mode != .user and saved_mode != .system)
-        {
-            self.ldm_glitch_pending = true;
-        }
-
-        if (load and (rlist & (1 << 15) != 0)) {
-            if (psr_user and saved_mode != .user and saved_mode != .system) {
-                self.writeCpsr(self.spsr);
-            }
-            if (self.isThumb()) self.regs[15] &= pc_align_thumb else self.regs[15] &= pc_align_arm;
-            const thumb = self.isThumb();
-            return cycles + 2 + wait + self.branchWait(bus, self.regs[15], !thumb);
-        }
-
-        self.regs[15] +%= 4;
-        self.next_fetch_nonseq = true;
-        return cycles + wait;
-    }
-
-    fn armSwp(self: *Cpu, bus: *Bus, word: u32) Error!u32 {
-        if (word & 0x0fb0_0ff0 != 0x0100_0090) return error.UnsupportedInstruction;
-        const byte_mode = word & (1 << 22) != 0;
-        const rn: u4 = @truncate(word >> 16);
-        const rd: u4 = @truncate(word >> 12);
-        const rm: u4 = @truncate(word);
-        if (rn == 15 or rd == 15) return self.raiseUndefined();
-        // The address is read first and glitched; the stored value comes from the
-        // bank the instruction was entered with, so it is not.
-        const value: u32 = if (rm == 15) self.armReg(rm, 8) else self.glitchFree(rm);
-
-        const addr = self.regs[rn];
-        if (byte_mode) {
-            const old = try bus.read(u8, addr);
-            try bus.write(u8, addr, @truncate(value));
-            self.regs[rd] = old;
-        } else {
-            const raw = try bus.read(u32, addr);
-            const rot: u5 = @intCast((addr & 3) * 8);
-            const old = std.math.rotr(u32, raw, rot);
-            try bus.write(u32, addr, value);
-            self.regs[rd] = old;
-        }
-        self.regs[15] +%= 4;
-        return 4 + 2 * self.dataWait(bus, addr, !byte_mode);
-    }
-
-    // --- Thumb Decoder Table (1024 entries) ---
-
-    const ThumbFn = *const fn (*Cpu, *Bus, u16) Error!u32;
-
-    const thumb_table: [1024]ThumbFn = blk: {
-        @setEvalBranchQuota(10000);
-        var table: [1024]ThumbFn = undefined;
-        for (0..1024) |i| {
-            table[i] = decodeThumbEntry(@intCast(i));
-        }
-        break :blk table;
-    };
-
-    fn decodeThumbEntry(top10: u10) ThumbFn {
-        if (top10 >> 7 == 0b000) {
-            if ((top10 >> 5) == 0b000_11) return thumbAddSub;
-            return thumbShiftImm;
-        }
-        if (top10 >> 7 == 0b001) return thumbImmAlu;
-        if (top10 >> 4 == 0b010000) return thumbAlu;
-        if (top10 >> 4 == 0b010001) {
-            // Thumb BLX (register) was introduced after ARMv4T.
-            if (top10 >> 1 == 0b0100_0111_1) return thumbUnimplemented;
-            return thumbHiRegBx;
-        }
-        if (top10 >> 5 == 0b01001) return thumbLdrPc;
-        if (top10 >> 6 == 0b0101) {
-            return if (top10 & (1 << 3) != 0) thumbLoadStoreRegExt else thumbLoadStoreReg;
-        }
-        if (top10 >> 7 == 0b011) return thumbLoadStoreImm;
-        if (top10 >> 6 == 0b1000) return thumbLoadStoreHalfImm;
-        if (top10 >> 6 == 0b1001) return thumbLoadStoreSp;
-        if (top10 >> 6 == 0b1010) return thumbLoadAddr;
-        if (top10 >> 6 == 0b1011) {
-            if (top10 >> 2 == 0b1011_0000) return thumbAddSp;
-            if ((top10 & 0b1111_0110_00) == 0b1011_0100_00) return thumbPushPop;
-            return thumbUnimplemented;
-        }
-        if (top10 >> 6 == 0b1100) return thumbMultiLoadStore;
-        if (top10 >> 6 == 0b1101) {
-            if (top10 >> 2 == 0b1101_1111) return thumbSwi; // SWI
-            if (top10 >> 2 == 0b1101_1110) return thumbUnimplemented; // Undefined
-            return thumbBranchCond;
-        }
-        if (top10 >> 5 == 0b11100) return thumbBranchUncond;
-        if (top10 >> 5 == 0b11110) return thumbBlPrefix;
-        if (top10 >> 5 == 0b11111) return thumbBlSuffix;
-        return thumbUnimplemented;
-    }
-
-    fn armSwi(self: *Cpu, bus: *Bus, word: u32) Error!u32 {
-        const comment: u8 = @truncate(word >> 16);
-        const cycles = try self.callBiosSwi(bus, comment, 4);
-        bus.bios_prefetch = bios_service_prefetch;
-        return cycles;
-    }
-
-    fn thumbSwi(self: *Cpu, bus: *Bus, op: u16) Error!u32 {
-        const comment: u8 = @truncate(op);
-        const cycles = try self.callBiosSwi(bus, comment, 2);
-        bus.bios_prefetch = bios_service_prefetch;
-        return cycles;
-    }
-
-    /// SWI 0x00. This core does not execute the BIOS boot code, so the reset
-    /// clears the CPU and restarts at the cartridge entry point instead of the
-    /// BIOS reset vector.
-    fn softReset(self: *Cpu, bus: *Bus) void {
-        bus.ie = 0;
-        bus.irq_flags = 0;
-        bus.ime = 0;
-        bus.dma = .{};
-        bus.timers = .{};
-        bus.timer_irq_at = @splat(0);
-        self.regs = @splat(0);
-        self.banked_sp = @splat(0);
-        self.banked_lr = @splat(0);
-        self.banked_spsr = @splat(0);
-        self.banked_r8_r12_usr = @splat(0);
-        self.banked_r8_r12_fiq = @splat(0);
-        self.spsr = 0;
-        self.cpsr = @backingInt(Mode.system);
-        self.regs[13] = 0x0300_7f00;
-        self.regs[15] = bus_mod.rom_base;
-        self.intr_waiting = false;
-        self.irq_armed = false;
-        self.irq_latency = 0;
-        self.step_was_busy = false;
-    }
-
-    /// Fixed part of entering and leaving a BIOS service: mode switch, register
-    /// save/restore and the return, before the caller's refill is added.
-    const bios_call_base: u32 = 46;
-
-    /// Cost of a BIOS service call around the service body. The entry and return
-    /// refill the pipeline at the caller's code region: two non-sequential
-    /// accesses plus the 16-bit sequential timing of that region.
-    fn serviceOverhead(self: *Cpu, bus: *const Bus) u32 {
-        const wide = !self.isThumb();
-        return bios_call_base + 2 * bus.waitstates.nonseq(self.fetch_addr, wide) +
-            bus.waitstates.seq(self.fetch_addr, false);
-    }
-
-    /// Complete a served SWI and charge the fixed BIOS epilogue cost.
-    fn retire(self: *Cpu, insn_size: u32) u32 {
-        return self.retireCycles(insn_size, 3);
-    }
-
-    fn retireCycles(self: *Cpu, insn_size: u32, cycles: u32) u32 {
-        self.regs[15] +%= insn_size;
-        return cycles;
-    }
-
-    /// Decompression services leave the advanced source and destination
-    /// pointers in r0 and r1.
-    fn retireCursor(self: *Cpu, cursor: bios_mod.Cursor, insn_size: u32) u32 {
-        self.regs[0] = cursor.source;
-        self.regs[1] = cursor.dest;
-        return self.retire(insn_size);
-    }
-
-    fn callBiosSwi(self: *Cpu, bus: *Bus, comment: u8, insn_size: u32) Error!u32 {
+    /// Run a BIOS service and return to the caller. Only the services the core
+    /// can execute are accepted; anything else is reported instead of guessed.
+    fn biosCall(self: *Core, comment: u8, cycles: *u32) Error!void {
+        const bus = self.bus;
+        const was_in_bios = bus.in_bios_service;
         bus.in_bios_service = true;
-        const cycles = try self.biosService(bus, comment, insn_size);
-        bus.in_bios_service = false;
-        if (!bus.halt_request) return cycles;
-        bus.halt_request = false;
-        // The halt loop leaves as soon as an enabled source is pending; the BIOS
-        // frame costs more than an ordinary service epilogue (hw-test haltcnt).
-        if (bus.ie & bus.irq_flags != 0) return cycles + halt_immediate_cycles;
-        // No source is pending yet: wait for the earliest enabled timer.
-        if (bus.nextTimerDeadline()) |at| {
-            // The wait already spans the service cycles charged so far; the CPU
-            // resumes when the request becomes deliverable plus the handler-free
-            // wake path.
-            const wait: u32 = @intCast(at -| bus.now);
-            return wait + halt_timer_resume_cycles;
+        defer bus.in_bios_service = was_in_bios;
+        // The HLE service must leave the caller's LR untouched: the real SWI
+        // banks it in SVC mode and restores it on return.
+        const return_pc = self.regs[15];
+        const thumb = self.cpsr & 0x20 != 0;
+        // HLE entry and exit include the two caller-region refills. The SWI
+        // fetch has already been charged by the ARM or Thumb decoder.
+        if (comment >= 0x06 and comment <= 0x0c) {
+            const caller = return_pc -% (if (thumb) @as(u32, 2) else 4);
+            const waits = &self.bus.waitstates;
+            // The decoder already charged one of the 46 service cycles.
+            self.charge(cycles, 45 + 2 * waits.nonseq(caller, !thumb) + waits.seq(caller, false));
         }
-        return cycles;
-    }
-
-    fn biosService(self: *Cpu, bus: *Bus, comment: u8, insn_size: u32) Error!u32 {
         switch (comment) {
-            0x00 => { // SoftReset
-                self.softReset(bus);
-                return 3;
-            },
-            0x01 => { // RegisterRamReset
-                try bios_mod.registerRamReset(bus, @truncate(self.regs[0]));
-                return self.retire(insn_size);
-            },
-            0x02, 0x03 => { // Halt / Stop
-                // Halt wakes on an enabled source even when IME is clear. The
-                // BIOS halt loop notices the request and unwinds its BIOS
-                // frame before returning; that exit is much slower than an
-                // ordinary SWI epilogue.
-                if (bus.ie & bus.irq_flags == 0) {
-                    // A serial completion can wake Halt between two polls.
-                    var poll: u32 = 3;
-                    if (comment == 0x02) {
-                        if (bus.ie & irq_mod.serial != 0) {
-                            if (bus.sio.cyclesUntilIrq()) |remaining| poll = @min(poll, remaining -| bus.timer_phase);
-                        }
-                        if (bus.ie & irq_mod.hblank != 0 and bus.dispstat & 0x10 != 0) {
-                            const line_cycle: u32 = @intCast(bus.now % video_mod.cycles_per_line);
-                            const remaining = if (line_cycle < video_mod.hblank_start)
-                                video_mod.hblank_start - line_cycle
-                            else
-                                video_mod.cycles_per_line - line_cycle + video_mod.hblank_start;
-                            poll = @min(poll, remaining -| bus.timer_phase);
-                        }
-                    }
-                    return poll;
-                }
-                return self.retireCycles(insn_size, halt_exit_cycles);
-            },
-            0x04 => { // IntrWait
-                const discard = self.regs[0] & 1 != 0;
-                return try self.biosIntrWait(bus, discard, @truncate(self.regs[1]), insn_size);
-            },
-            0x05 => return try self.biosIntrWait(bus, true, 1, insn_size), // VBlankIntrWait
             0x06, 0x07 => { // Div / DivArm
                 const num: i32 = if (comment == 0x07) @bitCast(self.regs[1]) else @bitCast(self.regs[0]);
                 const den: i32 = if (comment == 0x07) @bitCast(self.regs[0]) else @bitCast(self.regs[1]);
@@ -1620,674 +792,1050 @@ pub const Cpu = struct {
                 self.regs[0] = @bitCast(result.quot);
                 self.regs[1] = @bitCast(result.rem);
                 self.regs[3] = result.magnitude;
-                const body = if (comment == 0x09) result.cycles -| 3 else result.cycles;
-                return self.retireCycles(insn_size, body + self.serviceOverhead(bus));
+                self.charge(cycles, result.cycles);
             },
             0x08 => { // Sqrt
                 const result = bios_mod.sqrt(self.regs[0]);
                 self.regs[0] = result.value;
-                const body = if (comment == 0x09) result.cycles -| 3 else result.cycles;
-                return self.retireCycles(insn_size, body + self.serviceOverhead(bus));
+                self.charge(cycles, result.cycles);
+            },
+            0x04, 0x05 => { // IntrWait / VBlankIntrWait
+                const discard = if (comment == 0x05) true else self.regs[0] & 1 != 0;
+                const mask: u16 = if (comment == 0x05) 1 else @truncate(self.regs[1]);
+                if (!try self.biosIntrWait(discard, mask, cycles)) {
+                    // Still halted: keep the SWI resident so it re-executes
+                    // after the interrupt acknowledges the requested source.
+                    self.regs[15] = return_pc -% (if (thumb) @as(u32, 2) else @as(u32, 4));
+                    return;
+                }
+            },
+            0x0b, 0x0c => {
+                try self.biosCopy(comment == 0x0c, cycles);
+                self.charge(cycles, 16);
+            },
+            0x0d => { // GetBiosChecksum
+                self.regs[0] = 0xbaae_187f;
+                self.regs[1] = 1;
+                self.regs[3] = 0x4000;
+                self.charge(cycles, 3);
+            },
+            0x11, 0x12 => { // LZ77UnComp
+                const cursor = try bios_mod.lz77(self.bus, self.regs[0], self.regs[1], comment == 0x12);
+                self.regs[0] = cursor.source;
+                self.regs[1] = cursor.dest;
+            },
+            0x14, 0x15 => { // RLUnComp
+                const cursor = try bios_mod.rle(self.bus, self.regs[0], self.regs[1], comment == 0x15);
+                self.regs[0] = cursor.source;
+                self.regs[1] = cursor.dest;
             },
             0x09 => { // ArcTan
                 const result = bios_mod.arcTan(@bitCast(self.regs[0]));
                 self.regs[0] = @as(u32, @bitCast(@as(i32, result.value)));
                 self.regs[1] = @bitCast(result.r1);
                 self.regs[3] = @bitCast(result.r3);
-                const body = if (comment == 0x09) result.cycles -| 3 else result.cycles;
-                return self.retireCycles(insn_size, body + self.serviceOverhead(bus));
+                self.charge(cycles, result.cycles -| 3);
             },
             0x0a => { // ArcTan2
                 const result = bios_mod.arcTan2(@bitCast(self.regs[0]), @bitCast(self.regs[1]));
                 self.regs[0] = result.value;
                 if (result.r1) |intermediate| self.regs[1] = @bitCast(intermediate);
                 self.regs[3] = 0x170;
-                const body = if (comment == 0x09) result.cycles -| 3 else result.cycles;
-                return self.retireCycles(insn_size, body + self.serviceOverhead(bus));
+                self.charge(cycles, result.cycles);
             },
-            0x0b => { // CpuSet
-                const transfer = try self.biosCpuSet(bus);
-                return self.retireCycles(insn_size, transfer + 16 + self.serviceOverhead(bus));
+            0x02, 0x03 => { // Halt / Stop wake on enabled IF even with IME clear.
+                if (self.bus.ie & self.bus.irq_flags == 0) {
+                    self.regs[15] = return_pc -% (if (thumb) @as(u32, 2) else 4);
+                    // Do not poll past a wake edge. The fetch has already elapsed.
+                    var wait: u32 = 3;
+                    if (self.bus.ie & irq_mod.serial != 0) {
+                        if (self.bus.sio.cyclesUntilIrq()) |remaining| wait = @min(wait, remaining);
+                        if (self.bus.sio.irq) wait = 0;
+                    }
+                    if (self.bus.ie & irq_mod.hblank != 0 and self.bus.dispstat & 0x10 != 0) {
+                        const phase: u32 = @intCast((self.bus.clock() + self.bus.ticked) % video_mod.cycles_per_line);
+                        if (phase <= video_mod.hblank_start) wait = @min(wait, video_mod.hblank_start - phase);
+                    }
+                    self.charge(cycles, wait);
+                    return;
+                }
+                // The serial HLE round-trip estimate already includes divider
+                // startup. Do not bill it twice when waking on serial completion.
+                const serial_wake = self.bus.ie & self.bus.irq_flags == irq_mod.serial;
+                const startup = if (serial_wake) @import("sio.zig").Sio.startup_after_write else 0;
+                self.charge(cycles, halt_resume_cycles - startup);
             },
-            0x0c => { // CpuFastSet
-                const transfer = try self.biosCpuFastSet(bus);
-                return self.retireCycles(insn_size, transfer + 16 + self.serviceOverhead(bus));
+            else => return error.UnsupportedInstruction,
+        }
+        if (bus.halt_request and !bus.halt_from_dma and bus.ie & bus.irq_flags != 0) {
+            // An enabled request wakes HALTCNT even when IME is masked.
+            // Otherwise the frame loop handles the pending timer deadline.
+            bus.halt_request = false;
+            const immediate_resume_cycles = 45;
+            self.charge(cycles, immediate_resume_cycles);
+        }
+        self.regs[15] = return_pc;
+        self.sequential_fetch = comment >= 0x06 and comment <= 0x0c;
+        // The service stub's last fetched word stays in the BIOS stream.
+        self.bus.bios_prefetch = 0xE3A0_2004;
+    }
+
+    // CpuSet and CpuFastSet use the transfer bus, not the CPU prefetch latch.
+    fn biosCopy(self: *Core, fast: bool, cycles: *u32) Error!void {
+        var src = self.regs[0];
+        var dst = self.regs[1];
+        const control = self.regs[2];
+        const requested = control & 0x1f_ffff;
+        if (src < 0x0200_0000 or requested == 0) return;
+        const count = if (fast) (requested + 7) & ~@as(u32, 7) else requested;
+        const wide = fast or control & (1 << 26) != 0;
+        const fill = control & (1 << 24) != 0;
+        const stride: u32 = if (wide) 4 else 2;
+        var value: u32 = 0;
+        for (0..count) |i| {
+            const first = i % 8 == 0;
+            const waits = &self.bus.waitstates;
+            self.charge(cycles, if (first) waits.nonseq(src, wide) else waits.seq(src, wide));
+            if (!fill or i == 0) {
+                value = if (wide) try self.bus.readDma(u32, src) else if (src & 1 != 0) try self.bus.readDma(u8, src) else try self.bus.readDma(u16, src);
+            }
+            self.charge(cycles, if (first) waits.nonseq(dst, true) else waits.seq(dst, true));
+            if (wide) try self.bus.write(u32, dst, value) else try self.bus.write(u16, dst, @truncate(value));
+            if (!fill) src +%= stride;
+            dst +%= stride;
+            self.charge(cycles, 3);
+        }
+    }
+
+    /// BIOS IntrWait/VBlankIntrWait. The dispatcher records acknowledged
+    /// sources in the IWRAM flag word; the call returns once the requested bits
+    /// appear there. Until then the SWI stays resident and the CPU polls it.
+    fn biosIntrWait(self: *Core, discard: bool, mask: u16, cycles: *u32) Error!bool {
+        var flag = try self.bus.read(u16, bios_flag_word);
+        if (!self.intr_waiting) {
+            if (discard) {
+                flag &= ~mask;
+                try self.bus.write(u16, bios_flag_word, flag);
+            }
+            self.intr_waiting = true;
+        }
+        self.bus.ime = 1;
+        if (flag & mask == 0) {
+            // While waiting for a timer, let the next IRQ boundary be sampled
+            // after each IWRAM fetch instead of skipping a full poll interval.
+            if (self.bus.ie & 0x78 == 0 or self.bus.timers.enabledMask() == 0) self.charge(cycles, 3);
+            return false;
+        }
+        try self.bus.write(u16, bios_flag_word, flag & ~mask);
+        self.charge(cycles, 3 + intr_wait_resume_cycles);
+        self.intr_waiting = false;
+        return true;
+    }
+
+    /// Emulated BIOS interrupt dispatcher. With an HLE BIOS the vector region
+    /// reads as open bus, so the prologue at 0x18 and the epilogue at 0x138 are
+    /// intercepted here instead of executed.
+    fn biosIrqStub(self: *Core, pc: u32, cycles: *u32) Error!void {
+        if (pc == irq_vector) {
+            const saved = [_]u32{ self.regs[0], self.regs[1], self.regs[2], self.regs[3], self.regs[12], self.regs[14] };
+            var sp = self.regs[13] -% @as(u32, saved.len * 4);
+            self.regs[13] = sp;
+            for (saved) |value| {
+                try self.bus.write(u32, sp, value);
+                sp +%= 4;
+            }
+            const handler = try self.bus.read(u32, bios_irq_handler);
+            // The guest handler sees LR = 0x138 and r0 = 0x04000000.
+            self.regs[14] = bios_irq_return;
+            self.regs[0] = 0x0400_0000;
+            if (handler == 0) {
+                self.regs[15] = bios_irq_return;
+            } else {
+                const thumb = handler & 1 != 0;
+                self.setThumb(thumb);
+                self.regs[15] = handler & (if (thumb) @as(u32, 0xffff_fffe) else @as(u32, 0xffff_fffc));
+            }
+            self.sequential_fetch = false;
+            self.bus.bios_prefetch = 0xe25e_f004;
+            // The unmask path already retired the first dispatcher cycle.
+            self.charge(cycles, bios_entry_cycles - @as(u32, @intFromBool(self.irq_from_unmask)));
+            return;
+        }
+        // 0x138: restore the caller's registers, drop the acknowledged sources,
+        // and return through the saved SPSR.
+        self.bus.irq_flags &= ~(self.bios_irq_ack & ~self.bus.irq_guest_ack);
+        self.bios_irq_ack = 0;
+        var sp = self.regs[13];
+        for ([_]u4{ 0, 1, 2, 3, 12, 14 }) |reg| {
+            self.regs[reg] = try self.bus.read(u32, sp);
+            sp +%= 4;
+        }
+        self.regs[13] = sp;
+        const ret_pc = self.regs[14] -% 4;
+        self.returnFromException();
+        self.regs[15] = ret_pc;
+        self.sequential_fetch = false;
+        self.bus.bios_prefetch = 0xe55e_c002;
+        self.charge(cycles, bios_exit_cycles);
+    }
+
+    /// Enter an exception: bank the current mode's stack and link registers,
+    /// save the status, switch mode with interrupts disabled, and vector.
+    fn enterException(self: *Core, vector: u32, return_address: u32, target_mode: u5, cycles: *u32) void {
+        const saved = self.cpsr;
+        self.switchMode(target_mode);
+        self.cpsr |= 0x80;
+        self.spsr = saved;
+        self.regs[14] = return_address;
+        self.regs[15] = vector;
+        self.sequential_fetch = false;
+        self.setThumb(false);
+        self.charge(cycles, 3);
+    }
+
+    /// Return from an exception: the saved status restores the mode and flags,
+    /// and the target mode's banked registers come back.
+    fn returnFromException(self: *Core) void {
+        const saved = self.spsr;
+        self.switchMode(@truncate(saved));
+        self.cpsr = saved;
+        self.sequential_fetch = false;
+    }
+
+    /// A test/compare encoding with Rd = 15 restores the SPSR without
+    /// branching on the ARM7TDMI.
+    fn restoreSpsrForCompare(self: *Core, rd: u4) void {
+        if (rd != 15) return;
+        const mode = @as(u5, @truncate(self.cpsr));
+        if (mode == 0x1f or mode == 0x10) return;
+        self.returnFromException();
+    }
+
+    fn setThumb(self: *Core, thumb: bool) void {
+        if (thumb) self.cpsr |= 0x20 else self.cpsr &= ~@as(u32, 0x20);
+    }
+
+    /// Thumb execution: a halfword fetch plus the internal cycle, then the
+    /// format's accesses.
+    fn thumbStep(self: *Core) Error!u32 {
+        const pc = self.regs[15] & 0xffff_fffe;
+        var cycles: u32 = 0;
+        const fetch_wait = if (!self.sequential_fetch and (pc >> 24) >= 0x08)
+            self.bus.waitstates.nonseq(pc, false)
+        else
+            self.bus.waitstates.seq(pc, false);
+        self.chargeFetch(&cycles, pc, fetch_wait);
+        const op = try self.bus.read(u16, pc);
+        self.bus.code_addr = pc;
+        self.bus.code_thumb = true;
+        self.bus.prefetch_word = self.bus.read(u16, pc +% 4) catch @truncate(self.bus.prefetch_word);
+        self.bus.open_bus = @truncate(self.bus.prefetch_word);
+        self.charge(&cycles, 1);
+        self.regs[15] = pc +% 2;
+        self.sequential_fetch = true;
+        self.instruction = op;
+        try self.thumbExecute(op, &cycles);
+        return cycles;
+    }
+
+    fn thumbExecute(self: *Core, op: u16, cycles: *u32) Error!void {
+        const top5 = op >> 11;
+        switch (top5) {
+            0b00000, 0b00001, 0b00010 => { // shift by immediate
+                const kind: u2 = @truncate(op >> 11);
+                const rd: u4 = @truncate(op & 0x7);
+                const rs: u4 = @truncate((op >> 3) & 0x7);
+                const amount: u5 = @intCast((op >> 6) & 0x1f);
+                const shifted = shift(self.regs[rs], kind, amount, false, self.cpsr & (1 << 29) != 0);
+                self.regs[rd] = shifted.value;
+                self.setNzCarry(shifted.value, shifted.carry);
             },
-            0x0d => { // GetBiosChecksum
-                self.regs[0] = 0xbaae_187f;
-                self.regs[1] = 1;
-                self.regs[3] = 0x4000;
-                return self.retire(insn_size);
+            0b00011 => { // add/subtract
+                const immediate = op & 0x0400 != 0;
+                const sub = op & 0x0200 != 0;
+                const rd: u4 = @truncate(op & 0x7);
+                const rs: u4 = @truncate((op >> 3) & 0x7);
+                const operand = if (immediate) @as(u32, (op >> 6) & 0x7) else self.regs[@as(u4, @truncate((op >> 6) & 0x7))];
+                const a = self.regs[rs];
+                if (sub) {
+                    self.regs[rd] = a -% operand;
+                    self.setFlags(a -% operand, a >= operand, ((a ^ operand) & (a ^ (a -% operand)) & 0x8000_0000) != 0);
+                } else {
+                    const wide = @as(u64, a) + @as(u64, operand);
+                    self.regs[rd] = @truncate(wide);
+                    self.setFlags(@truncate(wide), wide > 0xffff_ffff, (~(a ^ operand) & (a ^ @as(u32, @truncate(wide))) & 0x8000_0000) != 0);
+                }
             },
-            0x0e => { // BgAffineSet
-                try bios_mod.bgAffineSet(bus, self.regs[0], self.regs[1], self.regs[2]);
-                return self.retire(insn_size);
+            0b00100, 0b00101, 0b00110, 0b00111 => { // move/compare/add/subtract immediate
+                const kind: u2 = @truncate(op >> 11);
+                const rd: u4 = @truncate((op >> 8) & 0x7);
+                const imm: u32 = op & 0xff;
+                switch (kind) {
+                    0 => {
+                        self.regs[rd] = imm;
+                        self.setNzResult(imm);
+                    },
+                    1 => {
+                        const difference = self.regs[rd] -% imm;
+                        self.setFlags(difference, self.regs[rd] >= imm, ((self.regs[rd] ^ imm) & (self.regs[rd] ^ difference) & 0x8000_0000) != 0);
+                    },
+                    2 => {
+                        const a = self.regs[rd];
+                        const wide = @as(u64, a) + imm;
+                        self.regs[rd] = @truncate(wide);
+                        self.setFlags(@truncate(wide), wide > 0xffff_ffff, (~(a ^ imm) & (a ^ @as(u32, @truncate(wide))) & 0x8000_0000) != 0);
+                    },
+                    else => {
+                        const a = self.regs[rd];
+                        const result = a -% imm;
+                        self.regs[rd] = result;
+                        self.setFlags(result, a >= imm, ((a ^ imm) & (a ^ result) & 0x8000_0000) != 0);
+                    },
+                }
             },
-            0x0f => { // ObjAffineSet
-                try bios_mod.objAffineSet(bus, self.regs[0], self.regs[1], self.regs[2], self.regs[3]);
-                return self.retire(insn_size);
+            0b01000 => { // ALU operations, or the hi-register group
+                if (op & 0xfc00 == 0x4400) {
+                    const action: u2 = @truncate(op >> 8);
+                    const rs: u4 = (@as(u4, @truncate((op >> 3) & 0x7))) | (@as(u4, @truncate((op >> 6) & 1)) << 3);
+                    const rd: u4 = (@as(u4, @truncate(op & 0x7))) | (@as(u4, @truncate((op >> 7) & 1)) << 3);
+                    if (action == 3) { // BX
+                        // On ARM7TDMI bit 7 is ignored, not a link request.
+                        self.exchange(self.readReg(rs), cycles);
+                        return;
+                    }
+                    const a = self.readReg(rd);
+                    const b = self.readReg(rs);
+                    switch (action) {
+                        0 => self.regs[rd] = a +% b,
+                        1 => {
+                            const difference = a -% b;
+                            self.setFlags(difference, a >= b, ((a ^ b) & (a ^ difference) & 0x8000_0000) != 0);
+                        },
+                        2 => {
+                            self.regs[rd] = b;
+                            if (rd == 15) {
+                                self.sequential_fetch = false;
+                                return;
+                            }
+                        },
+                        else => {},
+                    }
+                    return;
+                }
+                const subop: u4 = @truncate(op >> 6);
+                const rd: u4 = @truncate(op & 0x7);
+                const rs: u4 = @truncate((op >> 3) & 0x7);
+                const a = self.regs[rd];
+                const b = self.regs[rs];
+                switch (subop) {
+                    0x0 => {
+                        self.regs[rd] = a & b;
+                        self.setNzResult(self.regs[rd]);
+                    },
+                    0x1 => {
+                        self.regs[rd] = a ^ b;
+                        self.setNzResult(self.regs[rd]);
+                    },
+                    0x2, 0x3, 0x4 => {
+                        const shifted = shift(a, @truncate(subop - 2), @truncate(b), true, self.cpsr & (1 << 29) != 0);
+                        self.regs[rd] = shifted.value;
+                        self.setNzCarry(shifted.value, shifted.carry);
+                    },
+                    0x5 => { // ADC
+                        const carry_in = self.cpsr & (1 << 29) != 0;
+                        const wide = @as(u64, a) + @as(u64, b) + @as(u64, @intFromBool(carry_in));
+                        const result = @as(u32, @truncate(wide));
+                        self.regs[rd] = result;
+                        self.setFlags(result, wide > 0xffff_ffff, (~(a ^ b) & (a ^ result) & 0x8000_0000) != 0);
+                    },
+                    0x6 => { // SBC
+                        const borrow: u64 = @intFromBool(self.cpsr & (1 << 29) == 0);
+                        const wide = @as(u64, a) -% @as(u64, b) -% borrow;
+                        const result = @as(u32, @truncate(wide));
+                        self.regs[rd] = result;
+                        self.setFlags(result, @as(u64, a) >= @as(u64, b) + borrow, ((a ^ b) & (a ^ result) & 0x8000_0000) != 0);
+                    },
+                    0x7 => { // ROR
+                        // A zero low byte leaves the value and flags alone; a
+                        // multiple of 32 rotates by none but sets C from bit 31.
+                        const s: u8 = @truncate(b);
+                        const s5: u5 = @truncate(s);
+                        const rotated = if (s == 0) a else std.math.rotr(u32, a, s5);
+                        self.regs[rd] = rotated;
+                        self.setNzResult(rotated);
+                        if (s != 0) {
+                            const carry = if (s5 == 0) a >> 31 != 0 else rotated >> 31 != 0;
+                            self.setCarry(carry);
+                        }
+                    },
+                    0x8 => self.setNzResult(a & b), // TST
+                    0x9 => { // NEG
+                        const negative = 0 -% b;
+                        self.regs[rd] = negative;
+                        self.setFlags(negative, b == 0, (b & negative & 0x8000_0000) != 0);
+                    },
+                    0xa => { // CMP
+                        const difference = a -% b;
+                        self.setFlags(difference, a >= b, ((a ^ b) & (a ^ difference) & 0x8000_0000) != 0);
+                    },
+                    0xb => { // CMN
+                        const wide = @as(u64, a) + @as(u64, b);
+                        const result = @as(u32, @truncate(wide));
+                        self.setFlags(result, wide > 0xffff_ffff, (~(a ^ b) & (a ^ result) & 0x8000_0000) != 0);
+                    },
+                    0xc => {
+                        self.regs[rd] = a | b;
+                        self.setNzResult(self.regs[rd]);
+                    },
+                    0xd => {
+                        self.chargeMultiply(cycles, multiplierCycles(a, true));
+                        self.regs[rd] = a *% b;
+                        self.setNzResult(self.regs[rd]);
+                    },
+                    0xe => {
+                        self.regs[rd] = a & ~b;
+                        self.setNzResult(self.regs[rd]);
+                    },
+                    else => {
+                        self.regs[rd] = ~b;
+                        self.setNzResult(self.regs[rd]);
+                    },
+                }
             },
-            0x10 => return self.retireCursor(try bios_mod.bitUnPack(bus, self.regs[0], self.regs[1], self.regs[2]), insn_size),
-            0x11, 0x12 => return self.retireCursor(try bios_mod.lz77(bus, self.regs[0], self.regs[1], comment == 0x12), insn_size),
-            0x13 => return self.retireCursor(try bios_mod.huffman(bus, self.regs[0], self.regs[1]), insn_size),
-            0x14, 0x15 => return self.retireCursor(try bios_mod.rle(bus, self.regs[0], self.regs[1], comment == 0x15), insn_size),
-            0x16, 0x17, 0x18 => { // Diff8bit / Diff8bitVram / Diff16bit
-                const in_width: u8 = if (comment == 0x18) 2 else 1;
-                const out_width: u8 = if (comment == 0x17) 2 else 1;
-                return self.retireCursor(try bios_mod.diffFilter(bus, self.regs[0], self.regs[1], in_width, out_width), insn_size);
+            0b01001 => { // ldr rd, [pc, #imm]
+                const rd: u4 = @truncate((op >> 8) & 0x7);
+                const addr = ((self.regs[15] +% 2) & 0xffff_fffc) +% (@as(u32, op & 0xff) * 4);
+                self.chargeData(cycles, addr, 1 + self.bus.waitstates.nonseq(addr, true));
+                self.regs[rd] = try self.bus.read(u32, addr);
+                self.chargeInternal(cycles, 1);
             },
-            0x19, 0x1a...0x1e, 0x28 => return self.retire(insn_size), // Sound driver stubs
-            0x1f => { // MidiKey2Freq
-                self.regs[0] = try bios_mod.midiKey2Freq(bus, self.regs[0], self.regs[1], self.regs[2]);
-                return self.retire(insn_size);
+            0b01010, 0b01011 => try self.thumbLoadStoreRegister(op, cycles),
+            0b01100, 0b01101, 0b01110, 0b01111 => { // ldr/str immediate
+                // 0110 = word (0x6xxx), 0111 = byte (0x7xxx).
+                const byte_mode = op & 0x1000 != 0;
+                const load = op & 0x0800 != 0;
+                const imm5: u32 = (op >> 6) & 0x1f;
+                const rb: u4 = @truncate((op >> 3) & 0x7);
+                const rd: u4 = @truncate(op & 0x7);
+                const addr = self.regs[rb] +% (if (byte_mode) imm5 else imm5 * 4);
+                self.chargeData(cycles, addr, self.bus.waitstates.nonseq(addr, !byte_mode) + @as(u32, @intFromBool(!load)));
+                if (load) {
+                    if (byte_mode) {
+                        self.regs[rd] = try self.bus.read(u8, addr);
+                    } else {
+                        // Unaligned word loads rotate the aligned word.
+                        const raw = try self.bus.read(u32, addr);
+                        self.regs[rd] = std.math.rotr(u32, raw, @as(u5, @intCast((addr & 3) * 8)));
+                    }
+                    self.chargeInternal(cycles, 2);
+                } else {
+                    if (byte_mode) try self.bus.write(u8, addr, @truncate(self.regs[rd])) else try self.bus.write(u32, addr, self.regs[rd]);
+                }
             },
+            0b10000, 0b10001 => { // ldrh/strh immediate
+                const load = op & 0x0800 != 0;
+                const imm5: u32 = (op >> 6) & 0x1f;
+                const rb: u4 = @truncate((op >> 3) & 0x7);
+                const rd: u4 = @truncate(op & 0x7);
+                const addr = self.regs[rb] +% (imm5 * 2);
+                // Like ARM LDRH, sample at the start of the data beat.
+                const wait = self.bus.waitstates.nonseq(addr, false);
+                self.chargeData(cycles, addr, wait + @as(u32, @intFromBool(!load)));
+                if (load) {
+                    const raw: u32 = try self.bus.readCpuHalf(addr);
+                    self.regs[rd] = if (addr & 1 != 0) std.math.rotr(u32, raw, 8) else raw;
+                    self.chargeInternal(cycles, 2);
+                } else {
+                    try self.bus.write(u16, addr, @truncate(self.regs[rd]));
+                }
+            },
+            0b10010, 0b10011 => { // ldr/str sp-relative
+                const load = op & 0x0800 != 0;
+                const rd: u4 = @truncate((op >> 8) & 0x7);
+                const addr = self.regs[13] +% (@as(u32, op & 0xff) * 4);
+                self.chargeData(cycles, addr, 1 + self.bus.waitstates.nonseq(addr, true));
+                if (load) {
+                    // Unaligned word loads rotate the aligned word.
+                    const raw = try self.bus.read(u32, addr);
+                    self.regs[rd] = std.math.rotr(u32, raw, @as(u5, @intCast((addr & 3) * 8)));
+                    self.chargeInternal(cycles, 1);
+                } else {
+                    try self.bus.write(u32, addr, self.regs[rd]);
+                }
+            },
+            0b10100, 0b10101 => { // add rd, pc/sp, #imm
+                const use_sp = op & 0x0800 != 0;
+                const rd: u4 = @truncate((op >> 8) & 0x7);
+                const base = if (use_sp) self.regs[13] else (self.regs[15] +% 2) & 0xffff_fffc;
+                self.regs[rd] = base +% (@as(u32, op & 0xff) * 4);
+            },
+            0b10110, 0b10111 => try self.thumbMisc(op, cycles),
+            0b11000, 0b11001 => { // ldmia/stmia
+                const load = op & 0x0800 != 0;
+                const rb: u4 = @truncate((op >> 8) & 0x7);
+                const list: u8 = @truncate(op);
+                if (list == 0) {
+                    // An empty list transfers PC: LDM loads it as a branch and
+                    // STM stores the pipeline PC. Both step the base by 0x40.
+                    const addr = self.regs[rb];
+                    self.regs[rb] = addr +% 0x40;
+                    self.chargeData(cycles, addr, 1 + self.bus.waitstates.nonseq(addr, true));
+                    if (load) {
+                        const value = try self.bus.read(u32, addr);
+                        self.regs[15] = value & 0xffff_fffe;
+                        self.sequential_fetch = false;
+                    } else {
+                        // The stored value is the instruction address plus six;
+                        // `regs[15]` is already instruction + 2.
+                        try self.bus.write(u32, addr, self.regs[15] +% 4);
+                    }
+                    return;
+                }
+                const start = self.regs[rb];
+                const final_base = start +% (@as(u32, @popCount(list)) * 4);
+                var addr = start;
+                const first_reg: u4 = @intCast(@ctz(list));
+                var first = true;
+                var i: u4 = 0;
+                while (i < 8) : (i += 1) {
+                    if (list & (@as(u8, 1) << @as(u3, @intCast(i))) == 0) continue;
+                    if (!first and addr == bus_mod.rom_base) self.cartHandoff(cycles, start, final_base);
+                    const wait = self.blockWait(addr, first);
+                    self.chargeData(cycles, addr, 1 + wait);
+                    first = false;
+                    if (load) {
+                        self.regs[i] = try self.bus.read(u32, addr);
+                    } else {
+                        const value = if (i == rb and i != first_reg) final_base else self.regs[i];
+                        try self.bus.write(u32, addr, value);
+                    }
+                    addr +%= 4;
+                }
+                if (load) self.chargeInternal(cycles, 1);
+                if (!load or list & (@as(u8, 1) << @as(u3, @intCast(rb))) == 0) {
+                    self.regs[rb] = final_base;
+                }
+            },
+            0b11010, 0b11011 => try self.thumbConditionalBranch(op, cycles),
+            0b11100 => try self.thumbBranch(op, cycles),
+            0b11110, 0b11111 => try self.thumbBl(op, cycles),
             else => return error.UnsupportedInstruction,
         }
     }
 
-    fn thumbUnimplemented(self: *Cpu, _: *Bus, _: u16) Error!u32 {
-        return self.raiseUndefined();
-    }
-
-    fn thumbShiftImm(self: *Cpu, _: *Bus, op: u16) Error!u32 {
-        const kind: u2 = @truncate(op >> 11);
-        const imm: u5 = @truncate(op >> 6);
-        const rm: u3 = @truncate(op >> 3);
-        const rd: u3 = @truncate(op);
-        const val = self.regs[rm];
-
-        const res: u32 = switch (kind) {
-            0 => if (imm == 0) val else blk: {
-                self.setFlag(flag_c, (val >> (0 -% imm)) & 1 != 0);
-                break :blk val << imm;
-            },
-            1 => if (imm == 0) blk: {
-                self.setFlag(flag_c, val >> 31 != 0);
-                break :blk 0;
-            } else blk: {
-                self.setFlag(flag_c, (val >> (imm - 1)) & 1 != 0);
-                break :blk val >> imm;
-            },
-            2 => if (imm == 0) blk: {
-                const sign = val >> 31 != 0;
-                self.setFlag(flag_c, sign);
-                break :blk if (sign) 0xffff_ffff else 0;
-            } else blk: {
-                self.setFlag(flag_c, (val >> (imm - 1)) & 1 != 0);
-                break :blk @bitCast(@as(i32, @bitCast(val)) >> imm);
-            },
-            3 => unreachable,
-        };
-        self.regs[rd] = res;
-        self.setNz(res);
-        self.regs[15] +%= 2;
-        return 1;
-    }
-
-    fn thumbAddSub(self: *Cpu, _: *Bus, op: u16) Error!u32 {
-        const is_imm = op & (1 << 10) != 0;
-        const is_sub = op & (1 << 9) != 0;
-        const rn_or_imm: u3 = @truncate(op >> 6);
-        const rs: u3 = @truncate(op >> 3);
-        const rd: u3 = @truncate(op);
-
-        const a = self.regs[rs];
-        const b: u32 = if (is_imm) rn_or_imm else self.regs[rn_or_imm];
-        const res = if (is_sub) a -% b else a +% b;
-        self.regs[rd] = res;
-        if (is_sub) self.setSubFlags(a, b, res) else self.setAddFlags(a, b, res);
-        self.regs[15] +%= 2;
-        return 1;
-    }
-
-    fn thumbImmAlu(self: *Cpu, _: *Bus, op: u16) Error!u32 {
-        const kind: u2 = @truncate(op >> 11);
-        const rd: u3 = @truncate(op >> 8);
-        const imm: u32 = op & 0xff;
-        const a = self.regs[rd];
-
-        switch (kind) {
-            0 => { // MOV
-                self.regs[rd] = imm;
-                self.setNz(imm);
-            },
-            1 => self.setSubFlags(a, imm, a -% imm), // CMP
-            2 => { // ADD
-                const res = a +% imm;
-                self.regs[rd] = res;
-                self.setAddFlags(a, imm, res);
-            },
-            3 => { // SUB
-                const res = a -% imm;
-                self.regs[rd] = res;
-                self.setSubFlags(a, imm, res);
-            },
+    fn thumbLoadStoreRegister(self: *Core, op: u16, cycles: *u32) Error!void {
+        const rd: u4 = @truncate(op & 0x7);
+        const rb: u4 = @truncate((op >> 3) & 0x7);
+        const ro: u4 = @truncate((op >> 6) & 0x7);
+        const addr = self.regs[rb] +% self.regs[ro];
+        if (op & 0x0200 != 0) {
+            // The halfword and sign-extended forms: bits 11:10 select.
+            const kind: u2 = @truncate(op >> 10);
+            self.chargeData(cycles, addr, 1 + self.bus.waitstates.nonseq(addr, false));
+            switch (kind) {
+                0 => try self.bus.write(u16, addr, @truncate(self.regs[rd])), // STRH
+                1 => self.regs[rd] = @bitCast(@as(i32, @as(i8, @bitCast(try self.bus.read(u8, addr))))), // LDRSB
+                2 => { // LDRH
+                    const raw: u32 = try self.bus.readCpuHalf(addr);
+                    self.regs[rd] = if (addr & 1 != 0) std.math.rotr(u32, raw, 8) else raw;
+                },
+                else => self.regs[rd] = if (addr & 1 != 0) // LDRSH
+                    @bitCast(@as(i32, @as(i8, @bitCast(try self.bus.read(u8, addr)))))
+                else
+                    @bitCast(@as(i32, @as(i16, @bitCast(try self.bus.readCpuHalf(addr))))),
+            }
+            if (kind != 0) self.chargeInternal(cycles, 1);
+            return;
         }
-        self.regs[15] +%= 2;
-        return 1;
-    }
-
-    fn thumbAlu(self: *Cpu, bus: *Bus, op: u16) Error!u32 {
-        const alu_op: u4 = @truncate(op >> 6);
-        const rs: u3 = @truncate(op >> 3);
-        const rd: u3 = @truncate(op);
-        const a = self.regs[rd];
-        const b = self.regs[rs];
-        var cycles: u32 = 1;
-
-        switch (alu_op) {
-            0 => {
-                self.regs[rd] = a & b;
-                self.setNz(self.regs[rd]);
-            },
-            1 => {
-                self.regs[rd] = a ^ b;
-                self.setNz(self.regs[rd]);
-            },
-            2 => { // LSL
-                const s: u8 = @truncate(b);
-                const s5: u5 = @truncate(s);
-                const res: u32 = if (s == 0) a else if (s < 32) blk: {
-                    self.setFlag(flag_c, (a >> @as(u5, @intCast(32 - @as(u6, s5)))) & 1 != 0);
-                    break :blk a << s5;
-                } else if (s == 32) blk: {
-                    self.setFlag(flag_c, a & 1 != 0);
-                    break :blk 0;
-                } else blk: {
-                    self.setFlag(flag_c, false);
-                    break :blk 0;
-                };
-                self.regs[rd] = res;
-                self.setNz(res);
-                cycles = 2;
-            },
-            3 => { // LSR
-                const s: u8 = @truncate(b);
-                const s5: u5 = @truncate(s);
-                const res: u32 = if (s == 0) a else if (s < 32) blk: {
-                    self.setFlag(flag_c, (a >> @as(u5, @intCast(s - 1))) & 1 != 0);
-                    break :blk a >> s5;
-                } else if (s == 32) blk: {
-                    self.setFlag(flag_c, a >> 31 != 0);
-                    break :blk 0;
-                } else blk: {
-                    self.setFlag(flag_c, false);
-                    break :blk 0;
-                };
-                self.regs[rd] = res;
-                self.setNz(res);
-                cycles = 2;
-            },
-            4 => { // ASR
-                const s: u8 = @truncate(b);
-                const s5: u5 = @truncate(s);
-                const res: u32 = if (s == 0) a else if (s < 32) blk: {
-                    self.setFlag(flag_c, (a >> @as(u5, @intCast(s - 1))) & 1 != 0);
-                    break :blk @bitCast(@as(i32, @bitCast(a)) >> s5);
-                } else blk: {
-                    const sign = a >> 31 != 0;
-                    self.setFlag(flag_c, sign);
-                    break :blk if (sign) 0xffff_ffff else 0;
-                };
-                self.regs[rd] = res;
-                self.setNz(res);
-                cycles = 2;
-            },
-            5 => { // ADC
-                const res = a +% b +% @intFromBool(self.flagC());
-                self.regs[rd] = res;
-                self.setAdcFlags(a, b, self.flagC(), res);
-            },
-            6 => { // SBC
-                const res = a -% b -% @intFromBool(!self.flagC());
-                self.regs[rd] = res;
-                self.setSbcFlags(a, b, self.flagC(), res);
-            },
-            7 => { // ROR
-                const s: u8 = @truncate(b);
-                const s5: u5 = @truncate(s);
-                const res: u32 = if (s == 0) a else if (s5 == 0) blk: {
-                    self.setFlag(flag_c, a >> 31 != 0);
-                    break :blk a;
-                } else blk: {
-                    self.setFlag(flag_c, (a >> @as(u5, @intCast(s5 - 1))) & 1 != 0);
-                    break :blk std.math.rotr(u32, a, s5);
-                };
-                self.regs[rd] = res;
-                self.setNz(res);
-                cycles = 2;
-            },
-            8 => self.setNz(a & b), // TST
-            9 => { // NEG
-                const res = 0 -% b;
-                self.regs[rd] = res;
-                self.setSubFlags(0, b, res);
-            },
-            10 => self.setSubFlags(a, b, a -% b), // CMP
-            11 => self.setAddFlags(a, b, a +% b), // CMN
-            12 => {
-                self.regs[rd] = a | b;
-                self.setNz(self.regs[rd]);
-            },
-            13 => { // MUL
-                self.regs[rd] = a *% b;
-                self.setNz(self.regs[rd]);
-                // The destination register is the multiplier operand.
-                const mul_internal = multiplyCycles(a, true);
-                _ = self.creditPrefetch(bus, @intCast(mul_internal));
-                // The 16-bit fetch leaves fewer cycles for the cartridge to
-                // prefetch during the multiply; the normal slots cover two fewer
-                // than the ARM path and the slow slots one.
-                var extra: u32 = 0;
-                if (bus.waitstates.prefetch) {
-                    if (slowSequentialSlot(bus)) {
-                        if (mul_internal > 1) extra = mul_internal - 1;
-                    } else if (mul_internal > 2) {
-                        extra = mul_internal - 2;
-                    }
-                }
-                const shrink: u32 = if (slowSequentialSlot(bus) and mul_internal == 1) 2 else 0;
-                if (slowSequentialSlot(bus) and mul_internal == 1 and bus.waitstates.raw & 0x04 == 0) self.next_fetch_discount = 1;
-                cycles = (1 + mul_internal + extra) -| shrink;
-                self.next_fetch_nonseq = true;
-            },
-            14 => {
-                self.regs[rd] = a & ~b;
-                self.setNz(self.regs[rd]);
-            },
-            15 => {
-                self.regs[rd] = ~b;
-                self.setNz(self.regs[rd]);
-            },
-        }
-        self.regs[15] +%= 2;
-        return cycles;
-    }
-
-    fn thumbHiRegBx(self: *Cpu, bus: *Bus, op: u16) Error!u32 {
-        const kind: u2 = @truncate(op >> 8);
-        const h1 = (op >> 7) & 1;
-        const h2 = (op >> 6) & 1;
-        const rs: u4 = @intCast((h2 << 3) | ((op >> 3) & 7));
-        const rd: u4 = @intCast((h1 << 3) | (op & 7));
-
-        const rs_val = self.regs[rs] +% (if (rs == 15) @as(u32, 4) else 0);
-        const rd_val = self.regs[rd] +% (if (rd == 15) @as(u32, 4) else 0);
-
-        switch (kind) {
-            0 => { // ADD
-                self.regs[rd] = rd_val +% rs_val;
-                if (rd == 15) {
-                    self.regs[15] &= pc_align_thumb;
-                    return 3 + self.branchWait(bus, self.regs[15], false);
-                }
-            },
-            1 => self.setSubFlags(rd_val, rs_val, rd_val -% rs_val), // CMP
-            2 => { // MOV
-                self.regs[rd] = rs_val;
-                if (rd == 15) {
-                    self.regs[15] &= pc_align_thumb;
-                    return 3 + self.branchWait(bus, self.regs[15], false);
-                }
-            },
-            3 => { // BX
-                const thumb = rs_val & 1 != 0;
-                self.setFlag(flag_t, thumb);
-                self.regs[15] = rs_val & (if (thumb) @as(u32, pc_align_thumb) else pc_align_arm);
-                return 3 + self.branchWait(bus, self.regs[15], !thumb);
-            },
-        }
-        self.regs[15] +%= 2;
-        return 1;
-    }
-
-    fn thumbLdrPc(self: *Cpu, bus: *Bus, op: u16) Error!u32 {
-        const rd: u3 = @truncate(op >> 8);
-        const offset: u32 = @as(u32, op & 0xff) * 4;
-        const pc_aligned = (self.regs[15] +% 4) & pc_align_arm;
-        const addr = pc_aligned +% offset;
-        self.regs[rd] = try bus.read(u32, addr);
-        self.regs[15] +%= 2;
-        return 3 + self.dataWait(bus, addr, true);
-    }
-
-    fn thumbLoadStoreReg(self: *Cpu, bus: *Bus, op: u16) Error!u32 {
         const load = op & (1 << 11) != 0;
         const byte_mode = op & (1 << 10) != 0;
-        const ro: u3 = @truncate(op >> 6);
-        const rb: u3 = @truncate(op >> 3);
-        const rd: u3 = @truncate(op);
-        const addr = self.regs[rb] +% self.regs[ro];
-        const wait = if (load) self.dataWait(bus, addr, !byte_mode) else self.storeWait(bus, addr, !byte_mode);
-
+        self.chargeData(cycles, addr, 1 + self.bus.waitstates.nonseq(addr, !byte_mode));
         if (load) {
-            self.regs[rd] = if (byte_mode)
-                try bus.read(u8, addr)
-            else blk: {
-                const raw = try bus.read(u32, addr);
-                break :blk std.math.rotr(u32, raw, @as(u5, @intCast((addr & 3) * 8)));
-            };
-        } else {
-            if (byte_mode) try bus.write(u8, addr, @truncate(self.regs[rd])) else try bus.write(u32, addr, self.regs[rd]);
-        }
-        self.regs[15] +%= 2;
-        return (if (load) @as(u32, 3) else 2) + wait;
-    }
-
-    fn thumbLoadStoreRegExt(self: *Cpu, bus: *Bus, op: u16) Error!u32 {
-        const kind: u2 = @truncate(op >> 10);
-        const ro: u3 = @truncate(op >> 6);
-        const rb: u3 = @truncate(op >> 3);
-        const rd: u3 = @truncate(op);
-        const addr = self.regs[rb] +% self.regs[ro];
-        const wait = if (kind == 0) self.storeWait(bus, addr, false) else self.dataWait(bus, addr, false);
-
-        switch (kind) {
-            0 => try bus.write(u16, addr, @truncate(self.regs[rd])), // STRH
-            1 => self.regs[rd] = @bitCast(@as(i32, @as(i8, @bitCast(try bus.read(u8, addr))))), // LDSB
-            2 => { // LDRH
-                const raw: u32 = try bus.readCpuHalf(addr);
-                self.regs[rd] = if (addr & 1 != 0) std.math.rotr(u32, raw, 8) else raw;
-            },
-            3 => self.regs[rd] = if (addr & 1 != 0) // LDSH
-                @bitCast(@as(i32, @as(i8, @bitCast(try bus.read(u8, addr)))))
-            else
-                @bitCast(@as(i32, @as(i16, @bitCast(try bus.readCpuHalf(addr))))),
-        }
-        self.regs[15] +%= 2;
-        return (if (kind == 0) @as(u32, 2) else 3) + wait;
-    }
-
-    fn thumbLoadStoreImm(self: *Cpu, bus: *Bus, op: u16) Error!u32 {
-        const byte_mode = op & (1 << 12) != 0;
-        const load = op & (1 << 11) != 0;
-        const imm5: u32 = (op >> 6) & 0x1f;
-        const rb: u3 = @truncate(op >> 3);
-        const rd: u3 = @truncate(op);
-        const addr = self.regs[rb] +% (if (byte_mode) imm5 else imm5 * 4);
-        const wait = if (load) self.dataWait(bus, addr, !byte_mode) else self.storeWait(bus, addr, !byte_mode);
-
-        if (load) {
-            self.regs[rd] = if (byte_mode)
-                try bus.read(u8, addr)
-            else blk: {
-                const raw = try bus.read(u32, addr);
-                break :blk std.math.rotr(u32, raw, @as(u5, @intCast((addr & 3) * 8)));
-            };
-        } else {
-            if (byte_mode) try bus.write(u8, addr, @truncate(self.regs[rd])) else try bus.write(u32, addr, self.regs[rd]);
-        }
-        self.regs[15] +%= 2;
-        return (if (load) @as(u32, 3) else 2) + wait;
-    }
-
-    fn thumbLoadStoreHalfImm(self: *Cpu, bus: *Bus, op: u16) Error!u32 {
-        const load = op & (1 << 11) != 0;
-        const imm5: u32 = (op >> 6) & 0x1f;
-        const rb: u3 = @truncate(op >> 3);
-        const rd: u3 = @truncate(op);
-        const addr = self.regs[rb] +% (imm5 * 2);
-        const wait = if (load) self.dataWait(bus, addr, false) else self.storeWait(bus, addr, false);
-
-        if (load) {
-            const raw: u32 = try bus.readCpuHalf(addr);
-            self.regs[rd] = if (addr & 1 != 0) std.math.rotr(u32, raw, 8) else raw;
-        } else {
-            try bus.write(u16, addr, @truncate(self.regs[rd]));
-        }
-        self.regs[15] +%= 2;
-        return (if (load) @as(u32, 3) else 2) + wait;
-    }
-
-    fn thumbLoadStoreSp(self: *Cpu, bus: *Bus, op: u16) Error!u32 {
-        const load = op & (1 << 11) != 0;
-        const rd: u3 = @truncate(op >> 8);
-        const addr = self.regs[13] +% (@as(u32, op & 0xff) * 4);
-        const wait = if (load) self.dataWait(bus, addr, true) else self.storeWait(bus, addr, true);
-
-        if (load) {
-            const raw = try bus.read(u32, addr);
-            self.regs[rd] = std.math.rotr(u32, raw, @as(u5, @intCast((addr & 3) * 8)));
-        } else {
-            try bus.write(u32, addr, self.regs[rd]);
-        }
-        self.regs[15] +%= 2;
-        return (if (load) @as(u32, 3) else 2) + wait;
-    }
-
-    fn thumbLoadAddr(self: *Cpu, _: *Bus, op: u16) Error!u32 {
-        const use_sp = op & (1 << 11) != 0;
-        const rd: u3 = @truncate(op >> 8);
-        const imm = @as(u32, op & 0xff) * 4;
-        const base = if (use_sp) self.regs[13] else ((self.regs[15] +% 4) & pc_align_arm);
-        self.regs[rd] = base +% imm;
-        self.regs[15] +%= 2;
-        return 1;
-    }
-
-    fn thumbAddSp(self: *Cpu, _: *Bus, op: u16) Error!u32 {
-        const imm = @as(u32, op & 0x7f) * 4;
-        if (op & (1 << 7) != 0) self.regs[13] -%= imm else self.regs[13] +%= imm;
-        self.regs[15] +%= 2;
-        return 1;
-    }
-
-    fn thumbPushPop(self: *Cpu, bus: *Bus, op: u16) Error!u32 {
-        const load = op & (1 << 11) != 0;
-        const pc_lr = op & (1 << 8) != 0;
-        const rlist: u8 = @truncate(op);
-        var cycles: u32 = 1;
-        const total: u32 = @popCount(rlist) + @intFromBool(pc_lr);
-        const burst_start = if (load) self.regs[13] else self.regs[13] -% (total * 4);
-        const wait = self.burstWait(bus, burst_start, total, !load);
-
-        if (load) {
-            var addr = self.regs[13];
-            var i: u4 = 0;
-            while (i < 8) : (i += 1) {
-                if (rlist & (@as(u8, 1) << @as(u3, @intCast(i))) != 0) {
-                    self.regs[i] = try bus.read(u32, addr);
-                    addr +%= 4;
-                    cycles += 1;
-                }
+            if (byte_mode) {
+                self.regs[rd] = try self.bus.read(u8, addr);
+            } else {
+                // Unaligned word loads rotate the aligned word.
+                const raw = try self.bus.read(u32, addr);
+                self.regs[rd] = std.math.rotr(u32, raw, @as(u5, @intCast((addr & 3) * 8)));
             }
-            if (pc_lr) {
-                self.regs[15] = try bus.read(u32, addr) & pc_align_thumb;
-                addr +%= 4;
-                self.regs[13] = addr;
-                return cycles + 3 + wait + self.branchWait(bus, self.regs[15], false);
-            }
-            self.regs[13] = addr;
+            self.chargeInternal(cycles, 1);
         } else {
-            const count: u32 = @popCount(rlist) + @intFromBool(pc_lr);
+            if (byte_mode) try self.bus.write(u8, addr, @truncate(self.regs[rd])) else try self.bus.write(u32, addr, self.regs[rd]);
+        }
+    }
+
+    // ARM and Thumb block transfers visit words in ascending address order.
+    // The first beat in a new bus region cannot continue the previous burst.
+    fn blockWait(self: *const Core, addr: u32, first: bool) u32 {
+        const restart = first or (addr >> 24) != ((addr -% 4) >> 24);
+        return if (restart) self.bus.waitstates.nonseq(addr, true) else self.bus.waitstates.seq(addr, true);
+    }
+
+    /// Match the cartridge handoff phase used by Cpu.burstWait. A single
+    /// ROM word has no following sequential beat to delay.
+    fn cartHandoff(self: *Core, cycles: *u32, start: u32, end: u32) void {
+        // The crossing burst accounts for the handoff here, not on its first ROM beat.
+        self.fetch_overlap = 0;
+        if (!self.bus.waitstates.prefetch or start >= bus_mod.rom_base or end <= bus_mod.rom_base + 4) return;
+        const internal_words = (bus_mod.rom_base - start) >> 2;
+        const short_seq = self.bus.waitstates.raw & 0x10 != 0;
+        if ((internal_words & 1 != 0) == short_seq) self.charge(cycles, 1);
+    }
+
+    fn thumbMisc(self: *Core, op: u16, cycles: *u32) Error!void {
+        if (op & 0xff00 == 0xb000) { // add/sub sp, #imm
+            const amount: u32 = @as(u32, op & 0x7f) * 4;
+            if (op & 0x80 != 0) {
+                self.regs[13] -%= amount;
+            } else {
+                self.regs[13] +%= amount;
+            }
+            return;
+        }
+        if (op & 0xfe00 == 0xb400) { // push
+            const list: u8 = @truncate(op);
+            const lr = op & 0x0100 != 0;
+            const count: u32 = @popCount(list) + @as(u32, @intFromBool(lr));
+            if (count == 0) {
+                // Empty STMDB stores the pipeline PC but writes back sixteen words.
+                self.regs[13] -%= 16 * @sizeOf(u32);
+                const sp = self.regs[13];
+                self.chargeData(cycles, sp, 1 + self.bus.waitstates.nonseq(sp, true));
+                try self.bus.write(u32, sp, self.regs[15] +% 4);
+                return;
+            }
             var addr = self.regs[13] -% (count * 4);
             self.regs[13] = addr;
+            var first = true;
             var i: u4 = 0;
             while (i < 8) : (i += 1) {
-                if (rlist & (@as(u8, 1) << @as(u3, @intCast(i))) != 0) {
-                    try bus.write(u32, addr, self.regs[i]);
-                    addr +%= 4;
-                    cycles += 1;
-                }
+                if (list & (@as(u8, 1) << @as(u3, @intCast(i))) == 0) continue;
+                const wait = self.blockWait(addr, first);
+                self.chargeData(cycles, addr, 1 + wait);
+                first = false;
+                try self.bus.write(u32, addr, self.regs[i]);
+                addr +%= 4;
             }
-            if (pc_lr) {
-                try bus.write(u32, addr, self.regs[14]);
-                cycles += 1;
+            if (lr) {
+                const wait = self.blockWait(addr, first);
+                self.chargeData(cycles, addr, 1 + wait);
+                try self.bus.write(u32, addr, self.regs[14]);
             }
+            return;
         }
-        self.regs[15] +%= 2;
-        return cycles + wait;
+        if (op & 0xfe00 == 0xbc00) { // pop
+            const list: u8 = @truncate(op);
+            const pc_bit = op & 0x0100 != 0;
+            const count: u32 = @popCount(list) + @as(u32, @intFromBool(pc_bit));
+            var addr = self.regs[13];
+            var first = true;
+            var i: u4 = 0;
+            while (i < 8) : (i += 1) {
+                if (list & (@as(u8, 1) << @as(u3, @intCast(i))) == 0) continue;
+                const wait = self.blockWait(addr, first);
+                self.chargeData(cycles, addr, 1 + wait);
+                first = false;
+                self.regs[i] = try self.bus.read(u32, addr);
+                addr +%= 4;
+            }
+            if (pc_bit) {
+                const wait = self.blockWait(addr, first);
+                self.chargeData(cycles, addr, 1 + wait);
+                const target = try self.bus.read(u32, addr);
+                // ARMv4T POP loads PC without interworking.
+                self.regs[15] = target & 0xffff_fffe;
+                self.chargeInternal(cycles, 1);
+                self.sequential_fetch = false;
+            }
+            self.regs[13] = self.regs[13] +% (count * 4);
+            return;
+        }
+        return error.UnsupportedInstruction;
     }
 
-    fn thumbMultiLoadStore(self: *Cpu, bus: *Bus, op: u16) Error!u32 {
-        const load = op & (1 << 11) != 0;
-        const rb: u3 = @truncate(op >> 8);
-        const rlist: u8 = @truncate(op);
+    fn thumbBranch(self: *Core, op: u16, cycles: *u32) Error!void {
+        const raw: i11 = @bitCast(@as(u11, @truncate(op)));
+        // Thumb PC reads as `instruction + 4`; `regs[15]` is `instruction + 2`.
+        const target = self.regs[15] +% 2 +% @as(u32, @bitCast(@as(i32, raw) * 2));
+        self.charge(cycles, 2 + self.bus.waitstates.branch(target, false));
+        self.regs[15] = target;
+        self.fetch_overlap = 0;
+        self.sequential_fetch = true;
+    }
 
-        if (rlist == 0) {
-            const addr = self.regs[rb];
-            self.regs[rb] = addr +% 0x40;
+    fn thumbConditionalBranch(self: *Core, op: u16, cycles: *u32) Error!void {
+        const cond: u4 = @truncate((op >> 8) & 0xf);
+        if (cond == 0xf) {
+            try self.biosCall(@truncate(op & 0xff), cycles);
+            return;
+        }
+        if (!self.condition(cond)) return;
+        const raw: i8 = @bitCast(@as(u8, @truncate(op)));
+        const target = self.regs[15] +% 2 +% @as(u32, @bitCast(@as(i32, raw) * 2));
+        self.charge(cycles, 2 + self.bus.waitstates.branch(target, false));
+        self.regs[15] = target;
+        self.fetch_overlap = 0;
+        self.sequential_fetch = true;
+    }
+
+    fn thumbBl(self: *Core, op: u16, cycles: *u32) Error!void {
+        if (op & 0x0800 == 0) {
+            // First half: LR receives the high offset applied to the PC.
+            var high: i32 = @intCast(op & 0x7ff);
+            if (high & 0x400 != 0) high -= 0x800;
+            // The PC reads as `first half + 4`; `regs[15]` is already past the
+            // first half, so the remaining two bytes are added here.
+            self.regs[14] = self.regs[15] +% 2 +% @as(u32, @bitCast(high << 12));
+            return;
+        }
+        const low: u32 = @as(u32, op & 0x7ff) << 1;
+        const target = self.regs[14] +% low;
+        // The link register points just past the pair; `regs[15]` already is.
+        self.regs[14] = self.regs[15] | 1;
+        self.charge(cycles, 2 + self.bus.waitstates.branch(target, false));
+        self.regs[15] = target;
+        self.sequential_fetch = false;
+    }
+
+    /// Block transfer: the first unit pays its region's non-sequential time and
+    /// each following unit the sequential time; a load adds the internal cycle
+    /// after the last unit.
+    fn blockTransfer(self: *Core, word: u32, cycles: *u32) Error!void {
+        const pre = word & (1 << 24) != 0;
+        const up = word & (1 << 23) != 0;
+        const psr_user = word & (1 << 22) != 0;
+        const writeback = word & (1 << 21) != 0;
+        const load = word & (1 << 20) != 0;
+        const rn: u4 = @truncate(word >> 16);
+        const list: u16 = @truncate(word);
+        const empty = list == 0;
+        const count: u32 = if (empty) 16 else @popCount(list);
+        const base = self.readReg(rn);
+        const total = count * 4;
+        const final_base = if (up) base +% total else base -% total;
+        var addr: u32 = if (up)
+            (if (pre) base +% 4 else base)
+        else
+            (if (pre) final_base else final_base +% 4);
+
+        // LDM^/STM^ read the user bank when they do not return from an
+        // exception; a load that writes PC IS the exception return.
+        const user_bank = psr_user and (!load or (list & (1 << 15) == 0));
+        const saved_mode = @as(u5, @truncate(self.cpsr));
+        if (user_bank and saved_mode != 0x10 and saved_mode != 0x1f) {
+            self.user_load_pending = load and !empty;
+            self.switchMode(0x10);
+        }
+        defer if (user_bank and @as(u5, @truncate(self.cpsr)) != saved_mode) {
+            self.switchMode(saved_mode);
+        };
+
+        if (empty) {
+            // An empty list transfers PC like a single word branch.
+            self.chargeData(cycles, addr, 1 + self.bus.waitstates.nonseq(addr, true));
             if (load) {
-                self.regs[15] = try bus.read(u32, addr) & pc_align_thumb;
-                return 5 + self.dataWait(bus, addr, true) + self.branchWait(bus, self.regs[15], false);
+                self.regs[15] = (try self.bus.read(u32, addr)) & 0xffff_fffc;
+                self.sequential_fetch = false;
+                self.charge(cycles, 2);
             } else {
-                try bus.write(u32, addr, self.regs[15] +% 6);
-                self.regs[15] +%= 2;
-                self.next_fetch_nonseq = true;
-                return 3 + self.storeWait(bus, addr, true);
+                try self.bus.write(u32, addr, self.regs[15] +% 8);
+                self.sequential_fetch = false;
             }
+            if (writeback) self.regs[rn] = final_base;
+            return;
         }
 
-        var addr = self.regs[rb];
-        const final_base = addr +% (@as(u32, @popCount(rlist)) * 4);
-        const wait = self.burstWait(bus, addr, @popCount(rlist), !load);
-        const first_reg: u3 = @intCast(@ctz(rlist));
-        var cycles: u32 = 1;
-        var i: u4 = 0;
-        while (i < 8) : (i += 1) {
-            const reg_idx: u3 = @intCast(i);
-            if (rlist & (@as(u8, 1) << reg_idx) == 0) continue;
+        const start = addr;
+        const burst_end = start +% total;
+        const first_reg: u4 = @intCast(@ctz(list));
+        var first = true;
+        var i: u5 = 0;
+        while (i < 16) : (i += 1) {
+            const bit = @as(u16, 1) << @as(u4, @intCast(i));
+            if (list & bit == 0) continue;
+            const register: u4 = @intCast(i);
+            if (!first and addr == bus_mod.rom_base) self.cartHandoff(cycles, start, burst_end);
+            const wait = self.blockWait(addr, first);
+            self.chargeData(cycles, addr, 1 + wait);
+            first = false;
             if (load) {
-                self.regs[reg_idx] = try bus.read(u32, addr);
+                self.regs[register] = try self.bus.read(u32, addr);
             } else {
-                const val = if (reg_idx == rb and reg_idx != first_reg) final_base else self.regs[reg_idx];
-                try bus.write(u32, addr, val);
+                const value = if (register == rn and writeback and register != first_reg)
+                    final_base
+                else if (register == 15)
+                    self.regs[15] +% 8
+                else
+                    self.regs[register];
+                try self.bus.write(u32, addr, value);
             }
             addr +%= 4;
-            cycles += 1;
         }
-        if (!load or (rlist & (@as(u8, 1) << rb) == 0)) {
-            self.regs[rb] = final_base;
+        if (load) self.chargeInternal(cycles, 1);
+        if (writeback and (!load or (list & (@as(u16, 1) << rn) == 0))) {
+            self.regs[rn] = final_base;
         }
-        self.regs[15] +%= 2;
-        self.next_fetch_nonseq = true;
-        return cycles + wait;
-    }
 
-    fn thumbBranchCond(self: *Cpu, bus: *Bus, op: u16) Error!u32 {
-        const cond: u4 = @truncate(op >> 8);
-        if (!self.condition(cond)) {
-            self.regs[15] +%= 2;
-            return 1;
+        if (load and (list & (1 << 15) != 0)) {
+            if (psr_user and saved_mode != 0x10 and saved_mode != 0x1f) {
+                self.returnFromException();
+            }
+            // LDM^ restores the instruction set before fetching the return target.
+            const thumb = self.cpsr & 0x20 != 0;
+            self.regs[15] &= if (thumb) @as(u32, 0xffff_fffe) else @as(u32, 0xffff_fffc);
+            self.charge(cycles, 2 + self.bus.waitstates.branch(self.regs[15], !thumb));
+            self.fetch_overlap = 0;
+            self.sequential_fetch = true;
         }
-        const imm: i8 = @bitCast(@as(u8, @truncate(op)));
-        self.regs[15] = self.regs[15] +% 4 +% @as(u32, @bitCast(@as(i32, imm) * 2));
-        return 3 + self.branchWait(bus, self.regs[15], false);
     }
 
-    fn thumbBranchUncond(self: *Cpu, bus: *Bus, op: u16) Error!u32 {
-        const imm: i11 = @bitCast(@as(u11, @truncate(op)));
-        self.regs[15] = self.regs[15] +% 4 +% @as(u32, @bitCast(@as(i32, imm) * 2));
-        return 3 + self.branchWait(bus, self.regs[15], false);
+    /// Cycles a multiply spends on its multiplier operand: one internal cycle
+    /// per significant byte, plus the accumulate and long-result cycles.
+    fn multiplierCycles(value: u32, signed: bool) u32 {
+        // Short and signed-long products terminate on either zero or sign extension.
+        const significant = if (signed) @min(value, ~value) else value;
+        if (significant <= 0xff) return 1;
+        if (significant <= 0xffff) return 2;
+        if (significant <= 0xffffff) return 3;
+        return 4;
     }
 
-    fn thumbBlPrefix(self: *Cpu, _: *Bus, op: u16) Error!u32 {
-        const imm: i11 = @bitCast(@as(u11, @truncate(op)));
-        self.regs[14] = (self.regs[15] +% 4) +% @as(u32, @bitCast(@as(i32, imm) << 12));
-        self.regs[15] +%= 2;
-        return 1;
+    // Multiply internal cycles interrupt the instruction bus unless the
+    // cartridge prefetcher can keep the sequential stream active.
+    fn chargeMultiply(self: *Core, cycles: *u32, count: u32) void {
+        if (!self.bus.waitstates.prefetch) self.sequential_fetch = false;
+        self.chargeInternal(cycles, count);
     }
 
-    fn thumbBlSuffix(self: *Cpu, bus: *Bus, op: u16) Error!u32 {
-        const next_pc = self.regs[15] +% 2;
-        const offset: u32 = @as(u32, op & 0x7ff) << 1;
-        self.regs[15] = self.regs[14] +% offset;
-        self.regs[14] = next_pc | 1;
-        return 3 + self.branchWait(bus, self.regs[15], false);
+    fn chargeInternal(self: *Core, cycles: *u32, count: u32) void {
+        if (self.bus.waitstates.prefetch and self.sequential_fetch) self.fetch_overlap +|= count;
+        self.charge(cycles, count);
+    }
+
+    fn multiply(self: *Core, word: u32, cycles: *u32) Error!void {
+        const accumulate = word & (1 << 21) != 0;
+        const set_flags = word & (1 << 20) != 0;
+        const rd: u4 = @truncate(word >> 16);
+        const rn: u4 = @truncate(word >> 12);
+        const rs: u4 = @truncate(word >> 8);
+        const rm: u4 = @truncate(word);
+        const multiplier = self.readReg(rs);
+        // The flag behaviour (including the C carry-out) follows the hardware
+        // multiplier model the aggregate core uses.
+        const product = if (accumulate)
+            arm_mul.mla(self.readReg(rm), multiplier, self.readReg(rn))
+        else
+            arm_mul.mul(self.readReg(rm), multiplier);
+        self.regs[rd] = @truncate(product.value);
+        if (set_flags) {
+            self.setNzResult(self.regs[rd]);
+            self.setCarry(product.carry);
+        }
+        self.chargeMultiply(cycles, multiplierCycles(multiplier, true) + @as(u32, @intFromBool(accumulate)));
+    }
+
+    fn longMultiply(self: *Core, word: u32, cycles: *u32) Error!void {
+        const signed = word & (1 << 22) != 0;
+        const accumulate = word & (1 << 21) != 0;
+        const set_flags = word & (1 << 20) != 0;
+        const hi: u4 = @truncate(word >> 16);
+        const lo: u4 = @truncate(word >> 12);
+        const rs: u4 = @truncate(word >> 8);
+        const rm: u4 = @truncate(word);
+        const m_val = self.readReg(rm);
+        const s_val = self.readReg(rs);
+        const acc_lo = self.regs[lo];
+        const acc_hi = self.regs[hi];
+        const product = if (accumulate)
+            (if (signed) arm_mul.smlal(acc_lo, acc_hi, m_val, s_val) else arm_mul.umlal(acc_lo, acc_hi, m_val, s_val))
+        else if (signed)
+            arm_mul.smull(m_val, s_val)
+        else
+            arm_mul.umull(m_val, s_val);
+        self.regs[lo] = @truncate(product.value);
+        self.regs[hi] = @truncate(product.value >> 32);
+        if (set_flags) {
+            self.setNZ(product.value >> 63 != 0, product.value == 0);
+            self.setCarry(product.carry);
+        }
+        self.chargeMultiply(cycles, multiplierCycles(s_val, signed) + 1 + @as(u32, @intFromBool(accumulate)));
+    }
+
+    fn setNZ(self: *Core, negative: bool, zero: bool) void {
+        self.cpsr = (self.cpsr & ~@as(u32, 0xc000_0000)) |
+            (if (negative) @as(u32, 1) << 31 else 0) |
+            (if (zero) @as(u32, 1) << 30 else 0);
+    }
+
+    fn branch(self: *Core, word: u32, cycles: *u32) Error!void {
+        const link = word & (1 << 24) != 0;
+        const offset: i32 = @as(i32, @bitCast(word << 8)) >> 6;
+        if (link) self.regs[14] = self.regs[15];
+        // The PC reads as `pc + 8`, and `regs[15]` is already `pc + 4`.
+        const target = self.regs[15] +% 4 +% @as(u32, @bitCast(offset));
+        const refill = self.bus.waitstates.branch(target, true);
+        self.charge(cycles, 2 + refill);
+        self.regs[15] = target;
+        self.fetch_overlap = 0;
+        self.sequential_fetch = true;
     }
 };
 
-test "prefetch does not shorten instruction fetches" {
-    // movs r0, #1; movs r0, #2, executed from the mirrored ROM window.
-    var rom: [0xc0]u8 = @splat(0);
-    rom[0..4].* = .{ 0x01, 0x20, 0x02, 0x20 };
-    var bus: Bus = .{ .rom = &rom };
-    // Prefetch on, ROM2 left at 8 sequential wait cycles.
-    bus.waitstates.adjust(0x4000);
-    bus.prefetch.enabled = true;
-    var cpu = Cpu.init();
-    cpu.regs[15] = 0x0c00_0000;
-    cpu.cpsr |= 1 << 5; // Thumb
-
-    // Both fetches pay the sequential wait; prefetch only helps long operations.
-    try std.testing.expectEqual(@as(u32, 9), try cpu.step(&bus));
-    try std.testing.expectEqual(@as(u32, 9), try cpu.step(&bus));
-}
-
-test "ARM ADD wraps and sets flags followed by a conditional MOV" {
-    // adds r0, r0, #1; movne r1, #1; moveq r1, #2
-    const rom = [_]u8{ 1, 0, 0x90, 0xe2, 1, 0x10, 0xa0, 0x13, 2, 0x10, 0xa0, 0x03 };
-    var bus: Bus = .{ .rom = &rom };
-    var cpu = Cpu.init();
-    cpu.regs[0] = 0xffff_ffff;
-    _ = try cpu.step(&bus);
-    try std.testing.expectEqual(@as(u32, 0), cpu.regs[0]);
-    try std.testing.expect(cpu.flagZ() and cpu.flagC() and !cpu.flagV() and !cpu.flagN());
-    _ = try cpu.step(&bus);
-    try std.testing.expectEqual(@as(u32, 0), cpu.regs[1]);
-    _ = try cpu.step(&bus);
-    try std.testing.expectEqual(@as(u32, 2), cpu.regs[1]);
-}
-
-test "ARM BX enters Thumb and executes PUSH/POP/ADD" {
-    // ARM: bx r0 (0xe12fff10)
-    // Thumb at +4: push {r0, lr} (0xb501), adds r0, #5 (0x3005), pop {r1, pc} (0xbd02)
+test "ROM ALU fetch leaves the DMA value for the next data access" {
     const rom = [_]u8{
-        0x10, 0xff, 0x2f, 0xe1,
-        0x01, 0xb5, 0x05, 0x30,
-        0x02, 0xbd,
+        0x00, 0x00, 0xa0, 0xe1, // nop
+        0x00, 0x00, 0x91, 0xe5, // ldr r0, [r1]
+    };
+    var bus: Bus = .{ .rom = &rom, .dma_bus_pending = true, .dma_bus = 0x1234_abcd };
+    var core = Core.init(&bus);
+    core.regs[1] = 0x1000_0000;
+    _ = try core.step();
+    try std.testing.expect(bus.dma_bus_pending);
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 0x1234_abcd), core.regs[0]);
+    try std.testing.expect(!bus.dma_bus_pending);
+}
+
+test "taken Thumb BNE refills once and drops fallthrough prefetch" {
+    const rom = [_]u8{ 0, 0xd1, 0, 0, 0xc0, 0x46 };
+    var bus: Bus = .{ .rom = &rom };
+    var core = Core.init(&bus);
+    core.setThumb(true);
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 0x0800_0004), core.regs[15]);
+    try std.testing.expectEqual(bus.waitstates.seq(0x0800_0004, false) + 1, try core.step());
+}
+
+test "CP14 reads the ARM prefetch slot and MRC to PC transfers only NZCV" {
+    const rom = [_]u8{
+        0x10, 0x0e, 0x10, 0xee, // mrc p14, 0, r0, c0, c0, 0
+        0x10, 0xfe, 0x11, 0xee, // mrc p14, 0, pc, c1, c0, 0
+        0x10, 0x0e, 0x00, 0xee, // mcr p14, 0, r0, c0, c0, 0
+        0x00, 0x00, 0xa0, 0x81, // prefetched NZCV = N
+        0x00, 0x0e, 0x00, 0xee, // cdp p14
+        0x10, 0x0f, 0x10, 0xee, // mrc p15
     };
     var bus: Bus = .{ .rom = &rom };
-    var cpu = Cpu.init();
-    cpu.regs[0] = bus_mod.rom_base + 5;
-    cpu.regs[14] = bus_mod.rom_base + 0x10;
-    _ = try cpu.step(&bus);
-    try std.testing.expect(cpu.isThumb());
-    try std.testing.expectEqual(bus_mod.rom_base + 4, cpu.regs[15]);
-    _ = try cpu.step(&bus); // push {r0, lr}
-    _ = try cpu.step(&bus); // adds r0, #5
-    try std.testing.expectEqual(bus_mod.rom_base + 10, cpu.regs[0]);
-    _ = try cpu.step(&bus); // pop {r1, pc}
-    try std.testing.expectEqual(bus_mod.rom_base + 5, cpu.regs[1]);
-    try std.testing.expectEqual(bus_mod.rom_base + 0x10, cpu.regs[15]);
+    var core = Core.init(&bus);
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 0xee00_0e10), core.regs[0]);
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 0x8000_001f), core.cpsr);
+    try std.testing.expectEqual(bus_mod.rom_base + 8, core.regs[15]);
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 0xee00_0e10), core.regs[0]);
+    _ = try core.step();
+    for ([_]u32{ 16, 20 }) |offset| {
+        core.regs[15] = bus_mod.rom_base + offset;
+        _ = try core.step();
+        try std.testing.expectEqual(Core.undefined_vector, core.regs[15]);
+        try std.testing.expectEqual(bus_mod.rom_base + offset + 4, core.regs[14]);
+    }
 }
 
-test "Thumb BX returns to ARM and aligns the target" {
-    // bx r0; padding; mov r2, #42 (ARM)
-    const rom = [_]u8{ 0x00, 0x47, 0, 0, 0x2a, 0x20, 0xa0, 0xe3 };
+test "ARM SWP rotates the read and SWPB exchanges only the addressed byte" {
+    const rom = [_]u8{ 0x90, 0x00, 0x01, 0xe1, 0x90, 0x20, 0x41, 0xe1 };
     var bus: Bus = .{ .rom = &rom };
-    var cpu = Cpu.init();
-    cpu.setFlag(Cpu.flag_t, true);
-    cpu.regs[0] = bus_mod.rom_base + 6;
-    _ = try cpu.step(&bus);
-    try std.testing.expect(!cpu.isThumb());
-    try std.testing.expectEqual(bus_mod.rom_base + 4, cpu.regs[15]);
-    _ = try cpu.step(&bus);
-    try std.testing.expectEqual(@as(u32, 42), cpu.regs[2]);
+    var core = Core.init(&bus);
+    core.regs[0] = 0x1122_3344;
+    core.regs[1] = 0x0300_0001;
+    try bus.write(u32, 0x0300_0000, 0xaabb_ccdd);
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 0xddaa_bbcc), core.regs[0]);
+    try std.testing.expectEqual(@as(u32, 0x1122_3344), try bus.read(u32, 0x0300_0000));
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 0x33), core.regs[2]);
+    try std.testing.expectEqual(@as(u32, 0x1122_cc44), try bus.read(u32, 0x0300_0000));
 }
 
-test "Thumb BLX register raises the undefined exception on ARMv4T" {
-    const rom = [_]u8{ 0x80, 0x47 }; // blx r0, an ARMv5T encoding
-    var bus: Bus = .{ .rom = &rom };
-    var cpu = Cpu.init();
-    cpu.setFlag(Cpu.flag_t, true);
-    cpu.regs[0] = bus_mod.rom_base + 4;
-    _ = try cpu.step(&bus);
-    try std.testing.expectEqual(Mode.undefined, cpu.currentMode());
-    try std.testing.expect(!cpu.isThumb());
-    try std.testing.expectEqual(@as(u32, 0x0000_0004), cpu.regs[15]);
-    try std.testing.expectEqual(bus_mod.rom_base + 2, cpu.regs[14]);
-    try std.testing.expect(cpu.cpsr & Cpu.flag_i != 0);
+test "DMA open bus expires after the first resumed load" {
+    const rom = [_]u8{
+        0x00, 0x00, 0x91, 0xe5, // ldr r0, [r1]
+        0x00, 0x20, 0x91, 0xe5, // ldr r2, [r1]
+        0x00, 0x00, 0xa0, 0xe1,
+        0x78, 0x56, 0x34, 0x12,
+    };
+    var bus: Bus = .{ .rom = &rom, .dma_bus_pending = true, .dma_bus = 0xdead_beef };
+    var core = Core.init(&bus);
+    core.regs[1] = 0x0000_4000;
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 0xdead_beef), core.regs[0]);
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 0x1234_5678), core.regs[2]);
 }
 
-test "a coprocessor instruction raises the undefined exception" {
-    const rom = [_]u8{ 0x10, 0x0e, 0x10, 0xee }; // mrc p14, 0, r0, c0, c0, 0
+test "ARM branch refill pays the non-sequential ROM access just once" {
+    const rom = [_]u8{ 0, 0, 0, 0xea, 0, 0, 0, 0, 0, 0, 0xa0, 0xe1 };
     var bus: Bus = .{ .rom = &rom };
-    var cpu = Cpu.init();
-    _ = try cpu.step(&bus);
-    try std.testing.expectEqual(Mode.undefined, cpu.currentMode());
-    try std.testing.expectEqual(@as(u32, 0x0000_0004), cpu.regs[15]);
-    try std.testing.expectEqual(bus_mod.rom_base + 4, cpu.regs[14]);
+    var core = Core.init(&bus);
+    const target: u32 = 0x0800_0008;
+    const n = bus.waitstates.nonseq(target, true);
+    const seq = bus.waitstates.seq(target, true);
+    try std.testing.expectEqual(3 + n + n + seq, try core.step());
+    try std.testing.expectEqual(target, core.regs[15]);
+    try std.testing.expectEqual(1 + seq, try core.step());
+}
+
+test "a taken branch discards prefetched fallthrough cycles" {
+    const rom = [_]u8{ 0, 0xe0, 0xc0, 0x46, 0xc0, 0x46 };
+    var bus: Bus = .{ .rom = &rom };
+    bus.waitstates.adjust(0x4010);
+    var core = Core.init(&bus);
+    core.setThumb(true);
+    core.sequential_fetch = true;
+    core.fetch_overlap = 6;
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 0x0800_0004), core.regs[15]);
+    try std.testing.expectEqual(@as(u32, 0), core.fetch_overlap);
+    try std.testing.expectEqual(1 + bus.waitstates.seq(0x0800_0004, false), try core.step());
+}
+
+test "ROM data waits for the last prefetch beat after a Thumb load" {
+    const rom = [_]u8{ 0x08, 0x68, 0x13, 0x68, 0xc0, 0x46, 0xc0, 0x46 };
+    var bus: Bus = .{ .rom = &rom };
+    for ([_]u16{ 0x4000, 0x4010 }) |cnt| {
+        bus.waitstates.adjust(cnt);
+        var core = Core.init(&bus);
+        core.setThumb(true);
+        core.regs[1] = 0x0300_0000;
+        core.regs[2] = 0x0800_0000;
+        _ = try core.step();
+        const penalty: u32 = if (cnt == 0x4010) 1 else 0;
+        try std.testing.expectEqual(3 + bus.waitstates.nonseq(core.regs[2], true) + penalty, try core.step());
+        try std.testing.expectEqual(@as(u32, 0x6813_6808), core.regs[3]);
+        try std.testing.expectEqual(@as(u32, 0), core.fetch_overlap);
+    }
+}
+
+test "Thumb prefetch keeps the remaining halfword after an internal load" {
+    const rom = [_]u8{ 0x08, 0x68, 0xc0, 0x46, 0xc0, 0x46, 0xc0, 0x46 };
+    var bus: Bus = .{ .rom = &rom };
+    bus.waitstates.adjust(0x4010);
+    var core = Core.init(&bus);
+    core.setThumb(true);
+    core.regs[1] = 0x0300_0000;
+    _ = try core.step(); // ldr r0, [r1]
+    try std.testing.expectEqual(@as(u32, 1), try core.step());
+    try std.testing.expectEqual(@as(u32, 1), try core.step());
+    try std.testing.expectEqual(@as(u32, 2), try core.step());
+}
+
+test "internal data access breaks ROM sequencing only without prefetch" {
+    const rom = [_]u8{
+        0x00, 0x00, 0x91, 0xe5, // ldr r0, [r1]
+        0x00, 0x00, 0xa0, 0xe1, // nop
+        0x00, 0x00, 0xa0, 0xe1, // nop
+    };
+    var bus: Bus = .{ .rom = &rom };
+    for ([_]u16{ 0, 0x4000 }) |cnt| {
+        bus.waitstates.adjust(cnt);
+        var core = Core.init(&bus);
+        core.regs[1] = 0x0300_0000;
+        _ = try core.step();
+        const next = if (cnt == 0) bus.waitstates.nonseq(0x0800_0004, true) else bus.waitstates.seq(0x0800_0004, true) - 2;
+        try std.testing.expectEqual(next + 1, try core.step());
+        try std.testing.expectEqual(bus.waitstates.seq(0x0800_0008, true) + 1, try core.step());
+    }
 }
 
 test "ARM and Thumb register ROR distinguish zero and multiples of 32" {
@@ -2303,16 +1851,16 @@ test "ARM and Thumb register ROR distinguish zero and multiples of 32" {
     for ([_]bool{ false, true }) |is_thumb| {
         bus.rom = if (is_thumb) &thumb else &arm;
         for (cases) |case| {
-            var cpu = Cpu.init();
-            cpu.setFlag(Cpu.flag_t, is_thumb);
-            cpu.setFlag(Cpu.flag_c, false);
-            cpu.setFlag(Cpu.flag_v, true);
+            var cpu = Core.init(&bus);
+            cpu.setThumb(is_thumb);
+            cpu.setCarry(false);
+            cpu.cpsr |= 1 << 28;
             cpu.regs[1] = 0x8000_0001;
             cpu.regs[2] = case.amount;
-            _ = try cpu.step(&bus);
+            _ = try cpu.step();
             try std.testing.expectEqual(case.result, cpu.regs[1]);
-            try std.testing.expectEqual(case.carry, cpu.flagC());
-            try std.testing.expect(cpu.flagN() and !cpu.flagZ() and cpu.flagV());
+            try std.testing.expectEqual(case.carry, (cpu.cpsr & (1 << 29) != 0));
+            try std.testing.expect((cpu.cpsr & (1 << 31) != 0) and !(cpu.cpsr & (1 << 30) != 0) and (cpu.cpsr & (1 << 28) != 0));
         }
     }
 }
@@ -2323,16 +1871,16 @@ test "ARM and Thumb ADC and SBC distinguish carry from signed overflow" {
     var bus: Bus = .{ .rom = &arm };
     for ([_]bool{ false, true }) |is_thumb| {
         bus.rom = if (is_thumb) &thumb else &arm;
-        var cpu = Cpu.init();
-        cpu.setFlag(Cpu.flag_t, is_thumb);
-        cpu.setFlag(Cpu.flag_c, true);
+        var cpu = Core.init(&bus);
+        cpu.setThumb(is_thumb);
+        cpu.setCarry(true);
         cpu.regs[0] = 0x7fff_ffff;
-        _ = try cpu.step(&bus);
+        _ = try cpu.step();
         try std.testing.expectEqual(@as(u32, 0x8000_0000), cpu.regs[0]);
-        try std.testing.expect(cpu.flagN() and !cpu.flagZ() and !cpu.flagC() and cpu.flagV());
-        _ = try cpu.step(&bus);
+        try std.testing.expect((cpu.cpsr & (1 << 31) != 0) and !(cpu.cpsr & (1 << 30) != 0) and !(cpu.cpsr & (1 << 29) != 0) and (cpu.cpsr & (1 << 28) != 0));
+        _ = try cpu.step();
         try std.testing.expectEqual(@as(u32, 0x7fff_ffff), cpu.regs[0]);
-        try std.testing.expect(!cpu.flagN() and !cpu.flagZ() and cpu.flagC() and cpu.flagV());
+        try std.testing.expect(!(cpu.cpsr & (1 << 31) != 0) and !(cpu.cpsr & (1 << 30) != 0) and (cpu.cpsr & (1 << 29) != 0) and (cpu.cpsr & (1 << 28) != 0));
     }
 }
 
@@ -2345,225 +1893,60 @@ test "ARM and Thumb odd-address halfword loads rotate or sign-extend" {
     try bus.write(u16, base, 0x80a5);
     for ([_]bool{ false, true }) |is_thumb| {
         bus.rom = if (is_thumb) &thumb else &arm;
-        var cpu = Cpu.init();
-        cpu.setFlag(Cpu.flag_t, is_thumb);
+        var cpu = Core.init(&bus);
+        cpu.setThumb(is_thumb);
         cpu.regs[1] = base;
         cpu.regs[2] = 1;
-        _ = try cpu.step(&bus);
-        _ = try cpu.step(&bus);
+        _ = try cpu.step();
+        _ = try cpu.step();
         try std.testing.expectEqual(@as(u32, 0xa500_0080), cpu.regs[0]);
         try std.testing.expectEqual(@as(u32, 0xffff_ff80), cpu.regs[3]);
     }
 }
 
-test "ARM unaligned LDR rotates bytes and register shift reads PC+12" {
-    // ldr r0, [r1] (0xe5910000); mov r2, r15, lsl r3 (0xe1a0231f)
-    const rom = [_]u8{ 0x00, 0x00, 0x91, 0xe5, 0x1f, 0x23, 0xa0, 0xe1 };
-    var bus: Bus = .{ .rom = &rom };
-    try bus.write(u32, 0x0300_0000, 0x1122_3344);
-    var cpu = Cpu.init();
-    cpu.regs[1] = 0x0300_0001;
-    cpu.regs[3] = 0;
-    _ = try cpu.step(&bus);
-    try std.testing.expectEqual(@as(u32, 0x4411_2233), cpu.regs[0]);
-    _ = try cpu.step(&bus);
-    try std.testing.expectEqual(bus_mod.rom_base + 4 + 12, cpu.regs[2]);
-}
-
 test "ARM mode switching preserves banked SP, LR, and SPSR" {
-    var cpu = Cpu.init();
+    var bus: Bus = .{ .rom = &.{} };
+    var cpu = Core.init(&bus);
     cpu.regs[14] = 0x1234_5678;
-    cpu.setMode(.irq);
+    cpu.switchMode(0x12);
     try std.testing.expectEqual(@as(u32, 0x0300_7fa0), cpu.regs[13]);
     cpu.regs[14] = 0xaaaa_bbbb;
     cpu.spsr = 0x6000_001f;
-    cpu.setMode(.system);
+    cpu.switchMode(0x1f);
     try std.testing.expectEqual(@as(u32, 0x0300_7f00), cpu.regs[13]);
     try std.testing.expectEqual(@as(u32, 0x1234_5678), cpu.regs[14]);
-    cpu.setMode(.irq);
+    cpu.switchMode(0x12);
     try std.testing.expectEqual(@as(u32, 0xaaaa_bbbb), cpu.regs[14]);
     try std.testing.expectEqual(@as(u32, 0x6000_001f), cpu.spsr);
-}
-
-test "ARM SMULL produces signed 64-bit product with flags" {
-    // smulls r0, r1, r2, r3 (0xe0d1_0392)
-    const rom = [_]u8{ 0x92, 0x03, 0xd1, 0xe0 };
-    var bus: Bus = .{ .rom = &rom };
-    var cpu = Cpu.init();
-    cpu.regs[2] = @bitCast(@as(i32, -0x1_0000));
-    cpu.regs[3] = 0x2_0000;
-    _ = try cpu.step(&bus);
-    try std.testing.expectEqual(@as(u32, 0), cpu.regs[0]);
-    try std.testing.expectEqual(@as(u32, pc_align_thumb), cpu.regs[1]);
-    try std.testing.expect(cpu.flagN() and !cpu.flagZ());
-}
-
-test "CPU enters IRQ mode when IME, IE, IF are active and I flag is clear" {
-    var rom: [0x40]u8 = @splat(0);
-    for (0..rom.len / 4) |i| {
-        rom[i * 4 ..][0..4].* = .{ 0, 0, 0xa0, 0xe1 }; // ARM nop
-    }
-    var bus: Bus = .{ .rom = &rom, .ime = 1, .ie = 1 << 3, .irq_flags = 1 << 3 };
-    var cpu = Cpu.init();
-    cpu.setFlag(Cpu.flag_i, false);
-    const orig_cpsr = cpu.cpsr;
-
-    // The request is latched at a boundary after a short entry delay, so step
-    // until the exception is actually taken.
-    _ = try cpu.step(&bus);
-    try std.testing.expectEqual(Mode.system, cpu.currentMode());
-    var interrupted_pc: u32 = 0;
-    var entry_cycles: u32 = 0;
-    for (0..32) |_| {
-        if (cpu.currentMode() == .irq) break;
-        interrupted_pc = cpu.regs[15];
-        entry_cycles = try cpu.step(&bus);
-    }
-    try std.testing.expect(entry_cycles >= 3);
-    try std.testing.expectEqual(Mode.irq, cpu.currentMode());
-    try std.testing.expect(!cpu.isThumb());
-    try std.testing.expect(cpu.cpsr & Cpu.flag_i != 0);
-    try std.testing.expectEqual(orig_cpsr, cpu.spsr);
-    try std.testing.expectEqual(interrupted_pc +% 4, cpu.regs[14]);
-    try std.testing.expectEqual(@as(u32, 0x0000_0018), cpu.regs[15]);
-}
-
-test "CPU ignores IRQ when IME is zero or I flag is set" {
-    const rom = [_]u8{ 0, 0, 0xa0, 0xe1 }; // nop
-    var bus: Bus = .{ .rom = &rom, .ime = 0, .ie = 1 << 3, .irq_flags = 1 << 3 };
-    var cpu = Cpu.init();
-    cpu.setFlag(Cpu.flag_i, false);
-    _ = try cpu.step(&bus);
-    try std.testing.expectEqual(Mode.system, cpu.currentMode());
-
-    bus.ime = 1;
-    cpu = Cpu.init();
-    cpu.setFlag(Cpu.flag_i, true);
-    _ = try cpu.step(&bus);
-    try std.testing.expectEqual(Mode.system, cpu.currentMode());
-}
-
-test "a pending timer IRQ is entered at its delivery deadline" {
-    var rom: [0x40]u8 = @splat(0);
-    for (0..rom.len / 4) |i| {
-        rom[i * 4 ..][0..4].* = .{ 0, 0, 0xa0, 0xe1 }; // ARM nop
-    }
-    var bus: Bus = .{ .rom = &rom, .ime = 1, .ie = 1 << 3, .irq_flags = 1 << 3 };
-    var cpu = Cpu.init();
-    cpu.setFlag(Cpu.flag_i, false);
-    cpu.regs[15] = bus_mod.rom_base;
-
-    // Before the deadline the CPU keeps executing instructions; at the deadline
-    // boundary the request is taken. The fitted entry latency does not apply.
-    bus.timer_irq_at[0] = 100;
-    bus.now = 99;
-    _ = try cpu.step(&bus);
-    try std.testing.expectEqual(Mode.system, cpu.currentMode());
-
-    bus.now = 100;
-    _ = try cpu.step(&bus);
-    try std.testing.expectEqual(Mode.irq, cpu.currentMode());
-    try std.testing.expectEqual(@as(u64, 0), bus.timer_irq_at[0]);
-}
-
-test "BIOS IRQ stub dispatches to 0x03007FFC handler and restores state" {
-    // 0x08000000: nop (ARM)
-    // 0x08000020: movs r4, #0x42 (0x2442); bx lr (0x4770)
-    var rom: [0x40]u8 = @splat(0);
-    rom[0..4].* = .{ 0, 0, 0xa0, 0xe1 };
-    rom[0x20..0x24].* = .{ 0x42, 0x24, 0x70, 0x47 };
-
-    var bus: Bus = .{ .rom = &rom, .ime = 1, .ie = 1, .irq_flags = 1 };
-    try bus.write(u32, 0x0300_7ffc, bus_mod.rom_base + 0x21); // Thumb handler
-
-    var cpu = Cpu.init();
-    cpu.setFlag(Cpu.flag_i, false);
-    cpu.regs[0] = 0x1111_2222;
-    const orig_cpsr = cpu.cpsr;
-
-    var interrupted_pc: u32 = 0;
-    for (0..32) |_| {
-        if (cpu.currentMode() == .irq) break;
-        interrupted_pc = cpu.regs[15];
-        _ = try cpu.step(&bus);
-    }
-    try std.testing.expectEqual(@as(u32, 0x0000_0018), cpu.regs[15]);
-    _ = try cpu.step(&bus); // BIOS stub -> Thumb handler
-    try std.testing.expect(cpu.isThumb());
-    try std.testing.expectEqual(bus_mod.rom_base + 0x20, cpu.regs[15]);
-    _ = try cpu.step(&bus); // movs r4, #0x42
-    _ = try cpu.step(&bus); // bx lr -> 0x20
-    try std.testing.expectEqual(@as(u32, 0x0000_0020), cpu.regs[15]);
-    _ = try cpu.step(&bus); // BIOS return -> interrupted instruction
-    try std.testing.expectEqual(Mode.system, cpu.currentMode());
-    try std.testing.expectEqual(orig_cpsr, cpu.cpsr);
-    try std.testing.expectEqual(interrupted_pc, cpu.regs[15]);
-    try std.testing.expectEqual(@as(u32, 0x1111_2222), cpu.regs[0]);
-    try std.testing.expectEqual(@as(u32, 0x42), cpu.regs[4]);
-}
-
-test "IRQ return preserves a timer request raised after the guest ack" {
-    var bus: Bus = .{ .rom = &.{}, .ie = irq_mod.timer0, .irq_flags = irq_mod.timer0 };
-    var cpu = Cpu.init();
-    _ = try cpu.enterIrq(&bus);
-    _ = try cpu.stepBiosIrqStub(&bus, 0x18);
-
-    try bus.write(u16, 0x0400_0202, irq_mod.timer0);
-    bus.timers.writeReload(0, 0xffff);
-    bus.timers.writeControl(0, 0x00c0);
-    bus.advanceTimers(30, 1, 0);
-    _ = try cpu.stepBiosIrqStub(&bus, 0x20);
-    try std.testing.expectEqual(irq_mod.timer0, bus.irq_flags);
-    try std.testing.expectEqual(@as(u64, 36), bus.timer_irq_at[0]);
 }
 
 test "ARM compare with Rd equal to PC restores SPSR without branching" {
     const rom = [_]u8{ 0x00, 0xf0, 0x5f, 0xe1 }; // CMP PC, R0 with Rd bits set.
     var bus: Bus = .{ .rom = &rom };
-    var cpu = Cpu.init();
+    var cpu = Core.init(&bus);
     cpu.regs[8] = 32;
-    cpu.setMode(.fiq);
+    cpu.switchMode(Core.fiq_mode);
     cpu.regs[8] = 64;
-    cpu.spsr = @backingInt(Mode.system);
-    _ = try cpu.step(&bus);
-    try std.testing.expectEqual(Mode.system, cpu.currentMode());
+    cpu.spsr = 0x1f;
+    _ = try cpu.step();
+    try std.testing.expectEqual(@as(u32, 0x1f), cpu.cpsr & 0x1f);
     try std.testing.expectEqual(@as(u32, 32), cpu.regs[8]);
     try std.testing.expectEqual(bus_mod.rom_base + 4, cpu.regs[15]);
-    try std.testing.expect(!cpu.flagZ());
-}
-
-test "IRQ epilogue instruction timing in internal memory" {
-    const base = 0x0300_0100;
-    const stack = 0x0300_0200;
-    var bus: Bus = .{ .rom = &.{} };
-    try bus.write(u32, base, 0xe8bd_500f); // ldmia sp!, {r0-r3, r12, lr}
-    try bus.write(u32, base + 4, 0xe25e_f004); // subs pc, lr, #4
-    try bus.write(u32, stack + 20, base + 12);
-    var cpu = Cpu.init();
-    cpu.setMode(.irq);
-    cpu.spsr = @backingInt(Mode.system);
-    cpu.regs[13] = stack;
-    cpu.regs[15] = base;
-
-    const restore = try cpu.step(&bus);
-    const refill = try cpu.step(&bus);
-    try std.testing.expectEqual(@as(u32, 8), restore);
-    try std.testing.expectEqual(@as(u32, 3), refill);
-    try std.testing.expectEqual(@as(u32, base + 8), cpu.regs[15]);
-    try std.testing.expectEqual(Mode.system, cpu.currentMode());
+    try std.testing.expect(!(cpu.cpsr & (1 << 30) != 0));
 }
 
 test "CpuSet copies and fills, CpuFastSet rounds to eight words" {
     var bus: Bus = .{ .rom = &.{} };
-    var cpu = Cpu.init();
-    cpu.setFlag(Cpu.flag_t, true);
+    var cycles: u32 = 0;
+    var cpu = Core.init(&bus);
+    cpu.setThumb(true);
 
     try bus.write(u16, 0x0200_0000, 0xbeef);
     try bus.write(u16, 0x0200_0002, 0xcafe);
     cpu.regs[0] = 0x0200_0000;
     cpu.regs[1] = 0x0200_0010;
     cpu.regs[2] = 2; // two halfwords, copy
-    _ = try cpu.biosCpuSet(&bus);
+    try cpu.biosCopy(false, &cycles);
     try std.testing.expectEqual(@as(u16, 0xbeef), try bus.read(u16, 0x0200_0010));
     try std.testing.expectEqual(@as(u16, 0xcafe), try bus.read(u16, 0x0200_0012));
 
@@ -2571,7 +1954,7 @@ test "CpuSet copies and fills, CpuFastSet rounds to eight words" {
     cpu.regs[0] = 0x0200_0004;
     cpu.regs[1] = 0x0200_0020;
     cpu.regs[2] = (1 << 24) | 1; // one halfword, fill
-    _ = try cpu.biosCpuSet(&bus);
+    try cpu.biosCopy(false, &cycles);
     try std.testing.expectEqual(@as(u16, 0x5678), try bus.read(u16, 0x0200_0020));
 
     // Bit 26 selects 32-bit units.
@@ -2579,7 +1962,7 @@ test "CpuSet copies and fills, CpuFastSet rounds to eight words" {
     cpu.regs[0] = 0x0200_0030;
     cpu.regs[1] = 0x0200_0034;
     cpu.regs[2] = (1 << 26) | 1;
-    _ = try cpu.biosCpuSet(&bus);
+    try cpu.biosCopy(false, &cycles);
     try std.testing.expectEqual(@as(u32, 0x1122_3344), try bus.read(u32, 0x0200_0034));
 
     // A 16-bit set from an odd source reports the high byte of each halfword.
@@ -2587,7 +1970,7 @@ test "CpuSet copies and fills, CpuFastSet rounds to eight words" {
     cpu.regs[0] = 0x0200_0051;
     cpu.regs[1] = 0x0200_0060;
     cpu.regs[2] = 2;
-    _ = try cpu.biosCpuSet(&bus);
+    try cpu.biosCopy(false, &cycles);
     try std.testing.expectEqual(@as(u16, 0x00ba), try bus.read(u16, 0x0200_0060));
     try std.testing.expectEqual(@as(u16, 0x00ca), try bus.read(u16, 0x0200_0062));
 
@@ -2595,69 +1978,143 @@ test "CpuSet copies and fills, CpuFastSet rounds to eight words" {
     cpu.regs[0] = 0x0200_0040;
     cpu.regs[1] = 0x0200_0080;
     cpu.regs[2] = 1; // rounds up to eight words
-    _ = try cpu.biosCpuFastSet(&bus);
+    try cpu.biosCopy(true, &cycles);
     try std.testing.expectEqual(@as(u32, 0x1111_2222), try bus.read(u32, 0x0200_0080));
     try std.testing.expectEqual(@as(u32, 0), try bus.read(u32, 0x0200_0084));
 
     cpu.regs[0] = 0x0200_0040;
     cpu.regs[1] = 0x0200_00a0;
     cpu.regs[2] = (1 << 24) | 1;
-    _ = try cpu.biosCpuFastSet(&bus);
+    try cpu.biosCopy(true, &cycles);
     for (0..8) |i| {
         try std.testing.expectEqual(@as(u32, 0x1111_2222), try bus.read(u32, 0x0200_00a0 + @as(u32, @intCast(i)) * 4));
     }
 }
 
-test "IntrWait (0x04) waits for an acknowledged IRQ source" {
-    // Thumb: swi #4 (0xdf04)
-    const rom = [_]u8{ 0x04, 0xdf };
+test "Thumb BX ignores the reserved high bit and preserves LR" {
+    const rom = [_]u8{ 0x80, 0x47 };
     var bus: Bus = .{ .rom = &rom };
-    var cpu = Cpu.init();
-    cpu.setFlag(Cpu.flag_t, true);
-    cpu.regs[0] = 1; // discard existing flags
-    cpu.regs[1] = 1 << 3; // TIMER0
-    _ = try cpu.step(&bus); // Not raised yet: stay on the SWI
-    try std.testing.expectEqual(bus_mod.rom_base, cpu.regs[15]);
-
-    try bus.write(u16, bios_flag_word, 1 << 3); // BIOS handler acknowledged
-    _ = try cpu.step(&bus); // Now returns and clears the matched BIOS flag
-    try std.testing.expectEqual(bus_mod.rom_base + 2, cpu.regs[15]);
-    try std.testing.expectEqual(@as(u16, 0), try bus.read(u16, bios_flag_word));
+    var cpu = Core.init(&bus);
+    cpu.setThumb(true);
+    cpu.regs[0] = bus_mod.rom_base + 4;
+    cpu.regs[14] = 0x1234;
+    _ = try cpu.step();
+    try std.testing.expectEqual(bus_mod.rom_base + 4, cpu.regs[15]);
+    try std.testing.expectEqual(@as(u32, 0x1234), cpu.regs[14]);
+    try std.testing.expectEqual(@as(u32, @backingInt(Core.Mode.system)), cpu.cpsr);
 }
 
-test "Halt wakes after the BIOS halt exit latency" {
-    // Thumb: swi #2 (0xdf02)
-    const rom = [_]u8{ 0x02, 0xdf };
+test "a coprocessor instruction raises the undefined exception" {
+    const rom = [_]u8{ 0x10, 0x0f, 0x10, 0xee }; // mrc p15, 0, r0, c0, c0, 0
     var bus: Bus = .{ .rom = &rom };
-    var cpu = Cpu.init();
-    cpu.setFlag(Cpu.flag_t, true);
+    var cpu = Core.init(&bus);
+    _ = try cpu.step();
+    try std.testing.expectEqual(@as(u32, 0x1b), cpu.cpsr & 0x1f);
+    try std.testing.expectEqual(@as(u32, 0x0000_0004), cpu.regs[15]);
+    try std.testing.expectEqual(bus_mod.rom_base + 4, cpu.regs[14]);
+}
 
-    // No enabled source: the SWI stays in place and the CPU keeps polling.
-    _ = try cpu.step(&bus);
-    try std.testing.expectEqual(bus_mod.rom_base, cpu.regs[15]);
+test "an ARMv5 doubleword store raises the undefined exception" {
+    const rom = [_]u8{ 0xf0, 0x20, 0xcb, 0xe1 }; // strd r2, [r11], an ARMv5TE encoding
+    var bus: Bus = .{ .rom = &rom };
+    var cpu = Core.init(&bus);
+    _ = try cpu.step();
+    try std.testing.expectEqual(@as(u32, 0x1b), cpu.cpsr & 0x1f);
+    try std.testing.expectEqual(@as(u32, 0x0000_0004), cpu.regs[15]);
+    try std.testing.expectEqual(bus_mod.rom_base + 4, cpu.regs[14]);
+}
 
-    // A request with IME clear only wakes the halt, but unwinding the BIOS
-    // frame costs far more than an ordinary SWI.
-    bus.ie = 1;
-    bus.irq_flags = 1;
-    const cycles = try cpu.step(&bus);
-    try std.testing.expectEqual(bus_mod.rom_base + 2, cpu.regs[15]);
-    // The ROM fetch adds its sequential wait on top of the BIOS exit cost.
-    try std.testing.expect(cycles >= Cpu.halt_exit_cycles);
+test "ARM ADD wraps and sets flags followed by a conditional MOV" {
+    // adds r0, r0, #1; movne r1, #1; moveq r1, #2
+    const rom = [_]u8{ 1, 0, 0x90, 0xe2, 1, 0x10, 0xa0, 0x13, 2, 0x10, 0xa0, 0x03 };
+    var bus: Bus = .{ .rom = &rom };
+    var cpu = Core.init(&bus);
+    cpu.regs[0] = 0xffff_ffff;
+    _ = try cpu.step();
+    try std.testing.expectEqual(@as(u32, 0), cpu.regs[0]);
+    try std.testing.expect((cpu.cpsr & (1 << 30) != 0) and (cpu.cpsr & (1 << 29) != 0) and !(cpu.cpsr & (1 << 28) != 0) and !(cpu.cpsr & (1 << 31) != 0));
+    _ = try cpu.step();
+    try std.testing.expectEqual(@as(u32, 0), cpu.regs[1]);
+    _ = try cpu.step();
+    try std.testing.expectEqual(@as(u32, 2), cpu.regs[1]);
+}
+
+test "ARM BX enters Thumb and executes PUSH/POP/ADD" {
+    // ARM: bx r0 (0xe12fff10)
+    // Thumb at +4: push {r0, lr} (0xb501), adds r0, #5 (0x3005), pop {r1, pc} (0xbd02)
+    const rom = [_]u8{
+        0x10, 0xff, 0x2f, 0xe1,
+        0x01, 0xb5, 0x05, 0x30,
+        0x02, 0xbd,
+    };
+    var bus: Bus = .{ .rom = &rom };
+    var cpu = Core.init(&bus);
+    cpu.regs[0] = bus_mod.rom_base + 5;
+    cpu.regs[14] = bus_mod.rom_base + 0x10;
+    _ = try cpu.step();
+    try std.testing.expect((cpu.cpsr & 0x20 != 0));
+    try std.testing.expectEqual(bus_mod.rom_base + 4, cpu.regs[15]);
+    _ = try cpu.step(); // push {r0, lr}
+    _ = try cpu.step(); // adds r0, #5
+    try std.testing.expectEqual(bus_mod.rom_base + 10, cpu.regs[0]);
+    _ = try cpu.step(); // pop {r1, pc}
+    try std.testing.expectEqual(bus_mod.rom_base + 5, cpu.regs[1]);
+    try std.testing.expectEqual(bus_mod.rom_base + 0x10, cpu.regs[15]);
+}
+
+test "Thumb BX returns to ARM and aligns the target" {
+    // bx r0; padding; mov r2, #42 (ARM)
+    const rom = [_]u8{ 0x00, 0x47, 0, 0, 0x2a, 0x20, 0xa0, 0xe3 };
+    var bus: Bus = .{ .rom = &rom };
+    var cpu = Core.init(&bus);
+    cpu.setThumb(true);
+    cpu.regs[0] = bus_mod.rom_base + 6;
+    _ = try cpu.step();
+    try std.testing.expect(!(cpu.cpsr & 0x20 != 0));
+    try std.testing.expectEqual(bus_mod.rom_base + 4, cpu.regs[15]);
+    _ = try cpu.step();
+    try std.testing.expectEqual(@as(u32, 42), cpu.regs[2]);
+}
+
+test "ARM unaligned LDR rotates bytes and register shift reads PC+12" {
+    // ldr r0, [r1] (0xe5910000); mov r2, r15, lsl r3 (0xe1a0231f)
+    const rom = [_]u8{ 0x00, 0x00, 0x91, 0xe5, 0x1f, 0x23, 0xa0, 0xe1 };
+    var bus: Bus = .{ .rom = &rom };
+    try bus.write(u32, 0x0300_0000, 0x1122_3344);
+    var cpu = Core.init(&bus);
+    cpu.regs[1] = 0x0300_0001;
+    cpu.regs[3] = 0;
+    _ = try cpu.step();
+    try std.testing.expectEqual(@as(u32, 0x4411_2233), cpu.regs[0]);
+    _ = try cpu.step();
+    try std.testing.expectEqual(bus_mod.rom_base + 4 + 12, cpu.regs[2]);
+}
+
+test "ARM SMULL produces signed 64-bit product with flags" {
+    // smulls r0, r1, r2, r3 (0xe0d1_0392)
+    const rom = [_]u8{ 0x92, 0x03, 0xd1, 0xe0 };
+    var bus: Bus = .{ .rom = &rom };
+    var cpu = Core.init(&bus);
+    cpu.regs[2] = @bitCast(@as(i32, -0x1_0000));
+    cpu.regs[3] = 0x2_0000;
+    _ = try cpu.step();
+    try std.testing.expectEqual(@as(u32, 0), cpu.regs[0]);
+    try std.testing.expectEqual(@as(u32, 0xffff_fffe), cpu.regs[1]);
+    try std.testing.expect((cpu.cpsr & (1 << 31) != 0) and !(cpu.cpsr & (1 << 30) != 0));
 }
 
 test "the next instruction sees the DMA latch instead of open bus" {
     const rom = [_]u8{ 0x08, 0x68, 0x08, 0x68, 0x00, 0x20, 0x00, 0x40 }; // ldr twice
     var bus: Bus = .{ .rom = &rom };
-    var cpu = Cpu.init();
-    cpu.setFlag(Cpu.flag_t, true);
+    var cpu = Core.init(&bus);
+    cpu.setThumb(true);
     cpu.regs[1] = 0x1000_0000;
     bus.dma_bus = 0xdead_0000;
     bus.dma_bus_pending = true;
 
-    _ = try cpu.step(&bus);
+    _ = try cpu.step();
     try std.testing.expectEqual(@as(u32, 0xdead_0000), cpu.regs[0]);
-    _ = try cpu.step(&bus);
+    _ = try cpu.step();
     try std.testing.expectEqual(@as(u32, 0x4000_4000), cpu.regs[0]);
 }
 
@@ -2670,15 +2127,15 @@ test "the instruction after LDM^ reads the OR of user and banked registers" {
         0x18, 0x42, 0, 0, // user r9 = 0x4218
     };
     var bus: Bus = .{ .rom = &rom };
-    var cpu = Cpu.init();
-    cpu.setMode(.fiq);
+    var cpu = Core.init(&bus);
+    cpu.switchMode(Core.fiq_mode);
     cpu.regs[1] = bus_mod.rom_base + 8;
     cpu.regs[8] = 0x1248;
     cpu.regs[9] = 0x8421;
     cpu.regs[10] = 0x0f;
-    _ = try cpu.step(&bus);
-    try std.testing.expectEqual(@as(u32, 0x2481), cpu.banked_r8_r12_usr[0]);
-    _ = try cpu.step(&bus);
+    _ = try cpu.step();
+    try std.testing.expectEqual(@as(u32, 0x2481), cpu.inactive_high[0]);
+    _ = try cpu.step();
     try std.testing.expectEqual(
         @as(u32, 0x36c9 * 0xc639 + 0x0f),
         cpu.regs[2],
@@ -2698,120 +2155,881 @@ test "swap after LDM^ swaps through the glitched address and value" {
         0x0c, 0, 0, 0, // user r10 = 0x0c
     };
     var bus: Bus = .{ .rom = &rom };
-    var cpu = Cpu.init();
+    var cpu = Core.init(&bus);
     try bus.write(u32, 0x0300_0000, 1);
     try bus.write(u32, 0x0300_0004, 2);
-    cpu.setMode(.fiq);
+    cpu.switchMode(Core.fiq_mode);
     cpu.regs[1] = bus_mod.rom_base + 8;
     cpu.regs[8] = 0x0300_0000;
     cpu.regs[9] = 3;
     cpu.regs[10] = 0x0300_0000;
-    _ = try cpu.step(&bus);
-    _ = try cpu.step(&bus);
+    _ = try cpu.step();
+    _ = try cpu.step();
     try std.testing.expectEqual(@as(u32, 1), try bus.read(u32, 0x0300_0000));
     try std.testing.expectEqual(@as(u32, 3), try bus.read(u32, 0x0300_0004));
     try std.testing.expectEqual(@as(u32, 2), cpu.regs[10]);
 }
 
-test "an ARMv5 doubleword store raises the undefined exception" {
-    const rom = [_]u8{ 0xf0, 0x20, 0xcb, 0xe1 }; // strd r2, [r11], an ARMv5TE encoding
-    var bus: Bus = .{ .rom = &rom };
-    var cpu = Cpu.init();
-    _ = try cpu.step(&bus);
-    try std.testing.expectEqual(Mode.undefined, cpu.currentMode());
-    try std.testing.expectEqual(@as(u32, 0x0000_0004), cpu.regs[15]);
-    try std.testing.expectEqual(bus_mod.rom_base + 4, cpu.regs[14]);
-}
-
 test "swap with Rm equal to PC stores the pipeline value" {
     const rom = [_]u8{ 0x9f, 0x20, 0x0b, 0xe1 }; // swp r2, r15, [r11]
     var bus: Bus = .{ .rom = &rom };
-    var cpu = Cpu.init();
+    var cpu = Core.init(&bus);
     cpu.regs[11] = 0x0300_0000;
     cpu.regs[15] = bus_mod.rom_base;
-    _ = try cpu.step(&bus);
+    _ = try cpu.step();
     try std.testing.expectEqual(bus_mod.rom_base + 8, try bus.read(u32, 0x0300_0000));
 }
 
 test "a long multiply with equal destinations keeps the high word" {
     const rom = [_]u8{ 0x90, 0x10, 0x81, 0xe0 }; // umull r1, r1, r0, r0
     var bus: Bus = .{ .rom = &rom };
-    var cpu = Cpu.init();
+    var cpu = Core.init(&bus);
     cpu.regs[0] = 3;
-    _ = try cpu.step(&bus);
+    _ = try cpu.step();
     try std.testing.expectEqual(@as(u32, 0), cpu.regs[1]);
 }
 
-test "Halt polls no later than an enabled HBlank edge" {
-    var bus: Bus = .{ .rom = &.{}, .ie = irq_mod.hblank, .dispstat = 0x10 };
-    bus.now = video_mod.cycles_per_line * 3 + video_mod.hblank_start - 2;
-    var cpu = Cpu.init();
-    cpu.regs[15] = 0x0300_0000;
-    try bus.write(u32, cpu.regs[15], 0xef02_0000);
-    try std.testing.expectEqual(@as(u32, 2), try cpu.step(&bus));
-    try std.testing.expectEqual(@as(u32, 0x0300_0000), cpu.regs[15]);
+test "data processing, flags, and the internal cycle" {
+    const rom = [_]u8{
+        0x01, 0x00, 0xa0, 0xe3, // mov r0, #1
+        0x02, 0x00, 0x80, 0xe2, // add r0, r0, #2
+        0x03, 0x00, 0x50, 0xe3, // cmp r0, #3
+        0x00, 0x00, 0xa0, 0x03, // moveq r0, #0
+    };
+    var bus: Bus = .{ .rom = &rom };
+    var core = Core.init(&bus);
+    core.regs[15] = 0x0800_0000;
+    _ = try core.step();
+    _ = try core.step();
+    const cycles = try core.step();
+    try std.testing.expectEqual(@as(u32, 3), core.regs[0]);
+    try std.testing.expect(core.cpsr & (1 << 30) != 0); // Z
+    // Each instruction is one fetch access plus one internal cycle.
+    try std.testing.expectEqual(@as(u32, bus.waitstates.seq(0x0800_0008, true) + 1), cycles);
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 0), core.regs[0]);
 }
 
-test "Halt stops polling when an enabled serial IRQ becomes due" {
-    const pc = 0x0300_0000;
-    var bus: Bus = .{ .rom = &.{}, .ie = irq_mod.serial };
-    var cpu = Cpu.init();
-    cpu.regs[15] = pc;
-    try bus.write(u32, pc, 0xef02_0000); // swi Halt
-    try bus.write(u16, 0x0400_0128, 0x4083);
-    bus.sio.advance(63);
+test "the Mode 3 draw address" {
+    const program = [_]u8{
+        0x70, 0x00, 0xa0, 0xe3, // mov r0, #112
+        0x48, 0x10, 0xa0, 0xe3, // mov r1, #72
+        0x06, 0xb4, 0xa0, 0xe3, // mov r11, #0x06000000
+        0x83, 0x44, 0xa0, 0xe1, // mov r4, r3, lsl #9
+        0x83, 0x42, 0x44, 0xe0, // sub r4, r4, r3, lsl #5
+        0x82, 0x40, 0x84, 0xe0, // add r4, r4, r2, lsl #1
+        0x0b, 0x40, 0x84, 0xe0, // add r4, r4, r11
+    };
+    var bus: Bus = .{ .rom = &program };
+    var core = Core.init(&bus);
+    _ = try core.step();
+    _ = try core.step();
+    _ = try core.step();
+    core.regs[2] = core.regs[0];
+    core.regs[3] = core.regs[1];
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 0x9000), core.regs[4]);
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 0x8700), core.regs[4]);
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 0x87e0), core.regs[4]);
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 0x0600_87e0), core.regs[4]);
+}
 
-    try std.testing.expectEqual(@as(u32, 1), try cpu.step(&bus));
-    try std.testing.expectEqual(@as(u32, pc), cpu.regs[15]);
-    bus.sio.advance(1);
+test "shifted register operands" {
+    const program = [_]u8{
+        0x03, 0x42, 0xa0, 0xe1, // mov r4, r3, lsl #4
+        0x03, 0x52, 0x44, 0xe0, // sub r5, r4, r3, lsl #4
+    };
+    var bus: Bus = .{ .rom = &program };
+    var core = Core.init(&bus);
+    core.regs[3] = 0x48;
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 0x480), core.regs[4]);
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 0), core.regs[5]);
+}
+
+test "mov between registers" {
+    const rom = [_]u8{ 0x0b, 0x40, 0xa0, 0xe1 }; // mov r4, r11
+    var bus: Bus = .{ .rom = &rom };
+    var core = Core.init(&bus);
+    core.regs[11] = 0x0600_0000;
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 0x0600_0000), core.regs[4]);
+}
+
+test "cartridge handoff only delays a continuing prefetched burst" {
+    var bus: Bus = .{ .rom = &.{} };
+    var core = Core.init(&bus);
+    var cycles: u32 = 0;
+    const rom = bus_mod.rom_base;
+    core.cartHandoff(&cycles, rom - 8, rom + 8);
+    bus.waitstates.adjust(0x4000);
+    core.cartHandoff(&cycles, rom - 8, rom + 4);
+    core.cartHandoff(&cycles, rom - 4, rom + 8);
+    try std.testing.expectEqual(@as(u32, 0), cycles);
+    core.cartHandoff(&cycles, rom - 8, rom + 8);
+    try std.testing.expectEqual(@as(u32, 1), cycles);
+    bus.waitstates.adjust(0x4010);
+    core.cartHandoff(&cycles, rom - 4, rom + 8);
+    try std.testing.expectEqual(@as(u32, 2), cycles);
+}
+
+test "LDM pc pays one ROM refill and resumes sequentially" {
+    const rom = [_]u8{ 0, 0, 0xa0, 0xe1 };
+    var bus: Bus = .{ .rom = &rom };
+    var core = Core.init(&bus);
+    core.regs[15] = 0x0300_0000;
+    try bus.write(u32, core.regs[15], 0xe8bd_8000); // ldmia sp!, {pc}
+    try bus.write(u32, core.regs[13], bus_mod.rom_base);
+    const refill = bus.waitstates.branch(bus_mod.rom_base, true);
+    try std.testing.expectEqual(5 + refill, try core.step());
+    try std.testing.expectEqual(bus_mod.rom_base, core.regs[15]);
+    try std.testing.expectEqual(1 + bus.waitstates.seq(bus_mod.rom_base, true), try core.step());
+}
+
+test "ARM and Thumb LDM restart the burst on entering Game Pak ROM" {
+    const rom = [_]u8{ 0x78, 0x56, 0x34, 0x12, 0xef, 0xcd, 0xab, 0x90 };
+    var bus: Bus = .{ .rom = &rom };
+    try bus.write(u32, 0x07ff_fffc, 0x1122_3344);
+    for ([_]bool{ false, true }) |thumb| {
+        var core = Core.init(&bus);
+        core.setThumb(thumb);
+        core.regs[15] = 0x0300_0000;
+        core.regs[2] = 0x07ff_fffc;
+        // ldmia r2!, {r3-r5}: OAM, first ROM word, sequential ROM word.
+        try bus.write(u32, core.regs[15], if (thumb) 0xca38 else 0xe8b2_0038);
+        const expected = 5 + bus.waitstates.nonseq(0x0800_0000, true) + bus.waitstates.seq(0x0800_0004, true);
+        try std.testing.expectEqual(expected, try core.step());
+        try std.testing.expectEqual(@as(u32, 0x0800_0008), core.regs[2]);
+        try std.testing.expectEqual(@as(u32, 0x1122_3344), core.regs[3]);
+        try std.testing.expectEqual(@as(u32, 0x1234_5678), core.regs[4]);
+        try std.testing.expectEqual(@as(u32, 0x90ab_cdef), core.regs[5]);
+    }
+}
+
+test "block transfers write and read back in order" {
+    const program = [_]u8{
+        0x03, 0x00, 0x2d, 0xe9, // stmfd sp!, {r0, r1}
+        0x0f, 0x00, 0x00, 0xeb, // (placeholder, replaced below)
+    };
+    _ = program;
+    var rom = [_]u8{
+        0x03, 0x00, 0x2d, 0xe9, // stmfd sp!, {r0, r1}
+        0x03, 0x00, 0xbd, 0xe8, // ldmfd sp!, {r0, r1}
+    };
+    var bus: Bus = .{ .rom = &rom };
+    var core = Core.init(&bus);
+    core.regs[0] = 0x1111_1111;
+    core.regs[1] = 0x2222_2222;
+    core.regs[13] = 0x0300_1000;
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 0x0300_0ff8), core.regs[13]);
+    try std.testing.expectEqual(@as(u32, 0x1111_1111), try bus.read(u32, 0x0300_0ff8));
+    try std.testing.expectEqual(@as(u32, 0x2222_2222), try bus.read(u32, 0x0300_0ffc));
+    core.regs[0] = 0;
+    core.regs[1] = 0;
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 0x1111_1111), core.regs[0]);
+    try std.testing.expectEqual(@as(u32, 0x2222_2222), core.regs[1]);
+    try std.testing.expectEqual(@as(u32, 0x0300_1000), core.regs[13]);
+}
+
+test "multiply timing uses the original multiplier before writeback" {
+    const rom = [_]u8{ 0x90, 0x01, 0x01, 0xe0 }; // mul r1, r0, r1
+    var bus: Bus = .{ .rom = &rom };
+    var core = Core.init(&bus);
+    core.regs[0] = 0;
+    core.regs[1] = 0x1234_5678;
+    try std.testing.expectEqual(bus.waitstates.nonseq(0x0800_0000, true) + 5, try core.step());
+    try std.testing.expectEqual(@as(u32, 0), core.regs[1]);
+    try std.testing.expectEqual(@as(u32, 1), Core.multiplierCycles(0xffff_ff00, true));
+    try std.testing.expectEqual(@as(u32, 4), Core.multiplierCycles(0xffff_ff00, false));
+}
+
+test "ARM LDR samples the timer before the data beat and load interlock" {
+    var bus: Bus = .{ .rom = &.{} };
+    var core = Core.init(&bus);
+    core.regs[15] = 0x0300_0000;
+    core.regs[1] = 0x0400_0100;
+    try bus.write(u32, core.regs[15], 0xe591_0000);
+    bus.timers.writeControl(0, 0x80);
+    try std.testing.expectEqual(@as(u32, 3), try core.step());
+    try std.testing.expectEqual(@as(u32, 0x0080_0001), core.regs[0]);
+    try std.testing.expectEqual(@as(u16, 3), bus.timers.channels[0].counter);
+}
+
+test "overlapping DMA waits for the resumed Thumb OAM load" {
+    const rom = [_]u8{ 0x08, 0x88 }; // ldrh r0, [r1]
+    var bus: Bus = .{ .rom = &rom, .code_thumb = true };
+    bus.waitstates.adjust(0x4014);
+    var core = Core.init(&bus);
+    core.setThumb(true);
+    core.regs[1] = 0x0700_0004;
+    try bus.write(u32, core.regs[1], 0x0807_0605);
+    try bus.write(u32, 0x0400_00bc, 0x0400_1000);
+    try bus.write(u32, 0x0400_00c0, 0x0200_0000);
+    try bus.write(u32, 0x0400_00c4, 0x8500_0001);
+    _ = try bus.dma.runPendingWithCpu(&bus);
+    _ = try core.step();
+    try std.testing.expect(bus.dma.channels[1].pending);
+    _ = try bus.dma.runPendingWithCpu(&bus);
+    try std.testing.expectEqual(@as(u32, 0x0807_0605), try bus.read(u32, 0x0200_0000));
+}
+
+test "empty Thumb PUSH stores PC plus six at the decremented stack pointer" {
+    const rom = [_]u8{ 0, 0xb4, 1, 0xbc }; // push {}; pop {r0}
+    var bus: Bus = .{ .rom = &rom };
+    var core = Core.init(&bus);
+    core.setThumb(true);
+    const sp = core.regs[13];
+    _ = try core.step();
+    try std.testing.expectEqual(sp - 64, core.regs[13]);
+    _ = try core.step();
+    try std.testing.expectEqual(bus_mod.rom_base + 6, core.regs[0]);
+}
+
+test "Thumb LDRH samples TM0 before the data beat completes" {
+    var bus: Bus = .{ .rom = &.{} };
+    var core = Core.init(&bus);
+    core.setThumb(true);
+    core.regs[15] = 0x0300_0000;
+    core.regs[1] = 0x0400_0100;
+    try bus.write(u16, core.regs[15], 0x8808); // ldrh r0, [r1]
+    bus.timers.writeControl(0, 0x80);
+    try std.testing.expectEqual(@as(u32, 3), try core.step());
+    try std.testing.expectEqual(@as(u32, 1), core.regs[0]);
+    try std.testing.expectEqual(@as(u16, 3), bus.timers.channels[0].counter);
+}
+
+test "taken Thumb branch pays the ROM non-sequential wait once" {
+    const rom = [_]u8{ 0, 0xe0, 0, 0, 0xc0, 0x46 };
+    var bus: Bus = .{ .rom = &rom };
+    var core = Core.init(&bus);
+    core.setThumb(true);
+    const n = bus.waitstates.nonseq(0x0800_0000, false);
+    const seq = bus.waitstates.seq(0x0800_0004, false);
+    try std.testing.expectEqual(3 + n + n + seq, try core.step());
+    try std.testing.expectEqual(@as(u32, 0x0800_0004), core.regs[15]);
+    try std.testing.expectEqual(1 + seq, try core.step());
+}
+
+test "IntrWait samples timer IRQs on consecutive IWRAM cycles" {
+    var bus: Bus = .{ .rom = &.{}, .ie = 8, .ime = 1 };
+    var core = Core.init(&bus);
+    core.regs[15] = 0x0300_0000;
+    core.regs[1] = 8;
+    try bus.write(u32, core.regs[15], 0xef04_0000);
+    bus.timers.writeReload(0, 0xfffe);
+    bus.timers.writeControl(0, 0xc0);
+    for (0..6) |_| {
+        try std.testing.expectEqual(@as(u32, 1), try core.step());
+        try std.testing.expectEqual(@as(u32, 0x0300_0000), core.regs[15]);
+    }
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 0x18), core.regs[15]);
+    try std.testing.expectEqual(@as(u32, 0x0300_0004), core.regs[14]);
+}
+
+test "Thumb MUL interrupts ROM sequencing without prefetch" {
+    const rom = [_]u8{ 0x48, 0x43, 0xc0, 0x46, 0xc0, 0x46 };
+    var bus: Bus = .{ .rom = &rom };
+    var core = Core.init(&bus);
+    core.setThumb(true);
+    _ = try core.step();
+    try std.testing.expectEqual(bus.waitstates.nonseq(0x0800_0002, false) + 1, try core.step());
+    try std.testing.expectEqual(bus.waitstates.seq(0x0800_0004, false) + 1, try core.step());
+}
+
+test "Thumb multiply uses the old destination as multiplier" {
+    const rom = [_]u8{ 0x48, 0x43 }; // mul r0, r1
+    var bus: Bus = .{ .rom = &rom };
+    var core = Core.init(&bus);
+    core.cpsr |= 0x20;
+    core.regs[0] = 0x1234;
+    core.regs[1] = 1;
+    try std.testing.expectEqual(bus.waitstates.nonseq(0x0800_0000, false) + 3, try core.step());
+}
+
+test "ARM multiply breaks ROM sequencing unless prefetch keeps running" {
+    const rom = [_]u8{
+        0x90, 0x01, 0x04, 0xe0, // mul r4, r0, r1
+        0x00, 0x00, 0xa0, 0xe1, // nop
+        0x00, 0x00, 0xa0, 0xe1, // nop
+    };
+    var bus: Bus = .{ .rom = &rom };
+    for ([_]u16{ 0, 0x4000 }) |cnt| {
+        bus.waitstates.adjust(cnt);
+        var core = Core.init(&bus);
+        core.regs[1] = 0x1234;
+        _ = try core.step();
+        const seq = bus.waitstates.seq(0x0800_0004, true);
+        const wait = if (cnt == 0) bus.waitstates.nonseq(0x0800_0004, true) else seq - 2;
+        try std.testing.expectEqual(wait + 1, try core.step());
+        try std.testing.expectEqual(seq + 1, try core.step());
+    }
+}
+
+test "multiply and the multiplier cycles" {
+    const rom = [_]u8{ 0x90, 0x01, 0x04, 0xe0 }; // mul r4, r0, r1
+    var bus: Bus = .{ .rom = &rom };
+    var core = Core.init(&bus);
+    core.regs[0] = 7;
+    core.regs[1] = 6;
+    const cycles = try core.step();
+    try std.testing.expectEqual(@as(u32, 42), core.regs[4]);
+    // The first fetch after the reset is non-sequential, then the internal cycle
+    // and one multiplier cycle per significant byte of r1.
+    try std.testing.expectEqual(@as(u32, bus.waitstates.nonseq(0x0800_0000, true) + 1 + 1), cycles);
+}
+
+test "thumb arithmetic and a conditional branch" {
+    const rom = [_]u8{
+        0x01, 0x20, // mov r0, #1
+        0x02, 0x21, // mov r1, #2
+        0x40, 0x18, // add r0, r0, r1
+        0x03, 0x28, // cmp r0, #3
+        0x00, 0xd0, // beq +0 (Thumb PC is instruction + 4)
+        0x09, 0x22, // mov r2, #9 (skipped)
+        0x08, 0x23, // mov r3, #8
+    };
+    var bus: Bus = .{ .rom = &rom };
+    var core = Core.init(&bus);
+    core.cpsr |= 0x20;
+    core.regs[15] = 0x0800_0000;
+    for (0..5) |_| _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 3), core.regs[0]);
+    try std.testing.expectEqual(@as(u32, 0), core.regs[2]);
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 8), core.regs[3]);
+}
+
+test "an interrupt vectors to 0x18 and banks the status" {
+    var rom = [_]u8{ 0, 0, 0, 0 };
+    var bus: Bus = .{ .rom = &rom };
+    var core = Core.init(&bus);
+    core.regs[15] = 0x0800_0100;
+    core.cpsr = 0x1f;
+    bus.ime = 1;
+    bus.ie = 0x1;
+    bus.irq_flags = 0x1;
+    // The first boundary arms the entry; the next one takes it.
+    _ = try core.step();
+    _ = try core.step();
+    // Entry: vector, mode, I, T, SPSR, LR, and the banked stack.
+    try std.testing.expectEqual(@as(u32, 0x18), core.regs[15]);
+    try std.testing.expectEqual(@as(u32, 0x12), core.cpsr & 0x1f);
+    try std.testing.expect(core.cpsr & 0x80 != 0);
+    try std.testing.expect(core.cpsr & 0x20 == 0);
+    try std.testing.expectEqual(@as(u32, 0x1f), core.spsr);
+    try std.testing.expectEqual(@as(u32, 0x0800_0108), core.regs[14]);
+    try std.testing.expectEqual(@as(u32, 0x0300_7f00), core.banks[Core.Mode.user.bank()].sp);
+    try std.testing.expectEqual(@as(u32, 0x0300_7fa0), core.regs[13]);
+    // The dispatcher prologue records the acknowledged sources.
+    try std.testing.expectEqual(@as(u16, 1), try bus.read(u16, 0x0300_7ff8));
+}
+
+test "an unimplemented supervisor call is reported" {
+    const rom = [_]u8{ 0x00, 0x00, 0xff, 0xef }; // swi 0xff
+    var bus: Bus = .{ .rom = &rom };
+    var core = Core.init(&bus);
+    core.cpsr = 0x1f;
+    try std.testing.expectError(error.UnsupportedInstruction, core.step());
+}
+
+test "movs pc, lr returns from an interrupt" {
+    // movs pc, lr at the interrupt vector slot.
+    var rom = [_]u8{ 0x0e, 0xf0, 0xb0, 0xe1 }; // movs pc, lr
+    var bus: Bus = .{ .rom = &rom };
+    var core = Core.init(&bus);
+    core.regs[15] = 0x0800_0100;
+    core.regs[13] = 0x0300_7000;
+    core.cpsr = 0x1f;
+    bus.ime = 1;
+    bus.ie = 0x1;
+    bus.irq_flags = 0x1;
+    var entered = false;
+    for (0..4) |_| {
+        _ = try core.step();
+        if (core.cpsr & 0x1f == 0x12) {
+            entered = true;
+            break;
+        }
+    }
+    try std.testing.expect(entered);
+    try std.testing.expectEqual(@as(u32, 0x0300_7000), core.banks[Core.Mode.user.bank()].sp);
+    // Return through the vector slot (the fetch ignores the address).
+    core.regs[15] = 0x0800_0000;
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 0x1f), core.cpsr & 0x1f);
+    try std.testing.expectEqual(@as(u32, 0x0300_7000), core.regs[13]);
+    try std.testing.expectEqual(@as(u32, 0x0800_0108), core.regs[15]);
+}
+
+test "the division service returns to the instruction after the SWI" {
+    const rom = [_]u8{ 0x00, 0x00, 0x06, 0xef }; // swi 6
+    var bus: Bus = .{ .rom = &rom };
+    var core = Core.init(&bus);
+    core.regs[0] = 7;
+    core.regs[1] = 2;
+    const cycles = try core.step();
+    try std.testing.expectEqual(@as(u32, 3), core.regs[0]);
+    try std.testing.expectEqual(@as(u32, 1), core.regs[1]);
+    try std.testing.expectEqual(@as(u32, 0x0800_0004), core.regs[15]);
+    // The real SWI banks LR in SVC mode, so the caller's LR is untouched.
+    try std.testing.expectEqual(@as(u32, 0), core.regs[14]);
+    try std.testing.expect(cycles >= 4);
+}
+
+test "a timer sees the instruction's cycles in order" {
+    const rom = [_]u8{ 0x00, 0x00, 0xa0, 0xe1 }; // mov r0, r0
+    var bus: Bus = .{ .rom = &rom };
+    // TM0 free-runs at the slowest prescaler through the data bus.
+    try bus.write(u16, 0x0400_0100, 0);
+    try bus.write(u16, 0x0400_0102, 0x0080);
+    var core = Core.init(&bus);
+    const cycles = try core.step();
+    const counter = try bus.read(u16, 0x0400_0100);
+    try std.testing.expect(counter == cycles or counter + 1 == cycles);
+}
+
+test "BIOS copies reject protected sources and zero-extend odd halfword reads" {
+    var bus: Bus = .{ .rom = &.{} };
+    var core = Core.init(&bus);
+    var cycles: u32 = 0;
+    core.regs[1] = 0x0300_0040;
+    core.regs[2] = 1;
+    try bus.write(u32, core.regs[1], 0x1122_3344);
+    try core.biosCall(0x0b, &cycles);
+    try core.biosCall(0x0c, &cycles);
+    try std.testing.expectEqual(@as(u32, 0x1122_3344), try bus.read(u32, core.regs[1]));
+    try bus.write(u32, 0x0200_0000, 0xfe12_ab34);
+    core.regs[0] = 0x0200_0001;
+    core.regs[2] = 2;
+    try core.biosCall(0x0b, &cycles);
+    try std.testing.expectEqual(@as(u32, 0x00fe_00ab), try bus.read(u32, core.regs[1]));
+}
+
+test "BIOS math charges the caller's instruction width on both refills" {
+    const rom = [_]u8{ 0, 0, 8, 0xef, 8, 0xdf };
+    var bus: Bus = .{ .rom = &rom };
+    for ([_]bool{ false, true }) |thumb| {
+        var core = Core.init(&bus);
+        core.setThumb(thumb);
+        if (thumb) core.regs[15] +%= 4;
+        core.regs[0] = 81;
+        const pc = core.regs[15];
+        const n = bus.waitstates.nonseq(pc, !thumb);
+        const expected = n + 46 + 2 * n + bus.waitstates.seq(pc, false) + bios_mod.sqrt(81).cycles;
+        try std.testing.expectEqual(expected, try core.step());
+        try std.testing.expectEqual(@as(u32, 9), core.regs[0]);
+    }
+}
+
+test "CpuSet can write HALTCNT and restores BIOS access on exit" {
+    var bus: Bus = .{ .rom = &.{}, .ie = 1 };
+    var core = Core.init(&bus);
+    core.regs[0] = 0x0300_0010;
+    core.regs[1] = 0x0400_0300;
+    core.regs[2] = 1;
+    var cycles: u32 = 0;
+    try core.biosCall(0x0b, &cycles);
+    try std.testing.expect(bus.halt_request);
+    try std.testing.expect(!bus.in_bios_service);
+    bus.halt_request = false;
+    try bus.write(u16, core.regs[1], 0);
+    try std.testing.expect(!bus.halt_request);
+    bus.irq_flags = 1;
+    try core.biosCall(0x0b, &cycles);
+    try std.testing.expect(!bus.halt_request);
+    try std.testing.expectError(error.UnsupportedInstruction, core.biosCall(0xff, &cycles));
+    try std.testing.expect(!bus.in_bios_service);
+}
+
+test "CpuSet fills a halfword region" {
+    var rom = [_]u8{ 0, 0, 0, 0 };
+    var bus: Bus = .{ .rom = &rom };
+    var core = Core.init(&bus);
+    try bus.write(u16, 0x0200_0000, 0xbeef);
+    core.regs[0] = 0x0200_0000; // source of the fill value
+    core.regs[1] = 0x0200_0100; // destination
+    core.regs[2] = 0x0100_0004; // fill, 16-bit, four units
+    core.regs[14] = 0x0800_0100;
+    var cycles: u32 = 0;
+    try core.biosCall(0x0b, &cycles);
+    try std.testing.expectEqual(@as(u16, 0xbeef), try bus.read(u16, 0x0200_0104));
+}
+
+test "a PC-relative literal load sees PC plus eight" {
+    var rom: [16]u8 = @splat(0);
+    const program = [_]u32{
+        0xe59f_0004, // ldr r0, [pc, #4]  -> 0x0800_000c
+        0xe1a0_0000, // nop
+        0xe1a0_0000, // nop
+        0x1234_5678,
+    };
+    for (program, 0..) |word, i| std.mem.writeInt(u32, rom[i * 4 ..][0..4], word, .little);
+    var bus: Bus = .{ .rom = &rom };
+    var core = Core.init(&bus);
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 0x1234_5678), core.regs[0]);
+}
+
+test "reading the ARM PC register sees PC plus eight" {
+    const rom = [_]u8{
+        0x0f, 0x00, 0xa0, 0xe1, // mov r0, pc
+    };
+    var bus: Bus = .{ .rom = &rom };
+    var core = Core.init(&bus);
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 0x0800_0008), core.regs[0]);
+}
+
+test "the HLE dispatcher saves, calls the guest handler, and returns" {
+    var rom: [0x200]u8 = @splat(0);
+    // Thumb handler at 0x0800_0040: bx lr (0x4770).
+    std.mem.writeInt(u16, rom[0x40..][0..2], 0x4770, .little);
+    var bus: Bus = .{ .rom = &rom };
+    var core = Core.init(&bus);
+    core.cpsr = 0x1f | 0x20; // system + Thumb
+    core.regs[15] = 0x0800_0100;
+    core.regs[13] = 0x0300_7000;
+    core.regs[14] = 0x0300_1234;
+    core.regs[0] = 0x1111_1111;
+    core.regs[1] = 0x2222_2222;
+    core.regs[2] = 0x3333_3333;
+    core.regs[3] = 0x4444_4444;
+    core.regs[12] = 0x5555_5555;
+    try bus.write(u32, 0x0300_7ffc, 0x0800_0041); // guest handler, Thumb
+    bus.ime = 1;
+    bus.ie = 1;
+    bus.irq_flags = 1;
+    core.tick(4); // One cycle remains before the interrupted Thumb fetch.
+    _ = try core.step();
+    _ = try core.step();
+    const irq_spsr = core.spsr;
+    try std.testing.expectEqual(@as(u32, 0x18), core.regs[15]);
+    // Prologue: push the six registers, jump to the handler, LR = 0x138.
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 0x0300_7f88), core.regs[13]);
+    try std.testing.expectEqual(@as(u32, 0x1111_1111), try bus.read(u32, 0x0300_7f88));
+    try std.testing.expectEqual(@as(u32, 0x5555_5555), try bus.read(u32, 0x0300_7f98));
+    try std.testing.expectEqual(@as(u32, 0x0800_0106), try bus.read(u32, 0x0300_7f9c));
+    try std.testing.expectEqual(@as(u32, 0x0800_0040), core.regs[15]);
+    try std.testing.expectEqual(@as(u32, 0x138), core.regs[14]);
+    try std.testing.expect(core.cpsr & 0x20 != 0); // handler runs in Thumb
+    // The handler returns with bx lr, which lands on the ARM epilogue.
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 0x138), core.regs[15]);
+    try std.testing.expect(core.cpsr & 0x20 == 0);
+    // Epilogue: pop, restore the caller's status and banks, drop the request.
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 0x0800_0102), core.regs[15]);
+    try std.testing.expectEqual(@as(u32, 0x1f | 0x20), core.cpsr);
+    try std.testing.expectEqual(@as(u32, 0x0300_7000), core.regs[13]);
+    try std.testing.expectEqual(@as(u32, 0x0300_1234), core.regs[14]);
+    try std.testing.expectEqual(@as(u32, 0x1111_1111), core.regs[0]);
+    try std.testing.expectEqual(@as(u32, 0x5555_5555), core.regs[12]);
+    try std.testing.expectEqual(@as(u16, 0), bus.irq_flags);
+    try std.testing.expectEqual(irq_spsr, @as(u32, 0x1f | 0x20));
+}
+
+test "VBlankIntrWait stays resident until the flag word reports the source" {
+    const rom = [_]u8{ 0x05, 0xdf, 0x00, 0x47 }; // swi 5; nop
+    var bus: Bus = .{ .rom = &rom };
+    var core = Core.init(&bus);
+    core.cpsr = 0x1f | 0x20;
+    core.regs[15] = 0x0800_0000;
+    core.regs[13] = 0x0300_7000;
+    // The first call discards the pending VBlank bit and halts on the SWI.
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 0x0800_0000), core.regs[15]);
+    try std.testing.expectEqual(@as(u16, 1), bus.ime);
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 0x0800_0000), core.regs[15]);
+    // The dispatcher records VBlank in the flag word; the SWI now returns.
+    try bus.write(u16, 0x0300_7ff8, 1);
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 0x0800_0002), core.regs[15]);
+    try std.testing.expectEqual(@as(u16, 0), try bus.read(u16, 0x0300_7ff8));
+}
+
+test "Thumb bx pc skips veneer padding and enters ARM code" {
+    const rom = [_]u8{ 0x78, 0x47, 0xfd, 0xe7, 0x2a, 0, 0xa0, 0xe3 };
+    var bus: Bus = .{ .rom = &rom };
+    var core = Core.init(&bus);
+    core.cpsr |= 0x20;
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 0x0800_0004), core.regs[15]);
+    try std.testing.expectEqual(@as(u32, 0x1f), core.cpsr);
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 42), core.regs[0]);
+    try std.testing.expectEqual(@as(u32, 0x0300_7f00), core.regs[13]);
+}
+
+test "IWRAM stores cost a data beat and a timer write does not tick twice" {
+    var bus: Bus = .{ .rom = &.{} };
+    var core = Core.init(&bus);
+    core.regs[15] = 0x0300_0000;
+    core.regs[1] = 0x0400_0100;
+    core.regs[3] = 0x0080_0000;
+    try bus.write(u32, 0x0300_0000, 0xe581_3000); // str r3,[r1]
+    try bus.write(u32, 0x0300_0004, 0xe1c1_20b0); // strh r2,[r1]
+    try bus.write(u32, 0x0300_0008, 0xe1d1_00b0); // ldrh r0,[r1]
+    try std.testing.expectEqual(@as(u32, 2), try core.step());
+    try std.testing.expectEqual(@as(u32, 2), try core.step());
+    try std.testing.expectEqual(@as(u16, 1), bus.timers.channels[0].counter);
+    try std.testing.expectEqual(@as(u32, 3), try core.step());
+    try std.testing.expectEqual(@as(u32, 2), core.regs[0]);
+    try std.testing.expectEqual(@as(u16, 4), bus.timers.channels[0].counter);
+}
+
+test "timer IRQ counts its overflow edge even inside a multi-cycle wait" {
+    var bus: Bus = .{ .rom = &.{}, .ime = 1, .ie = 8 };
+    var core = Core.init(&bus);
+    bus.timers.writeReload(0, 0xfffd);
+    bus.timers.writeControl(0, 0xc0);
+    core.tick(6); // Overflow on cycle three, four active cycles so far.
+    try std.testing.expectEqual(@as(?u32, 1), core.irq_delay);
+    core.tick(1);
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 0x18), core.regs[15]);
+}
+
+test "IME unmask waits for two instructions across code regions" {
+    const rom = [_]u8{ 0, 0, 0xa0, 0xe1, 0, 0, 0xa0, 0xe1 };
+    for ([_]u32{ 0x0300_0000, 0x0200_0000, bus_mod.rom_base }) |pc| {
+        var bus: Bus = .{ .rom = &rom, .ie = 1, .irq_flags = 1 };
+        var core = Core.init(&bus);
+        core.regs[15] = pc;
+        try bus.write(u16, 0x0400_0208, 1);
+        _ = try core.step();
+        _ = try core.step();
+        try std.testing.expectEqual(pc + 8, core.regs[15]);
+        _ = try core.step();
+        try std.testing.expectEqual(@as(u32, 0x18), core.regs[15]);
+        try std.testing.expectEqual(pc + 12, core.regs[14]);
+    }
+}
+
+test "IRQ propagation counts bus cycles and cancels when IF clears" {
+    var bus: Bus = .{ .rom = &.{}, .ime = 1, .ie = 1, .irq_flags = 1 };
+    var core = Core.init(&bus);
+    core.regs[15] = 0x0300_0000;
+    core.tick(4);
+    try std.testing.expectEqual(@as(?u32, 1), core.irq_delay);
+    bus.irq_flags = 0;
+    _ = try core.step();
+    try std.testing.expectEqual(@as(?u32, null), core.irq_delay);
+    bus.irq_flags = 1;
+    core.tick(5);
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 0x18), core.regs[15]);
+    try std.testing.expectEqual(@as(u32, 0x0300_0008), core.regs[14]);
+}
+
+test "DISPSTAT samples HBlank at the load beat without committing video edges" {
+    var bus: Bus = .{ .rom = &.{} };
+    try bus.write(u32, 0x0300_0000, 0xe1d1_00b0); // ldrh r0, [r1]
+    for ([_]u32{ video_mod.hblank_start - 2, video_mod.hblank_start - 1, video_mod.cycles_per_line - 1 }) |start| {
+        var core = Core.init(&bus);
+        core.regs[15] = 0x0300_0000;
+        core.regs[1] = 0x0400_0004;
+        bus.beginInstruction();
+        bus.scheduler.now = start;
+        const latched: u16 = if (start >= video_mod.hblank_start) 0x12 else 0x10;
+        bus.dispstat = latched;
+        _ = try core.step();
+        const expected: u32 = if (start + 1 == video_mod.hblank_start) 0x12 else 0x10;
+        try std.testing.expectEqual(expected, core.regs[0]);
+        try std.testing.expectEqual(latched, bus.dispstat);
+        try std.testing.expectEqual(@as(u16, 0), bus.irq_flags);
+        try std.testing.expectEqual(latched, try bus.read(u16, 0x0400_0004));
+    }
+}
+
+test "normal serial START stays asserted through divider startup and the bit clocks" {
+    var bus: Bus = .{ .rom = &.{}, .data_cycle_paid = true };
+    try bus.write(u16, 0x0400_0128, 0x4081);
+    bus.tick(516);
+    try std.testing.expect(try bus.read(u16, 0x0400_0128) & 0x80 != 0);
+    try std.testing.expect(!bus.sio.takeIrq());
+    bus.tick(1);
+    try std.testing.expect(try bus.read(u16, 0x0400_0128) & 0x80 == 0);
     try std.testing.expect(bus.sio.takeIrq());
-    bus.irq_flags = irq_mod.serial;
-    _ = try cpu.step(&bus);
-    try std.testing.expectEqual(@as(u32, pc + 4), cpu.regs[15]);
 }
 
-test "IntrWait discards the stale acknowledgement once and enables IME" {
-    // Thumb: swi #4 (0xdf04)
-    const rom = [_]u8{ 0x04, 0xdf };
-    var bus: Bus = .{ .rom = &rom };
-    var cpu = Cpu.init();
-    cpu.setFlag(Cpu.flag_t, true);
-    cpu.regs[0] = 1; // discard
-    cpu.regs[1] = 1 << 3; // TIMER0
-    try bus.write(u16, bios_flag_word, 1 << 3); // acknowledged before the call
-
-    _ = try cpu.step(&bus); // clears the stale bit and stays halted on the SWI
-    try std.testing.expectEqual(bus_mod.rom_base, cpu.regs[15]);
-    try std.testing.expectEqual(@as(u16, 0), try bus.read(u16, bios_flag_word));
-    try std.testing.expectEqual(@as(u16, 1), bus.ime); // the BIOS halt loop enables it
-
-    // The discard happens on entry only, so the next acknowledgement returns.
-    try bus.write(u16, bios_flag_word, 1 << 3);
-    _ = try cpu.step(&bus);
-    try std.testing.expectEqual(bus_mod.rom_base + 2, cpu.regs[15]);
-    try std.testing.expectEqual(@as(u16, 0), try bus.read(u16, bios_flag_word));
+test "Halt polls stop at the serial and HBlank edges" {
+    var bus: Bus = .{ .rom = &.{}, .ie = irq_mod.serial };
+    var core = Core.init(&bus);
+    core.regs[15] = 0x0300_0000;
+    try bus.write(u32, core.regs[15], 0xef02_0000);
+    bus.sio.siocnt = 0x4083;
+    bus.sio.remaining = 2;
+    try std.testing.expectEqual(@as(u32, 2), try core.step());
+    try std.testing.expect(bus.sio.takeIrq());
+    bus.ie = irq_mod.hblank;
+    bus.dispstat |= 0x10;
+    bus.beginInstruction();
+    bus.scheduler.now = video_mod.hblank_start - 3;
+    try std.testing.expectEqual(@as(u32, 3), try core.step());
+    try std.testing.expectEqual(@as(u32, 0x0300_0000), core.regs[15]);
 }
 
-test "ARM and Thumb SWI handle Div (0x06) and VBlankIntrWait (0x05)" {
-    // Thumb: swi #6 (0xdf06)
-    // ARM (+4): swi #5 (0xef050000)
-    const rom = [_]u8{ 0x06, 0xdf, 0, 0, 0, 0, 0x05, 0xef };
-    var bus: Bus = .{ .rom = &rom };
-    var cpu = Cpu.init();
-    cpu.setFlag(Cpu.flag_t, true);
-    cpu.regs[0] = @bitCast(@as(i32, -23));
-    cpu.regs[1] = 5;
-    _ = try cpu.step(&bus);
-    try std.testing.expectEqual(@as(i32, -4), @as(i32, @bitCast(cpu.regs[0])));
-    try std.testing.expectEqual(@as(i32, -3), @as(i32, @bitCast(cpu.regs[1])));
-    try std.testing.expectEqual(@as(u32, 4), cpu.regs[3]);
+test "prescaled timers share the clock phase across enable times" {
+    var bus: Bus = .{ .rom = &.{} };
+    var core = Core.init(&bus);
+    core.regs[15] = 0x0300_0000;
+    core.regs[1] = 0x0400_0100;
+    core.regs[3] = 0x0081_0000;
+    try bus.write(u32, core.regs[15], 0xe581_3000);
+    try bus.write(u32, core.regs[15] + 4, 0xe581_3004);
+    bus.scheduler.now = 56;
+    _ = try core.step();
+    _ = try core.step();
+    core.tick(3);
+    try std.testing.expectEqual(@as(u16, 0), bus.timers.channels[0].counter);
+    core.tick(1);
+    try std.testing.expectEqual(@as(u16, 1), bus.timers.channels[0].counter);
+    try std.testing.expectEqual(@as(u16, 1), bus.timers.channels[1].counter);
+}
 
-    cpu.setFlag(Cpu.flag_t, false);
-    cpu.regs[15] = bus_mod.rom_base + 4;
-    _ = try cpu.step(&bus); // Wait while 0x03007FF8 bit 0 is 0
-    try std.testing.expectEqual(bus_mod.rom_base + 4, cpu.regs[15]);
-    try bus.write(u16, bios_flag_word, 1);
-    _ = try cpu.step(&bus); // Advances once VBlank flag is set
-    try std.testing.expectEqual(bus_mod.rom_base + 8, cpu.regs[15]);
-    try std.testing.expectEqual(@as(u16, 0), try bus.read(u16, bios_flag_word));
+test "ARM Halt waits for enabled IF independently of IME" {
+    const rom = [_]u8{ 0, 0, 2, 0xef };
+    var bus: Bus = .{ .rom = &rom, .ie = 1, .irq_flags = 2 };
+    var core = Core.init(&bus);
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 0x0800_0000), core.regs[15]);
+    bus.irq_flags |= 1;
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 0x0800_0004), core.regs[15]);
+}
+
+test "FIQ user-bank LDM exposes both banks for one instruction only" {
+    const rom = [_]u8{
+        0, 1, 0xd0, 0xe8, // ldmia r0, {r8}^
+        8, 0x10, 0xa0, 0xe1, // mov r1, r8
+        8, 0x20, 0xa0, 0xe1, // mov r2, r8
+    };
+    var bus: Bus = .{ .rom = &rom };
+    var core = Core.init(&bus);
+    core.switchMode(Core.fiq_mode);
+    core.regs[0] = 0x0300_0010;
+    core.regs[8] = 0x40;
+    try bus.write(u32, core.regs[0], 0x20);
+    for (0..3) |_| _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 0x60), core.regs[1]);
+    try std.testing.expectEqual(@as(u32, 0x40), core.regs[2]);
+    core.switchMode(0x1f);
+    try std.testing.expectEqual(@as(u32, 0x20), core.regs[8]);
+}
+
+test "FIQ exception return restores system high registers and preserves the FIQ bank" {
+    var bus: Bus = .{ .rom = &.{} };
+    var core = Core.init(&bus);
+    core.regs[8] = 32;
+    core.regs[12] = 7;
+    core.msr(0xe321_f011);
+    core.regs[8] = 64;
+    core.regs[12] = 9;
+    core.regs[14] = 0x0800_0008;
+    core.msr(0xe361_f01f);
+    try core.dataProcessing(0xe25e_f004); // subs pc, lr, #4
+    try std.testing.expectEqual(@as(u32, 32), core.regs[8]);
+    try std.testing.expectEqual(@as(u32, 7), core.regs[12]);
+    try std.testing.expectEqual(@as(u32, 0x0800_0004), core.regs[15]);
+    core.msr(0xe321_f011);
+    try std.testing.expectEqual(@as(u32, 64), core.regs[8]);
+    try std.testing.expectEqual(@as(u32, 9), core.regs[12]);
+}
+
+test "msr cpsr_c switches mode" {
+    const rom = [_]u8{ 0x00, 0xf0, 0x21, 0xe1 }; // msr cpsr_c, r0
+    var bus: Bus = .{ .rom = &rom };
+    var core = Core.init(&bus);
+    core.cpsr = 0x1f;
+    core.regs[0] = 0x0000_00d3;
+    core.regs[13] = 0x0300_7f00;
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 0x0000_00d3), core.cpsr);
+    try std.testing.expectEqual(@as(u32, 0x0300_7fe0), core.regs[13]);
+}
+
+test "a libgba-style IRQ round trip restores the interrupted state" {
+    var rom: [0x200]u8 = @splat(0);
+    // Interrupted code at 0x0800_0040: mov r5, r5 (nop).
+    std.mem.writeInt(u32, rom[0x40..][0..4], 0xE1A0_5005, .little);
+    // Handler at 0x0800_0100: save the caller-saved set, switch IRQ -> System
+    // and back, return through LR like libgba's dispatcher.
+    const handler = [_]u32{
+        0xE92D_400B, // stmfd sp!, {r0, r1, r3, lr}
+        0xE14F_0000, // mrs r0, spsr
+        0xE3A0_3000, // mov r3, #0
+        0xE10F_0000, // mrs r0, cpsr
+        0xE3C0_00DF, // bic r0, r0, #0xdf
+        0xE380_001F, // orr r0, r0, #0x1f
+        0xE121_F000, // msr cpsr_c, r0
+        0xE52D_E004, // str lr, [sp, #-4]!
+        0xE49D_E004, // ldr lr, [sp], #4
+        0xE10F_0000, // mrs r0, cpsr
+        0xE3C0_00DF, // bic r0, r0, #0xdf
+        0xE380_0092, // orr r0, r0, #0x92
+        0xE121_F000, // msr cpsr_c, r0
+        0xE8BD_400B, // ldmfd sp!, {r0, r1, r3, lr}
+        0xE12F_FF1E, // bx lr
+    };
+    for (handler, 0..) |word, i| std.mem.writeInt(u32, rom[0x100 + i * 4 ..][0..4], word, .little);
+
+    var prng = std.Random.DefaultPrng.init(0x51ee_77aa);
+    const random = prng.random();
+    for (0..200) |_| {
+        var bus: Bus = .{ .rom = &rom };
+        var core = Core.init(&bus);
+        try bus.write(u32, 0x0300_7ffc, 0x0800_0100); // ARM handler
+        var regs: [16]u32 = undefined;
+        for (0..16) |i| regs[i] = random.int(u32);
+        regs[15] = 0x0800_0040;
+        regs[13] = 0x0300_7e00;
+        regs[14] = 0x0300_1234;
+        const cpsr = 0x1f;
+        core.regs = regs;
+        core.cpsr = cpsr;
+        core.sequential_fetch = false;
+        bus.ime = 1;
+        bus.ie = 1;
+        bus.irq_flags = 1;
+        _ = try core.step(); // arm the entry and run the nop
+        _ = try core.step(); // enter the exception
+        try std.testing.expectEqual(@as(u32, 0x18), core.regs[15]);
+        bus.irq_flags = 0; // the handler acknowledges VBlank
+        var returned = false;
+        for (0..200) |_| {
+            _ = try core.step();
+            if (core.cpsr & 0x1f == 0x1f and core.regs[15] == 0x0800_0044) {
+                returned = true;
+                break;
+            }
+        }
+        try std.testing.expect(returned);
+        try std.testing.expectEqual(cpsr, core.cpsr);
+        try std.testing.expectEqual(regs[13], core.regs[13]);
+        try std.testing.expectEqual(regs[14], core.regs[14]);
+        for ([_]usize{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 }) |i| {
+            try std.testing.expectEqual(regs[i], core.regs[i]);
+        }
+    }
+}
+
+test "thumb BL uses the first half's PC plus four" {
+    // The pair at 0x08022a5a encodes `bl 0x0802ac58`; moved to the start of a
+    // ROM the same encoding must land 0x81fe bytes later.
+    const rom = [_]u8{ 0x08, 0xf0, 0xfd, 0xf8 };
+    var bus: Bus = .{ .rom = &rom };
+    var core = Core.init(&bus);
+    core.cpsr |= 0x20;
+    _ = try core.step();
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 0x0800_81fe), core.regs[15]);
 }

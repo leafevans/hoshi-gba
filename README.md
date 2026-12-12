@@ -19,7 +19,7 @@ test suites:
 | --- | --- |
 | mGBA suite: Timing / Memory / DMA / BIOS math / Timer IRQ / I/O read | 2020/2020, 1552/1552, 1244/1244, 615/615, 90/90, 130/130 |
 | mGBA suite: Video | 6 of 7 cases pixel-exact |
-| Timer count-up / Misc edge | 729/936, 7/12 |
+| Timer count-up / Misc edge | 936/936, 7/12 |
 | gba-tests (jsmolka, Alyosha, png183) and hw-test | partial; see [tools/README.md](tools/README.md) |
 
 Commercial ROM compatibility is not claimed. The suites and the fixtures in
@@ -56,7 +56,7 @@ self-authored fixtures and use high-level BIOS emulation.
 
 - [Architecture](docs/architecture.md): module map, core loop, video, audio, saves, C ABI.
 - [Timing model](docs/timing-model.md): how guest cycles are counted, and where the model still misses.
-- [Cycle-accurate core](docs/cycle-core.md): the in-progress per-cycle timing rewrite.
+- [ARM7TDMI core](docs/cycle-core.md): execution, exception handling and verification.
 - [Host tooling](tools/README.md), [Android shell](mobile/README.md), [test fixtures](tests/fixtures/README.md).
 - [Contributing](CONTRIBUTING.md) and [changelog](CHANGELOG.md).
 

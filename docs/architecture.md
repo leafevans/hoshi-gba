@@ -12,8 +12,7 @@ on Android and the headless tools on the desktop.
 | `src/emulator.zig` | Frame loop: CPU, bus, video, audio, and save accessors. |
 | `src/core/cpu.zig` | ARM/Thumb execution, banked modes, exceptions, HLE interrupt path. |
 | `src/core/bus.zig` | Memory map, I/O registers, open bus, save routing. |
-| `src/core/waitstates.zig` | WAITCNT wait tables and the cartridge prefetch credit. |
-| `src/core/fetch.zig` | Cycle-level cartridge prefetch unit (experimental path). |
+| `src/core/waitstates.zig` | WAITCNT region wait tables. |
 | `src/core/scheduler.zig` | Global cycle clock shared by every component. |
 | `src/core/video.zig` | Scanline renderer for modes 0-5, windows, mosaic, blending. |
 | `src/core/text_bg.zig`, `src/core/video_format.zig` | Text background sampling and shared pixel helpers. |

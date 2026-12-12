@@ -222,41 +222,37 @@ test "C/Thumb Mode 3 ROM runs stack calls, moves block, and changes color" {
     try expectColoredBlock(emu.framebuffer(), 42, 60, 0x03e0);
 }
 
-test "the experimental cycle model draws the same frames" {
+test "Mode 3 rendering is independent of cartridge prefetch" {
     const allocator = std.testing.allocator;
-    const default_emu = try allocator.create(gba.Emulator);
-    defer allocator.destroy(default_emu);
-    const cycle_emu = try allocator.create(gba.Emulator);
-    defer allocator.destroy(cycle_emu);
-
-    try default_emu.init(rom);
-    try cycle_emu.init(rom);
-    // Bus.use_fetch_unit is the only difference, so the guest must not notice.
-    cycle_emu.bus.use_fetch_unit = true;
+    const reference = try allocator.create(gba.Emulator);
+    defer allocator.destroy(reference);
+    const prefetched = try allocator.create(gba.Emulator);
+    defer allocator.destroy(prefetched);
+    try reference.init(rom);
+    try prefetched.init(rom);
+    try prefetched.bus.write(u16, 0x0400_0204, 1 << 14);
     for (0..4) |_| {
-        try tick(default_emu);
-        try tick(cycle_emu);
+        try tick(reference);
+        try tick(prefetched);
     }
-    try std.testing.expectEqualSlices(u16, default_emu.framebuffer(), cycle_emu.framebuffer());
+    try std.testing.expectEqualSlices(u16, reference.framebuffer(), prefetched.framebuffer());
 }
 
-test "the cycle-stepped core draws the Mode 3 block" {
+test "Mode 3 boot reaches the first visible block" {
     const allocator = std.testing.allocator;
     const emu = try allocator.create(gba.Emulator);
     defer allocator.destroy(emu);
     try emu.init(rom);
-    emu.enableCycleCore();
     // The fixture clears VRAM, enables its display, then waits for VBlank, so a
     // handful of frames carries the boot path and the first block.
     try tickUntilBlock(emu, 112, 72, 0x001f, 20);
     try std.testing.expectEqual(@as(u16, 0x001f), emu.framebuffer()[72 * gba.screen_width + 112]);
 }
 
-test "the cycle-stepped core runs the Thumb fixture" {
+test "Thumb boot reaches the first visible block" {
     const allocator = std.testing.allocator;
     const emu = try allocator.create(gba.Emulator);
     defer allocator.destroy(emu);
     try emu.init(thumb_rom);
-    emu.enableCycleCore();
     try tickUntilBlock(emu, 40, 60, 0x03e0, 20);
 }

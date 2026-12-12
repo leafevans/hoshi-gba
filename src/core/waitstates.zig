@@ -35,7 +35,7 @@ pub const Waitstates = struct {
     seq16: [16]u8 = base_seq16,
     nonseq32: [16]u8 = base_nonseq32,
     seq32: [16]u8 = base_seq32,
-    /// Cartridge prefetch bit; the buffer itself lives in Prefetcher.
+    /// WAITCNT bit 14 enables cartridge prefetch.
     prefetch: bool = false,
     /// Last value written to WAITCNT, reported back to the guest.
     raw: u16 = 0,
@@ -109,65 +109,6 @@ pub const Waitstates = struct {
         return self.nonseq(target, wide) + self.seq(target, wide);
     }
 };
-
-/// Cartridge prefetch (WAITCNT bit 14). Instruction fetches always pay their
-/// region's wait; the cartridge uses the cycles of multi-cycle instructions and
-/// data accesses to fetch ahead, which shortens those accesses. The model keeps
-/// the address up to which it has fetched and derives the stall from it.
-pub const Prefetcher = struct {
-    enabled: bool = false,
-    /// Cartridge address up to which sequential loads have been prefetched.
-    last_prefetched_pc: u32 = 0,
-
-    pub fn reset(self: *Prefetcher) void {
-        self.last_prefetched_pc = 0;
-    }
-
-    /// Adjust a wait while the cartridge prefetches: the cartridge fills its
-    /// buffer during the wait, and the sequential loads it completed then come
-    /// out of the wait entirely. `pc` is the pipeline PC (current instruction
-    /// plus the pipeline offset); `seq16`/`nonseq16` are the executing code
-    /// region's 16-bit wait cycles. Returns the adjusted wait, which can be
-    /// negative because the prefetched loads also cancel the instruction's own
-    /// non-sequential cycle.
-    pub fn stallData(self: *Prefetcher, pc: u32, wait_input: i32, seq16: u32, nonseq16: u32) i32 {
-        if (!self.enabled) return wait_input;
-        var wait = wait_input;
-        const dist = self.last_prefetched_pc -% pc;
-        var previous_loads: i32 = 0;
-        var max_loads: i32 = 8;
-        if (dist < 16) {
-            previous_loads = @intCast(dist >> 1);
-            max_loads -= previous_loads;
-        }
-        const s: i32 = @intCast(seq16);
-        var stall: i32 = s + 1;
-        var loads: i32 = 1;
-        while (stall < wait and loads < max_loads) {
-            stall += s;
-            loads += 1;
-        }
-        self.last_prefetched_pc = pc +% (@as(u32, @intCast(loads + previous_loads - 1)) * 2);
-        if (stall > wait) wait = stall;
-        wait -= @as(i32, @intCast(nonseq16)) - s;
-        wait -= stall;
-        return wait;
-    }
-};
-
-test "the prefetch stall takes the covered sequential loads off the wait" {
-    var prefetcher = Prefetcher{ .enabled = true };
-    // A two-cycle wait with two-cycle sequential code timing: the cartridge has
-    // one load in flight, so the wait becomes the internal cycle minus the
-    // non-sequential penalty and the covered load.
-    try std.testing.expectEqual(@as(i32, -2), prefetcher.stallData(0x0800_0008, 2, 2, 4));
-    try std.testing.expectEqual(@as(u32, 0x0800_0008), prefetcher.last_prefetched_pc);
-}
-
-test "the prefetch stall leaves the wait alone when disabled" {
-    var prefetcher: Prefetcher = .{};
-    try std.testing.expectEqual(@as(i32, 2), prefetcher.stallData(0x0800_0008, 2, 2, 4));
-}
 
 test "WAITCNT programs the ROM windows and the save bus" {
     var waitstates = Waitstates{};

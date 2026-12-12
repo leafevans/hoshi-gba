@@ -9,7 +9,7 @@
 const std = @import("std");
 const bus_mod = @import("core/bus.zig");
 const cheat_mod = @import("core/cheat.zig");
-const cycle_mod = @import("core/cycle.zig");
+
 const save_mod = @import("core/save.zig");
 const cpu_mod = @import("core/cpu.zig");
 const irq_mod = @import("core/irq.zig");
@@ -23,19 +23,13 @@ pub const max_rom_size = 32 * 1024 * 1024;
 
 pub const Emulator = struct {
     bus: bus_mod.Bus,
-    cpu: cpu_mod.Cpu,
+    cpu: cpu_mod.Core,
     video: video_mod.Video,
     fault: ?Fault,
     dma_stall: u32,
     /// Guest cycles retired so far; used by the tracing tools.
     total_cycles: u64,
     dma_irq: u16,
-    /// The cycle-stepped core; when enabled it executes instead of the
-    /// aggregate CPU.
-    cycle_core: cycle_mod.Core = undefined,
-    /// Run the cycle-stepped core. Experimental: it covers the ARM subset the
-    /// Mode 3 fixture uses.
-    use_cycle_core: bool = false,
     /// GameShark codes the host supplied; evaluated whenever the guest reaches
     /// the hook address the list names. Empty until a host loads one.
     cheats: cheat_mod.Cheat = .{},
@@ -55,7 +49,7 @@ pub const Emulator = struct {
         self.bus = .{ .rom = rom, .bios_prefetch = 0xe129_f000 };
         const detected = save_mod.Save.detect(rom);
         self.bus.save = .{ .kind = detected orelse .sram, .marker_hit = detected != null };
-        self.cpu = .init();
+        self.cpu = .init(&self.bus);
         self.video = .{};
         @memset(&self.video.frame, 0x7fff);
         self.fault = null;
@@ -63,8 +57,6 @@ pub const Emulator = struct {
         self.total_cycles = 0;
         self.dma_irq = 0;
         self.cheats = .{};
-        self.use_cycle_core = false;
-        self.cycle_core = cycle_mod.Core.init(&self.bus);
         self.hook = null;
     }
 
@@ -76,11 +68,6 @@ pub const Emulator = struct {
     /// Set a pressed-button bit mask in KEYINPUT order (bit 0 = A).
     pub fn setKeys(self: *Emulator, pressed: u10) void {
         self.bus.keys = pressed;
-    }
-
-    /// Run the cycle-stepped core instead of the aggregate CPU.
-    pub fn enableCycleCore(self: *Emulator) void {
-        self.use_cycle_core = true;
     }
 
     /// Execute guest instructions until the next frame boundary. On error,
@@ -97,25 +84,20 @@ pub const Emulator = struct {
     fn runToBoundary(self: *Emulator, comptime vblank: bool) cpu_mod.Error!void {
         self.fault = null;
         while (true) {
+            const pc = self.cpu.regs[15];
             if (self.cheats.hook) |at| {
-                if (self.cpu.regs[15] == at) self.cheats.apply(&self.bus, self.bus.keys);
+                if (pc == at) self.cheats.apply(&self.bus, self.bus.keys);
             }
             if (self.hook) |hook| hook(self);
             self.bus.now = self.total_cycles;
             self.bus.scheduler.now = self.total_cycles;
             const old_line = self.bus.vcount;
             const enabled_before = self.bus.timers.enabledMask();
-            const pc = if (self.use_cycle_core) self.cycle_core.regs[15] else self.cpu.regs[15];
             const stalled = self.dma_stall != 0;
             const cycles = if (stalled)
                 @min(self.dma_stall, video_mod.cycles_per_line - self.video.cycle % video_mod.cycles_per_line)
-            else if (self.use_cycle_core)
-                self.cycle_core.step() catch |err| {
-                    self.noteFault(pc);
-                    return err;
-                }
             else
-                self.cpu.step(&self.bus) catch |err| {
+                self.cpu.step() catch |err| {
                     self.noteFault(pc);
                     return err;
                 };
@@ -162,7 +144,10 @@ pub const Emulator = struct {
                         // The DMA already retired; the CPU is halted until the
                         // request becomes deliverable at the absolute deadline.
                         const remaining = at -| self.total_cycles;
-                        self.dma_stall = @as(u32, @intCast(remaining)) + dma_halt_resume_cycles;
+                        // A direct BIOS write still needs the CPU sampling beat;
+                        // DMA has already retired that beat during bus handoff.
+                        const sample: u32 = @intFromBool(!self.bus.halt_from_dma);
+                        self.dma_stall = @as(u32, @intCast(remaining)) + dma_halt_resume_cycles + sample;
                     }
                 }
                 if (completion.cycles == 0) {
@@ -177,7 +162,7 @@ pub const Emulator = struct {
 
     /// Record where a guest fault happened.
     fn noteFault(self: *Emulator, pc: u32) void {
-        const instruction = if (self.use_cycle_core) self.cycle_core.instruction else self.cpu.instruction;
+        const instruction = self.cpu.instruction;
         self.fault = .{ .pc = pc, .instruction = instruction };
     }
 
@@ -213,6 +198,32 @@ pub const Emulator = struct {
         return &self.video.frame;
     }
 };
+
+test "cycle core applies cheats at the active instruction address" {
+    var rom: [0xc0]u8 = @splat(0);
+    rom[0..8].* = .{ 0, 0, 0xa0, 0xe1, 0xfe, 0xff, 0xff, 0xea };
+    const emu = try std.testing.allocator.create(Emulator);
+    defer std.testing.allocator.destroy(emu);
+    try emu.init(&rom);
+    try emu.loadCheats("F8000004 00000101\n02000000 0000007E\n");
+    try emu.runToVBlank();
+    try std.testing.expectEqual(@as(u8, 0x7e), try emu.bus.read(u8, 0x0200_0000));
+}
+
+test "Thumb POP pc with an even address stays in Thumb state" {
+    var rom: [0xc0]u8 = @splat(0);
+    rom[0..8].* = .{ 0, 0xbd, 0, 0, 0x2a, 0x20, 0xfe, 0xe7 };
+    const emu = try std.testing.allocator.create(Emulator);
+    defer std.testing.allocator.destroy(emu);
+    try emu.init(&rom);
+    emu.cpu.cpsr |= 0x20;
+    try emu.bus.write(u32, emu.cpu.regs[13], 0x0800_0004);
+    _ = try emu.cpu.step();
+    try std.testing.expectEqual(@as(u32, 0x0800_0004), emu.cpu.regs[15]);
+    try std.testing.expect(emu.cpu.cpsr & 0x20 != 0);
+    _ = try emu.cpu.step();
+    try std.testing.expectEqual(@as(u32, 42), emu.cpu.regs[0]);
+}
 
 test "cartridge markers select the save device and saves round-trip" {
     var rom: [0x100]u8 = @splat(0);
@@ -297,7 +308,7 @@ test "HBlank DMA IRQ is taken at the next guest instruction boundary" {
     try emu.runFrame();
 
     try std.testing.expectEqual(@as(u32, 1), emu.cpu.regs[5]);
-    try std.testing.expectEqual(cpu_mod.Mode.irq, emu.cpu.currentMode());
+    try std.testing.expectEqual(@as(u32, 0x12), emu.cpu.cpsr & 0x1f);
 }
 
 test "A masked HBlank DMA IRQ keeps its flag and does not interrupt" {
@@ -320,7 +331,7 @@ test "A masked HBlank DMA IRQ keeps its flag and does not interrupt" {
     try emu.runFrame();
 
     try std.testing.expectEqual(@as(u32, 0), emu.cpu.regs[5]);
-    try std.testing.expectEqual(cpu_mod.Mode.system, emu.cpu.currentMode());
+    try std.testing.expectEqual(@as(u32, 0x1f), emu.cpu.cpsr & 0x1f);
     try std.testing.expect(emu.bus.irq_flags & (1 << 11) != 0);
 }
 

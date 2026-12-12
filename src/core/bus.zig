@@ -14,7 +14,6 @@ const sound_mod = @import("sound.zig");
 const save_mod = @import("save.zig");
 const scheduler_mod = @import("scheduler.zig");
 const waitstates_mod = @import("waitstates.zig");
-const fetch_mod = @import("fetch.zig");
 
 pub const rom_base: u32 = 0x0800_0000;
 pub const Error = error{UnmappedAddress};
@@ -85,18 +84,6 @@ pub const Bus = struct {
     dma: dma_mod.Dma = .{},
     timers: timers_mod.Timers = .{},
     waitstates: waitstates_mod.Waitstates = .{},
-    /// Cycle-level cartridge fetch unit used while WAITCNT prefetch is on.
-    fetch_unit: fetch_mod.FetchUnit = .{},
-    /// Last halfword the fetch unit popped, for the CPU to assemble.
-    prefetched_half: u16 = 0,
-    /// Cartridge burst state: whether the next ROM access continues a stream,
-    /// and which ROM window it is streaming from (ares checkBurst/startBurst).
-    cart_burst: bool = false,
-    cart_burst_window: u8 = 0,
-    /// Experimental switch: route cartridge instruction fetches through
-    /// fetch_unit instead of the heuristic credit model.
-    use_fetch_unit: bool = false,
-    prefetch: waitstates_mod.Prefetcher = .{},
     /// Cartridge patches written by the cheat engine, applied on read.
     rom_patch_count: usize = 0,
     rom_patches: [16]RomPatch = @splat(.{}),
@@ -143,9 +130,6 @@ pub const Bus = struct {
     /// Cycles of the current instruction that already reached the timer clock
     /// and the prefetch burst.
     ticked: u32 = 0,
-    /// True while an instruction handler runs, so data accesses tick the
-    /// instruction clock and instruction prefetches do not.
-    in_execution: bool = false,
     /// Absolute cycle at which each channel's pending timer interrupt becomes
     /// deliverable (zero when that channel has no request in flight).
     timer_irq_at: [4]u64 = @splat(0),
@@ -155,6 +139,7 @@ pub const Bus = struct {
     in_dma: bool = false,
     /// A BIOS-service write asked the CPU to halt.
     halt_request: bool = false,
+    halt_from_dma: bool = false,
     /// An IME write unmasked a pending request; the CPU samples it at the next
     /// instruction boundaries, which hw-test's irq-delay case measures.
     ime_unmasked: bool = false,
@@ -172,7 +157,6 @@ pub const Bus = struct {
 
     pub fn advanceTimers(self: *Bus, start: u64, cycles: u32, skip: u4) void {
         self.irq_flags |= self.timers.advanceTimed(cycles, skip, start + timer_repeat_irq_cycles, &self.timer_irq_at);
-        if (self.use_fetch_unit) self.fetch_unit.step(cycles);
     }
 
     fn acknowledgeIrqs(self: *Bus, bits: u16) void {
@@ -241,7 +225,6 @@ pub const Bus = struct {
         if (self.waitstates.prefetch) {
             // The cycle-level unit accounts its own start phase; the legacy
             // credit model needs the one-cycle head start it was tuned with.
-            if (self.use_fetch_unit) return 0;
             return if (seq > 0) -1 else 0;
         }
         return @as(i32, @intCast(self.waitstates.nonseq(self.code_addr, wide))) - @as(i32, @intCast(seq));
@@ -305,7 +288,6 @@ pub const Bus = struct {
     /// Halfword and word reads align the address down; ARM7TDMI rotates
     /// unaligned word reads (handled by the CPU for LDR, or here if needed).
     pub fn read(self: *Bus, comptime T: type, address: u32) Error!T {
-        if (self.use_fetch_unit and self.in_execution and self.waitstates.prefetch and (isRamAddress(address) or isIoAddress(address))) self.tick(1);
         const aligned = address & ~@as(u32, @sizeOf(T) - 1);
         if (self.routesEeprom(aligned)) return @truncate(try self.readEepromHalf());
         if (aligned >= rom_base and aligned < 0x0e00_0000) {
@@ -444,7 +426,11 @@ pub const Bus = struct {
         }
         if (aligned >> 24 == 4) {
             if (sio_mod.isRegister(aligned)) {
+                const was_busy = self.sio.busy();
                 self.writeSio(T, aligned, value);
+                if (self.data_cycle_paid and !was_busy and self.sio.busy()) {
+                    self.sio.remaining += sio_mod.Sio.startup_after_write;
+                }
                 return;
             }
             switch (aligned) {
@@ -525,9 +511,6 @@ pub const Bus = struct {
                 },
                 0x0400_0204 => {
                     self.waitstates.adjust(@truncate(value));
-                    self.prefetch.enabled = self.waitstates.prefetch;
-                    self.prefetch.reset();
-                    self.fetch_unit = .{};
                     return;
                 },
                 0x0400_0208 => {
@@ -547,7 +530,10 @@ pub const Bus = struct {
                             else => @truncate(@as(u32, @truncate(value)) >> 8),
                         };
                         if (halt_cnt) |byte| {
-                            if (byte & 0x80 == 0) self.halt_request = true;
+                            if (byte & 0x80 == 0) {
+                                self.halt_request = true;
+                                self.halt_from_dma = self.in_dma;
+                            }
                         }
                     }
                     return;
@@ -716,7 +702,6 @@ pub const Bus = struct {
     /// serial transfer it starts does not see that cycle.
     pub fn write(self: *Bus, comptime T: type, address: u32, value: T) Error!void {
         try self.writeInner(T, address, value);
-        if (self.use_fetch_unit and self.in_execution and isRamAddress(address)) self.tick(1);
     }
 
     // Display status bits 0-2 map to IF bits 0-2 and enables 3-5.
@@ -738,7 +723,14 @@ pub const Bus = struct {
         return switch (address) {
             0x0400_0000 => self.dispcnt,
             0x0400_0002 => 0,
-            0x0400_0004 => self.dispstat,
+            0x0400_0004 => blk: {
+                // The video loop commits edges after retirement. Sample HBlank
+                // at the data beat without raising IRQ or scheduling DMA twice.
+                if (!self.data_cycle_paid or self.in_dma) break :blk self.dispstat;
+                const video = @import("video.zig");
+                const phase = (self.clock() + self.ticked) % video.cycles_per_line;
+                break :blk if (phase >= video.hblank_start) self.dispstat | 2 else self.dispstat & ~@as(u16, 2);
+            },
             0x0400_0006 => self.vcount,
             0x0400_0008...0x0400_000e => blk: {
                 const idx: u2 = @truncate((address - 0x0400_0008) >> 1);
@@ -842,29 +834,6 @@ pub const Bus = struct {
 
     fn isSram(address: u32) bool {
         return address >> 24 == 0x0e or address >> 24 == 0x0f;
-    }
-
-    pub fn prefetchEnabled(self: *const Bus) bool {
-        return self.waitstates.prefetch;
-    }
-
-    pub fn prefetchSeqWait(self: *const Bus, address: u32) u32 {
-        return self.waitstates.seq(address, false);
-    }
-
-    pub fn prefetchNonseqWait(self: *const Bus, address: u32) u32 {
-        return self.waitstates.nonseq(address, false);
-    }
-
-    /// Halfword the cartridge drives for the prefetch buffer.
-    pub fn readRomHalf(self: *const Bus, address: u32) u16 {
-        const offset = (address -% rom_base) & rom_mirror_mask;
-        if (offset + 2 <= self.rom.len) return std.mem.readInt(u16, self.rom[offset..][0..2], .little);
-        return 0;
-    }
-
-    pub fn pushPrefetched(self: *Bus, half: u16) void {
-        self.prefetched_half = half;
     }
 
     fn vramOffset(address: u32) usize {
@@ -1197,10 +1166,10 @@ test "WAITCNT bit 14 enables the prefetch buffer" {
     const rom: [0xc0]u8 = @splat(0);
     var bus: Bus = .{ .rom = &rom };
     try bus.write(u16, 0x0400_0204, 0x4000);
-    try std.testing.expect(bus.prefetch.enabled);
+    try std.testing.expect(bus.waitstates.prefetch);
     try std.testing.expect(bus.waitstates.prefetch);
     try bus.write(u16, 0x0400_0204, 0x0000);
-    try std.testing.expect(!bus.prefetch.enabled);
+    try std.testing.expect(!bus.waitstates.prefetch);
 }
 
 test "WAITCNT reprograms the ROM window and reads back" {

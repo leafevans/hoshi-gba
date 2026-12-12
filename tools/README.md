@@ -14,22 +14,19 @@ of `zig build test`.
 
 ## Frame dumper
 
+Prefix a mode with `--cheats <file>` to load a decrypted code list.
+
 ```powershell
 zig build frame-dump
 .\zig-out\bin\hoshi_dump_frame.exe --probe path\to\suite.gba 120
 ```
 
-Prefix any mode with `--cycle-model` to run the experimental per-cycle timing
-path, or set `HOSHI_CYCLE_MODEL=1` when a Python runner can only be given a core
-path. The switch is off by default and is described in
-[cycle-core.md](../docs/cycle-core.md). Prefix any mode with
-`--cheats <file>` to load a decrypted GameShark or CodeBreaker list; without a
-list the cheat engine is inert.
-
 The probe sends no input and stops at the requested VBlank sample or at the first
 guest fault, which reports the frame, guest PC, instruction, and address.
 Reaching the frame limit only proves no fault was reported; it does not prove the
 ROM reached its menu or passed a case.
+
+Prefix any mode with `--cheats <file>` to load a decrypted code list.
 
 Modes, in dispatch order:
 
@@ -41,7 +38,7 @@ Modes, in dispatch order:
   to `<log>` and the guest's numeric log to `<log>.log`. The numeric sidecar is
   the complete, untruncated result list, and it is what the timing harness reads.
 - `--trace-pc`, `--trace-timer`, `--trace-timing <steps>`: print frame PCs,
-  timer and IRQ changes, or per-instruction cycle accounting.
+  timer and IRQ changes, or instruction addresses with CPSR and cycle timestamps.
 - `--trace-sio`: compare serial completion with the boundary that observes it,
   reporting the ARM Halt return, IRQ vector, and TM0 stop when observed.
 
@@ -74,7 +71,7 @@ the bundled tests and never downloads a ROM.
 | BIOS math | 615/615 pass |
 | Timer IRQ | 90/90 pass |
 | I/O read | 130/130 pass |
-| Timer count-up | 729/936 pass |
+| Timer count-up | 936/936 pass |
 | Shifter / Carry / Multiply long / SIO read | 140/140, 93/93, 72/72, 90/90 pass |
 | SIO timing | 4/4 pass |
 | Misc edge | 7/12 pass |
@@ -82,8 +79,7 @@ the bundled tests and never downloads a ROM.
 
 Scores are read from the suite's full debug-console matrix, not the truncated
 32 KiB SRAM summary. The table is the default timing model, re-measured on the
-current tree; the experimental cycle model scores differently. The ROM-level
-counts below come from the same build. [timing-model.md](../docs/timing-model.md)
+current tree. The ROM-level counts below come from the same build. [timing-model.md](../docs/timing-model.md)
 covers what the remaining gaps need.
 
 ## gba-tests profiles
@@ -101,8 +97,8 @@ python -B tools/compat/run_jsmolka.py --profile png183 --suite .zig-cache/png183
 | Profile | ROM manifest | Pass | Guest fail | Undetermined |
 | --- | --- | ---: | ---: | ---: |
 | [jsmolka](https://github.com/jsmolka/gba-tests) | [13 ROMs](compat/jsmolka-roms.json) | 8 | 2 | 3 |
-| [Alyosha](https://github.com/alyosha-tas/gba-tests) | [133 ROMs](compat/alyosha-roms.json) | 34 | 86 | 13 |
-| [png183](https://github.com/png183/gba-tests) | [60 ROMs](compat/png183-roms.json) | 13 | 37 | 10 |
+| [Alyosha](https://github.com/alyosha-tas/gba-tests) | [133 ROMs](compat/alyosha-roms.json) | 44 | 78 | 11 |
+| [png183](https://github.com/png183/gba-tests) | [60 ROMs](compat/png183-roms.json) | 15 | 38 | 7 |
 
 These are ROM-level results with the built-in HLE BIOS, not per-instruction
 scores. An unrecognized screen is not a pass. Leave unsafe ROMs in emulation and
@@ -123,8 +119,8 @@ python -B tools/compat/run_screen_suite.py --profile hw-test --suite .zig-cache/
 
 | Profile | ROM manifest | Pass | Guest fail | Undetermined |
 | --- | --- | ---: | ---: | ---: |
-| [NanoBoyAdvance hw-test](https://codeberg.org/nba-emu/hw-test) | [18 ROMs](compat/screen-suite-roms.json) | 8 | 3 | 7 |
-| [Hades-Tests](https://github.com/hades-emu/Hades-Tests) | [10 ROMs](compat/screen-suite-roms.json) | 7 | 3 | 0 |
+| [NanoBoyAdvance hw-test](https://codeberg.org/nba-emu/hw-test) | [18 ROMs](compat/screen-suite-roms.json) | 9 | 2 | 7 |
+| [Hades-Tests](https://github.com/hades-emu/Hades-Tests) | [10 ROMs](compat/screen-suite-roms.json) | 8 | 2 | 0 |
 
 A decrypted code list shipped beside the suite under `cheat/` is loaded
 automatically, and the GS-button ROMs run with SELECT held, which is what Hades

@@ -279,14 +279,19 @@ pub const Dma = struct {
             // the channel's own phase or the following CPU reads.
             const start_delay: u32 = if (ch.startTiming() == 0 and !resumed) 2 else 0;
             const saved_phase = bus.timer_phase;
-            if (start_delay != 0) bus.timer_phase = saved_phase + start_delay;
+            defer bus.timer_phase = saved_phase;
+            if (start_delay != 0) {
+                // The stepped clock stops at the enable write. Sample the timer
+                // after the source read, without advancing the live channel.
+                const read_beat = 1;
+                bus.timer_phase = saved_phase + start_delay + read_beat;
+            }
             var i: u32 = 0;
             bus.in_dma = true;
             defer bus.in_dma = false;
             while (i < ch.internal_count) : (i += 1) {
                 try transferUnit(bus, ch, src_ctrl, dst_ctrl, ch.internal_count - i);
             }
-            bus.timer_phase = saved_phase;
 
             if (units != 0) bus.dma_bus_pending = true;
             if (ch.irqEnabled()) {
@@ -305,6 +310,20 @@ pub const Dma = struct {
         return result;
     }
 };
+
+test "immediate DMA samples after startup and the read beat without advancing the timer" {
+    const std = @import("std");
+    const Bus = @import("bus.zig").Bus;
+    var bus: Bus = .{ .rom = &.{} };
+    bus.timers.writeControl(0, 0x80);
+    bus.dma.writeSad(0, 0x0400_0100);
+    bus.dma.writeDad(0, 0x0300_0000);
+    bus.dma.writeCount(0, 1);
+    bus.dma.writeControl(0, 0x8000);
+    _ = try bus.dma.runPendingWithCpu(&bus);
+    try std.testing.expectEqual(@as(u16, 3), try bus.read(u16, 0x0300_0000));
+    try std.testing.expectEqual(@as(u16, 0), try bus.read(u16, 0x0400_0100));
+}
 
 test "simultaneous HBlank channels sample timers on successive bus grants" {
     const std = @import("std");
@@ -444,10 +463,10 @@ test "overlapping DMA samples the complete OAM word driven by a CPU halfword rea
 test "DMA overlap discards stale CPU data and cancels cleanly" {
     const std = @import("std");
     const Bus = @import("bus.zig").Bus;
-    const Cpu = @import("cpu.zig").Cpu;
+    const Core = @import("cpu.zig").Core;
     const rom = @as([8]u8, .{ 0xc0, 0x46, 0xc0, 0x46, 0xc0, 0x46, 0xc0, 0x46 }); // Thumb NOPs.
     var bus: Bus = .{ .rom = &rom, .code_thumb = true, .dma_bus = 0x51ae_ff24 };
-    var cpu = Cpu.init();
+    var cpu = Core.init(&bus);
     cpu.cpsr |= 1 << 5;
     try bus.write(u16, 0x0400_0204, 0x4014);
     try bus.write(u32, 0x0400_00bc, 0x0400_1000);
@@ -455,7 +474,7 @@ test "DMA overlap discards stale CPU data and cancels cleanly" {
     try bus.write(u32, 0x0400_00c4, 0x8400_0001);
     _ = try bus.dma.runPendingWithCpu(&bus);
     bus.cpu_dma_sample = 0x0823_0619;
-    _ = try cpu.step(&bus);
+    _ = try cpu.step();
     _ = try bus.dma.runPendingWithCpu(&bus);
     try std.testing.expectEqual(@as(u32, 0x51ae_ff24), try bus.read(u32, 0x0200_0000));
 
