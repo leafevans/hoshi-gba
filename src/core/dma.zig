@@ -100,6 +100,7 @@ pub const Dma = struct {
         /// count written while the channel runs only applies at the reload.
         count_latched: bool = false,
         overlaps_cpu: bool = false,
+        continuation: bool = false,
 
         // DMxCNT_H: enable (15), IRQ (14), timing (12-13), 32-bit (10),
         // repeat (9), address control (5-7).
@@ -168,6 +169,7 @@ pub const Dma = struct {
         } else if (!ch.enabled()) {
             self.pending &= ~bit(index);
             ch.count_latched = false;
+            ch.continuation = false;
             ch.overlaps_cpu = false;
         }
     }
@@ -192,6 +194,7 @@ pub const Dma = struct {
         const destination = @as(u32, 0x0400_00a0) + @as(u32, fifo) * 4;
         for (self.channels[1..3], 1..) |*ch, idx| {
             if (!ch.enabled() or ch.startTiming() != 3 or ch.internal_dst != destination) continue;
+            if (ch.continuation) continue;
             ch.internal_count = 4;
             self.pending |= bit(@intCast(idx));
         }
@@ -230,14 +233,19 @@ pub const Dma = struct {
 
     /// Execute pending channels in priority order and account for modeled stalls.
     pub fn runPendingTimed(self: *Dma, bus: anytype) !Completion {
-        return self.runPendingMode(bus, false);
+        return self.runPendingMode(bus, false, false);
     }
 
     pub fn runPendingWithCpu(self: *Dma, bus: anytype) !Completion {
-        return self.runPendingMode(bus, true);
+        return self.runPendingMode(bus, true, false);
     }
 
-    fn runPendingMode(self: *Dma, bus: anytype, allow_overlap: bool) !Completion {
+    /// Only the frame loop advances video and FIFO requests between grants.
+    pub fn runFrameGrant(self: *Dma, bus: anytype) !Completion {
+        return self.runPendingMode(bus, true, true);
+    }
+
+    fn runPendingMode(self: *Dma, bus: anytype, comptime allow_overlap: bool, comptime frame_grant: bool) !Completion {
         var result: Completion = .{};
         for (&self.channels, 0..) |*ch, idx| {
             if (!self.isPending(@intCast(idx))) continue;
@@ -256,7 +264,8 @@ pub const Dma = struct {
                 (bus.code_thumb and bus.waitstates.prefetch and (bus.waitstates.raw & 0x10) != 0);
             // An immediate transfer that uses an already-prefetched CPU slot
             // samples an undriven I/O source after that slot completes.
-            const overlap = allow_overlap and hidden and bus.code_thumb and
+            const continuing = ch.continuation;
+            const overlap = allow_overlap and !continuing and hidden and
                 ch.startTiming() == 0 and @TypeOf(bus.*).unmappedDmaIo(ch.internal_src);
             if (overlap and !ch.overlaps_cpu) {
                 ch.overlaps_cpu = true;
@@ -265,7 +274,12 @@ pub const Dma = struct {
             const resumed = ch.overlaps_cpu;
             if (resumed) {
                 ch.overlaps_cpu = false;
-                if (bus.cpu_dma_sample) |sample| bus.dma_bus = sample;
+                if (bus.cpu_dma_sample) |sample| {
+                    bus.dma_bus = sample;
+                } else if (!bus.code_thumb and bus.code_addr >> 24 == 3) {
+                    // The next ARM fetch drives IWRAM on the DMA start beat.
+                    bus.dma_bus = try bus.read(u32, bus.code_addr +% 12);
+                }
             }
             self.pending &= ~bit(@intCast(idx));
             const start_src = ch.internal_src;
@@ -276,7 +290,7 @@ pub const Dma = struct {
             // An immediate transfer starts two cycles after the enable retires.
             // A timer read inside it already sees those cycles, without moving
             // the channel's own phase or the following CPU reads.
-            const start_delay: u32 = if (ch.startTiming() == 0 and !resumed) 2 else 0;
+            const start_delay: u32 = if (ch.startTiming() == 0 and !resumed and !continuing) 2 else 0;
             const saved_phase = bus.timer_phase;
             defer bus.timer_phase = saved_phase;
             if (start_delay != 0) {
@@ -290,12 +304,18 @@ pub const Dma = struct {
             defer bus.in_dma = false;
             const channel_bit = bit(@intCast(idx));
             const higher_priority = channel_bit - 1;
+            // Yield at beat boundaries only if a higher-priority peripheral
+            // channel can become ready while this grant stalls the CPU.
+            const interruptible = frame_grant and !hidden and !resumed and units > 1 and
+                for (self.channels[0..idx]) |other| {
+                    if (other.enabled() and other.startTiming() != 0) break true;
+                } else false;
             while (i < units) {
                 try transferUnit(bus, ch, src_ctrl, dst_ctrl, wide, units - i);
                 i += 1;
                 // A control-register write can grant a higher priority channel
                 // the next beat. transferUnit has already advanced both addresses.
-                if (allow_overlap and self.pending & higher_priority != 0) break;
+                if (interruptible or (allow_overlap and self.pending & higher_priority != 0)) break;
             }
             const preempted = i < units;
             if (i != 0 and !hidden and !resumed) {
@@ -312,10 +332,11 @@ pub const Dma = struct {
                 const touches_ram = start_src < 0x0800_0000 or start_dst < 0x0800_0000;
                 const finish: u32 = if (touches_ram and !handoff and !preempted) 2 else 0;
                 const correction = if (preempted) 0 else slotCorrection(bus, start_src, start_dst);
-                const base = first + (i - 1) * streaming + finish;
+                const base = (if (continuing) streaming else first) + (i - 1) * streaming + finish;
                 result.cycles += if (correction >= 0) base + @as(u32, @intCast(correction)) else base -| @as(u32, @intCast(-correction));
             }
             if (i != 0) bus.dma_bus_pending = true;
+            ch.continuation = preempted;
             if (preempted) {
                 ch.internal_count = units - i;
                 self.pending |= channel_bit;
@@ -337,6 +358,60 @@ pub const Dma = struct {
         return result;
     }
 };
+
+test "display edges preempt a DMA burst between beats without retiring its IRQ" {
+    const std = @import("std");
+    const Bus = @import("bus.zig").Bus;
+    const video = @import("video.zig");
+    for ([_]u2{ 1, 2 }) |timing| {
+        var bus: Bus = .{ .rom = &.{} };
+        var screen: video.Video = .{ .cycle = if (timing == 1) video.screen_height * video.cycles_per_line - 1 else video.hblank_start + 1 };
+        const dma = &bus.dma;
+        dma.writeSad(0, 0x0300_0000);
+        dma.writeDad(0, 0x0300_0020);
+        dma.writeCount(0, 1);
+        dma.writeControl(0, 0xc400 | (@as(u16, timing) << 12));
+        try bus.write(u32, 0x0300_0040, 0x1122_3344);
+        try bus.write(u32, 0x0300_0044, 0x5566_7788);
+        dma.writeSad(3, 0x0300_0040);
+        dma.writeDad(3, 0x0300_0000);
+        dma.writeCount(3, 2);
+        dma.writeControl(3, 0xc400);
+        const first = try dma.runFrameGrant(&bus);
+        try std.testing.expectEqual(@as(u16, 0), first.irq_mask);
+        try std.testing.expectEqual(@as(u32, 0), try bus.read(u32, 0x0300_0004));
+        _ = screen.advance(&bus, first.cycles);
+        const high = try dma.runFrameGrant(&bus);
+        try std.testing.expectEqual(irq_mod.dma(0), high.irq_mask);
+        try std.testing.expectEqual(@as(u32, 0x1122_3344), try bus.read(u32, 0x0300_0020));
+        const last = try dma.runFrameGrant(&bus);
+        try std.testing.expectEqual(irq_mod.dma(3), last.irq_mask);
+        try std.testing.expectEqual(@as(u32, 0x5566_7788), try bus.read(u32, 0x0300_0004));
+        try std.testing.expectEqual(@as(u32, 6), first.cycles + last.cycles);
+    }
+}
+
+test "FIFO refill takes priority over a suspended DMA3 burst" {
+    const std = @import("std");
+    const Bus = @import("bus.zig").Bus;
+    var bus: Bus = .{ .rom = &.{} };
+    const dma = &bus.dma;
+    dma.writeSad(1, 0x0300_0100);
+    dma.writeDad(1, 0x0400_00a0);
+    dma.writeControl(1, 0xb200);
+    dma.writeSad(3, 0x0300_0000);
+    dma.writeDad(3, 0x0300_0020);
+    dma.writeCount(3, 3);
+    dma.writeControl(3, 0xc400);
+    _ = try dma.runFrameGrant(&bus);
+    dma.requestFifo(0);
+    _ = try dma.runFrameGrant(&bus);
+    try std.testing.expectEqual(@as(usize, 16), bus.sound.fifo[0].count);
+    try std.testing.expectEqual(@as(u32, 2), dma.channels[3].internal_count);
+    dma.writeControl(3, 0);
+    try std.testing.expect(!dma.channels[3].continuation);
+    try std.testing.expectEqual(@as(u4, 0), dma.pending);
+}
 
 test "DMA3 yields to DMA0 enabled by its first write and resumes at the next word" {
     const std = @import("std");
@@ -551,6 +626,25 @@ test "overlapping DMA samples the complete OAM word driven by a CPU halfword rea
     try std.testing.expectEqual(@as(u16, 0x0619), try bus.readCpuHalf(0x0700_0004));
     _ = try bus.dma.runPendingWithCpu(&bus);
     try std.testing.expectEqual(@as(u32, 0x0823_0619), try bus.read(u32, 0x0200_0000));
+}
+
+test "immediate DMA from undriven IO samples the next IWRAM instruction fetch" {
+    const std = @import("std");
+    const Bus = @import("bus.zig").Bus;
+    const Core = @import("cpu.zig").Core;
+    var bus: Bus = .{ .rom = &.{}, .code_addr = 0x0300_0000, .dma_bus = 0xdead_beef };
+    var cpu = Core.init(&bus);
+    cpu.regs[15] = 0x0300_0004;
+    try bus.write(u32, 0x0300_0004, 0xe1a0_0000);
+    try bus.write(u32, 0x0300_0010, 0xe1a0_4004);
+    bus.dma.writeSad(0, 0x0400_1000);
+    bus.dma.writeDad(0, 0x0200_0000);
+    bus.dma.writeCount(0, 1);
+    bus.dma.writeControl(0, 0x8400);
+    _ = try bus.dma.runPendingWithCpu(&bus);
+    _ = try cpu.step();
+    _ = try bus.dma.runPendingWithCpu(&bus);
+    try std.testing.expectEqual(@as(u32, 0xe1a0_4004), try bus.read(u32, 0x0200_0000));
 }
 
 test "DMA overlap discards stale CPU data and cancels cleanly" {
