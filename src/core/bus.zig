@@ -93,6 +93,7 @@ pub const Bus = struct {
     dma_bus: u32 = 0,
     /// DMA leaves its final value visible to the first resumed CPU step.
     dma_bus_pending: bool = false,
+    fifo_ready: [2]?u64 = @splat(null),
     /// Internal data bus driven by this CPU step, separate from instruction fetch.
     cpu_dma_sample: ?u32 = null,
     /// mGBA debug console: the guest enables it with 0xC0DE, writes text to
@@ -158,7 +159,16 @@ pub const Bus = struct {
 
     pub fn advanceTimers(self: *Bus, start: u64, cycles: u32, skip: u4) void {
         self.irq_flags |= self.timers.advanceTimed(cycles, skip, start + timer_repeat_irq_cycles, &self.timer_irq_at);
-        self.sound.clockFifos(self.timers.sound_overflows);
+        const wraps = self.timers.sound_overflows;
+        self.sound.clockFifos(wraps);
+        if (wraps[0] != 0 or wraps[1] != 0) {
+            inline for (0..2) |fifo| {
+                if (self.fifo_ready[fifo] == null and self.sound.refillEdge(fifo, wraps)) {
+                    const fifo_start_cycles = 3;
+                    self.fifo_ready[fifo] = start + cycles + fifo_start_cycles;
+                }
+            }
+        }
     }
 
     /// Deliver FIFO clocks before mixing the sample at the end of each slice.
@@ -777,8 +787,10 @@ pub const Bus = struct {
             0x0400_0206, 0x0400_0302 => 0,
             // POSTFLG reports the boot flag; HALTCNT is write-only.
             0x0400_0300 => 1,
-            // Unimplemented I/O reads as open bus, like hardware.
-            else => self.open_bus,
+            else => if (self.dma_bus_pending and unmappedDmaIo(address))
+                prefetchRead(u16, self.dma_bus, address)
+            else
+                self.open_bus,
         };
     }
 
@@ -881,6 +893,27 @@ fn mergeHalf(current: u16, comptime T: type, byte_index: u32, value: anytype) u1
         (current & 0xff00) | byte
     else
         (current & 0x00ff) | (@as(u16, byte) << 8);
+}
+
+test "a primed sound FIFO keeps its first refill deadline across repeated wraps" {
+    var bus: Bus = .{ .rom = &.{} };
+    bus.sound.writeHalf(0x0400_0084, 0x80);
+    bus.sound.writeHalf(0x0400_00a0, 0x1234);
+    bus.sound.writeHalf(0x0400_00a0, 0x5678);
+    bus.timers.writeReload(0, 0xffff);
+    bus.timers.writeControl(0, 0x80);
+    bus.tick(1);
+    try std.testing.expectEqual(@as(?u64, 4), bus.fifo_ready[0]);
+    bus.tick(1);
+    try std.testing.expectEqual(@as(?u64, 4), bus.fifo_ready[0]);
+    try std.testing.expectEqual(@as(?u64, null), bus.fifo_ready[1]);
+}
+
+test "unmapped IO reads both lanes of the pending DMA word" {
+    var bus: Bus = .{ .rom = &.{}, .dma_bus = 0x1234_abcd, .dma_bus_pending = true, .open_bus = 0x5555 };
+    try std.testing.expectEqual(@as(u32, 0x1234_abcd), try bus.read(u32, 0x0400_1000));
+    bus.dma_bus_pending = false;
+    try std.testing.expectEqual(@as(u32, 0x5555_5555), try bus.read(u32, 0x0400_1000));
 }
 
 test "direct sound consumes every timer overflow across a long clock advance" {

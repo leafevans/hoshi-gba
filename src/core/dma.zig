@@ -335,7 +335,7 @@ pub const Dma = struct {
                 const base = (if (continuing) streaming else first) + (i - 1) * streaming + finish;
                 result.cycles += if (correction >= 0) base + @as(u32, @intCast(correction)) else base -| @as(u32, @intCast(-correction));
             }
-            if (i != 0) bus.dma_bus_pending = true;
+            if (i != 0) bus.dma_bus_pending = !@TypeOf(bus.*).unmappedDmaIo(start_src);
             ch.continuation = preempted;
             if (preempted) {
                 ch.internal_count = units - i;

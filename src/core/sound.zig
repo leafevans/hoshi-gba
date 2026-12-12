@@ -509,6 +509,14 @@ pub const Sound = struct {
         }
     }
 
+    // The output mixer does not gate DMA requests from a clocked FIFO.
+    pub fn refillEdge(self: *const Sound, comptime channel: u1, overflows: [2]u32) bool {
+        const timer: u1 = @truncate(self.control[1] >> (6 + @as(u4, channel)));
+        const queue = &self.fifo[channel];
+        return self.control[2] & 0x80 != 0 and overflows[timer] != 0 and
+            (queue.enabled or queue.count != 0) and queue.count <= fifo_low_water;
+    }
+
     /// True while the direct-sound FIFO needs its DMA refill.
     pub fn fifoNeedsRefill(self: *const Sound, channel: usize) bool {
         return self.fifo[channel].enabled and self.fifo[channel].count <= fifo_low_water;

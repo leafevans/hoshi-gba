@@ -114,9 +114,13 @@ pub const Emulator = struct {
                 self.bus.sio.advance(unticked_cycles);
             }
             if (self.bus.sio.takeIrq()) self.bus.irq_flags |= irq_mod.serial;
-            // Direct sound refills its FIFO with DMA1/2 in "special" timing.
             inline for (0..2) |fifo| {
-                if (self.bus.sound.fifoNeedsRefill(fifo)) self.bus.dma.requestFifo(fifo);
+                if (self.bus.fifo_ready[fifo]) |at| {
+                    if (self.total_cycles >= at) {
+                        self.bus.fifo_ready[fifo] = null;
+                        self.bus.dma.requestFifo(fifo);
+                    }
+                } else if (self.bus.sound.fifoNeedsRefill(fifo)) self.bus.dma.requestFifo(fifo);
             }
             const wrapped = self.video.advance(&self.bus, cycles);
             if (stalled) {
