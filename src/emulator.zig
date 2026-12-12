@@ -110,15 +110,7 @@ pub const Emulator = struct {
             self.bus.timer_write_charge = 0;
             self.bus.timer_phase = 0;
             const started = self.bus.timers.enabledMask() & ~enabled_before;
-            if (ticked == 0) {
-                self.bus.advanceTimers(self.bus.clock() + charge, cycles -| charge, started);
-            } else {
-                self.bus.advanceTimers(self.bus.clock() + ticked, (cycles -| ticked) -| charge, started);
-            }
-            // Direct sound plays one FIFO sample per selected timer overflow.
-            if (self.bus.timers.last_overflows & 1 != 0) self.bus.sound.timerOverflow(0);
-            if (self.bus.timers.last_overflows & 2 != 0) self.bus.sound.timerOverflow(1);
-            self.bus.sound.advance(unticked_cycles);
+            self.bus.advanceAudioTimers(self.bus.clock() + ticked + charge, unticked_cycles -| charge, started);
             self.bus.sio.advance(unticked_cycles);
             if (self.bus.sio.takeIrq()) self.bus.irq_flags |= irq_mod.serial;
             // Direct sound refills its FIFO with DMA1/2 in "special" timing.

@@ -157,6 +157,20 @@ pub const Bus = struct {
 
     pub fn advanceTimers(self: *Bus, start: u64, cycles: u32, skip: u4) void {
         self.irq_flags |= self.timers.advanceTimed(cycles, skip, start + timer_repeat_irq_cycles, &self.timer_irq_at);
+        for (self.timers.sound_overflows, 0..) |count, timer| {
+            for (0..count) |_| self.sound.timerOverflow(timer);
+        }
+    }
+
+    /// Deliver FIFO clocks before mixing the sample at the end of each slice.
+    pub fn advanceAudioTimers(self: *Bus, start: u64, cycles: u32, skip: u4) void {
+        var elapsed: u32 = 0;
+        while (elapsed < cycles) {
+            const slice = @min(cycles - elapsed, self.sound.cyclesToSample());
+            self.advanceTimers(start + elapsed, slice, skip);
+            self.sound.advance(slice);
+            elapsed += slice;
+        }
     }
 
     fn acknowledgeIrqs(self: *Bus, bits: u16) void {
@@ -205,12 +219,11 @@ pub const Bus = struct {
         if (cycles == 0) return;
         const start = self.clock() + self.ticked;
         if (self.timer_start_pending != 0) {
-            self.advanceTimers(start, 1, self.timer_start_pending);
+            self.advanceAudioTimers(start, 1, self.timer_start_pending);
             self.timer_start_pending = 0;
-            if (cycles > 1) self.advanceTimers(start + 1, cycles - 1, 0);
-        } else self.advanceTimers(start, cycles, 0);
+            if (cycles > 1) self.advanceAudioTimers(start + 1, cycles - 1, 0);
+        } else self.advanceAudioTimers(start, cycles, 0);
         self.sio.advance(cycles);
-        self.sound.advance(cycles);
         self.ticked +|= cycles;
     }
 
@@ -562,7 +575,7 @@ pub const Bus = struct {
                 },
                 0x0400_0100...0x0400_010e => {
                     if (!self.data_cycle_paid and self.timer_write_charge == 0) {
-                        self.advanceTimers(self.clock(), 1, 0);
+                        self.advanceAudioTimers(self.clock(), 1, 0);
                         self.timer_write_charge = 1;
                     }
                     const idx: u2 = @truncate((aligned - 0x0400_0100) >> 2);
@@ -880,6 +893,40 @@ fn mergeHalf(current: u16, comptime T: type, byte_index: u32, value: anytype) u1
         (current & 0xff00) | byte
     else
         (current & 0x00ff) | (@as(u16, byte) << 8);
+}
+
+test "direct sound consumes every timer overflow across a long clock advance" {
+    var bus: Bus = .{ .rom = &.{} };
+    bus.sound.writeHalf(0x0400_0082, 0x0400);
+    bus.sound.writeHalf(0x0400_00a0, 0x0201);
+    bus.sound.writeHalf(0x0400_00a0, 0x0403);
+    bus.timers.writeReload(0, 0xfffe);
+    bus.timers.writeControl(0, 0x80);
+    bus.tick(7);
+    try std.testing.expectEqual(@as(usize, 1), bus.sound.fifo[0].count);
+    try std.testing.expectEqual(@as(i8, 3), bus.sound.fifo[0].current);
+}
+
+test "cascaded direct sound emits the same samples in bulk and single cycles" {
+    var bus: Bus = .{ .rom = &.{} };
+    var expected: [4]i16 = undefined;
+    for ([_]u32{ 1, 1024 }) |stride| {
+        bus.sound = .{};
+        bus.timers = .{};
+        bus.beginInstruction();
+        bus.sound.writeHalf(0x0400_0084, 0x0080);
+        bus.sound.writeHalf(0x0400_0082, 0x064c);
+        bus.sound.writeHalf(0x0400_00a0, 0xc040);
+        bus.timers.writeReload(0, 0xff00);
+        bus.timers.writeControl(0, 0x80);
+        bus.timers.writeReload(1, 0xfffe);
+        bus.timers.writeControl(1, 0x84);
+        for (0..1024 / stride) |_| bus.tick(stride);
+        var samples: [4]i16 = undefined;
+        try std.testing.expectEqual(samples.len, bus.sound.readSamples(&samples));
+        try std.testing.expect(samples[0] > 0 and samples[2] < 0);
+        if (stride == 1) expected = samples else try std.testing.expectEqualSlices(i16, &expected, &samples);
+    }
 }
 
 test "BG control and scroll registers accept halfword, byte, and word writes" {

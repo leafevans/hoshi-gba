@@ -245,6 +245,10 @@ pub const Sound = struct {
         self.noise.enabled = (self.channels[14] & 0x8000) != 0;
     }
 
+    pub fn cyclesToSample(self: *const Sound) u32 {
+        return cycles_per_sample - self.sample_accumulator;
+    }
+
     /// Advance guest time: step the frame sequencer and emit samples.
     pub fn advance(self: *Sound, cycles: u32) void {
         self.sequencer_cycles_elapsed += cycles;

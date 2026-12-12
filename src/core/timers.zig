@@ -11,9 +11,8 @@ const irq_mod = @import("irq.zig");
 
 pub const Timers = struct {
     channels: [4]Channel = @splat(.{}),
-    /// Channels that overflowed during the last advance, one bit each. Direct
-    /// sound clocks its FIFOs from timer 0/1 overflows.
-    last_overflows: u4 = 0,
+    /// Only TM0 and TM1 can clock direct sound. Preserve repeated wraps.
+    sound_overflows: [2]u32 = @splat(0),
     /// Timer IRQ bits raised by the last `writeControl` enable edge.
     edge_irq: u16 = 0,
 
@@ -156,7 +155,7 @@ pub const Timers = struct {
     pub fn advanceTimed(self: *Timers, cycles: u32, skip: u4, delivery_base: u64, deadlines: ?*[4]u64) u16 {
         var irq_mask: u16 = 0;
         var prev_overflows: u32 = 0;
-        self.last_overflows = 0;
+        self.sound_overflows = @splat(0);
 
         for (&self.channels, 0..) |*ch, idx| {
             var overflows: u32 = 0;
@@ -189,7 +188,7 @@ pub const Timers = struct {
             }
 
             if (overflows > 0) {
-                self.last_overflows |= @as(u4, 1) << @as(u2, @intCast(idx));
+                if (idx < self.sound_overflows.len) self.sound_overflows[idx] = overflows;
                 if (ch.irqEnabled()) irq_mask |= irq_mod.timer(@intCast(idx));
             }
             prev_overflows = overflows;
@@ -248,7 +247,7 @@ test "phased reads see prescaler carry and cascade without mutating timers" {
     try std.testing.expectEqual(@as(u16, 0xffff), timers.readHalfPhase(1, false, 1));
     try std.testing.expectEqual(@as(u16, 0xfffe), timers.readHalfPhase(1, false, 65));
     try std.testing.expectEqual(@as(u16, 0xfffe), timers.readHalf(1, false));
-    try std.testing.expectEqual(@as(u4, 0), timers.last_overflows);
+    try std.testing.expectEqual([2]u32{ 0, 0 }, timers.sound_overflows);
 
     timers.writeControl(0, 0);
     timers.writeReload(0, 12);
