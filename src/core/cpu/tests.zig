@@ -1197,6 +1197,20 @@ test "normal serial START stays asserted through divider startup and the bit clo
     try std.testing.expect(bus.sio.takeIrq());
 }
 
+test "ROM Halt does not poll past HBlank when the fetch crosses the edge" {
+    const rom = [_]u8{ 0x02, 0xdf };
+    var bus: Bus = .{ .rom = &rom, .ie = irq_mod.hblank, .dispstat = 0x10 };
+    var core = Core.init(&bus);
+    registers.setThumb(&core, true);
+    const fetch = 1 + bus.waitstates.nonseq(bus_mod.rom_base, false);
+    bus.scheduler.now = video_mod.hblank_start - 1;
+    try std.testing.expectEqual(fetch, try core.step());
+    try std.testing.expectEqual(bus_mod.rom_base, core.regs[15]);
+    bus.beginInstruction();
+    bus.scheduler.now = video_mod.hblank_start + 1;
+    try std.testing.expectEqual(1 + bus.waitstates.seq(bus_mod.rom_base, false) + 3, try core.step());
+}
+
 test "Halt polls stop at the serial and HBlank edges" {
     var bus: Bus = .{ .rom = &.{}, .ie = irq_mod.serial };
     var core = Core.init(&bus);

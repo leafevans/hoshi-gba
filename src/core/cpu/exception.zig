@@ -123,8 +123,13 @@ pub fn biosCall(self: *Core, comment: u8, cycles: *u32) Error!void {
                     if (self.bus.sio.irq) wait = 0;
                 }
                 if (self.bus.ie & irq_mod.hblank != 0 and self.bus.dispstat & 0x10 != 0) {
-                    const phase: u32 = @intCast((self.bus.clock() + self.bus.ticked) % video_mod.cycles_per_line);
-                    if (phase <= video_mod.hblank_start) wait = @min(wait, video_mod.hblank_start - phase);
+                    // Video commits edges at retirement, so include the fetch in the window.
+                    const phase: u32 = @intCast(bus.clock() % video_mod.cycles_per_line);
+                    const until_edge = if (phase < video_mod.hblank_start)
+                        video_mod.hblank_start - phase
+                    else
+                        video_mod.cycles_per_line - phase + video_mod.hblank_start;
+                    wait = @min(wait, until_edge -| bus.ticked);
                 }
                 self.charge(cycles, wait);
                 return;
