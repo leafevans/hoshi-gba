@@ -149,9 +149,117 @@ def cheat_file(suite, name):
     return None
 
 
-def run_rom(core, rom, frame_path, frames, cheats, key_mask=0):
+STATUS_ROM = "ppu/status-irq-dma/status-irq-dma.gba"
+
+
+STATUS_PAGES = {
+    "dispstat": ("HBLANK=0", "HBLANK=1", "VBLANK=0", "VBLANK=1", "VMATCH=1"),
+    "vcount": ("VCOUNT INC",),
+    "if": ("HBLANK", "VBLANK", "VMATCH"),
+    "dma": ("HBLANK DMA", "VBLANK DMA", "VIDEO DMA"),
+}
+
+
+def classify_status_page(lines, page) -> dict:
+    labels = STATUS_PAGES[page]
+    rows = []
+    for line in lines:
+        match = re.fullmatch(r"([^:]+): (PASS|FAIL) +(-?[0-9]+)", line.strip())
+        if match:
+            rows.append(match.groups())
+    if sorted(label for label, _, _ in rows) != sorted(labels):
+        return {
+            "status": "undetermined",
+            "reason": "incomplete or duplicate status results",
+        }
+    result = classify(lines)
+    result["passed"] = sum(status == "PASS" for _, status, _ in rows)
+    result["total"] = len(labels)
+    result["cycles"] = {label: int(value) for label, _, value in rows}
+    return result
+
+
+PAGE_FRAMES = {"dispstat": 2200, "vcount": 450, "if": 1500, "dma": 450}
+
+
+RAM_ROM = "ppu/ram-access-timing/ram-access-timing.gba"
+RAM_CASES = {"mode0-bg0-4bpp": (0, 3), "mode3": (2, 1), "mode4": (3, 1), "mode5": (4, 1)}
+RAM_CYCLES = 1231
+
+
+def ram_sample(data: bytes, reference=None) -> dict:
+    samples = data[:RAM_CYCLES]
+    if len(samples) != RAM_CYCLES or not set(samples) <= {0, 1}:
+        return {"status": "undetermined", "reason": "incomplete or invalid SRAM capture"}
+    result = {
+        "cycles": len(samples),
+        "stalls": sum(samples),
+        "sha256": hashlib.sha256(samples).hexdigest(),
+    }
+    if reference is None:
+        return dict(result, status="undetermined", reason="hardware reference required")
+    expected = reference[:RAM_CYCLES]
+    if len(expected) != RAM_CYCLES or not set(expected) <= {0, 1}:
+        raise ValueError("invalid hardware SRAM reference")
+    # The guest records cycles 1 through 1231 at byte offsets 0 through 1230.
+    differences = [i for i, (a, b) in enumerate(zip(samples, expected), 1) if a != b]
+    return dict(result, status="fail" if differences else "pass",
+                reference_sha256=hashlib.sha256(expected).hexdigest(),
+                different_cycles=len(differences),
+                first_difference=differences[0] if differences else None)
+
+
+def run_ram_pages(core, rom, out, reference_dir=None):
+    pages = {}
+    for name, (index, confirmations) in RAM_CASES.items():
+        save = out / (name + ".sav")
+        reference = (reference_dir / save.name).read_bytes() if reference_dir else None
+        keys = [0] * 15 + [128, 0, 0] * index + [1, 0, 0, 0] * confirmations + [0] * 1350
+        code = subprocess.run([str(core), "--sram", str(rom), str(save), *map(str, keys)], check=False).returncode
+        if code:
+            pages[name] = {"status": "runner-error", "exit_code": code}
+        else:
+            pages[name] = ram_sample(save.read_bytes(), reference)
+    states = {p["status"] for p in pages.values()}
+    status = next((s for s in ("runner-error", "fail", "undetermined") if s in states), "pass")
+    return {"status": status, "pages": pages}
+
+
+def run_status_pages(core, rom, out):
+    pages = {}
+    data = rom.read_bytes()
+    for page, frames in PAGE_FRAMES.items():
+        frame = out / f"{page}.rgb555"
+        code = run_rom(core, rom, frame, frames, None, page=page)
+        if code:
+            pages[page] = {"status": "runner-error", "exit_code": code}
+            continue
+        cells = cell_glyphs(frame.read_bytes())
+        font = find_font(data, cells)
+        lines = decode(cells, font) if font else []
+        pages[page] = {**classify_status_page(lines, page), "text": "\n".join(lines).strip()}
+    return summarize_pages(pages)
+
+
+def summarize_pages(pages):
+    states = {value["status"] for value in pages.values()}
+    if pages.keys() != STATUS_PAGES.keys():
+        states.add("undetermined")
+    status = next((s for s in ("runner-error", "fail", "undetermined") if s in states), "pass")
+    return {
+        "status": status,
+        "passed": sum(result.get("passed", 0) for result in pages.values()),
+        "total": sum(map(len, STATUS_PAGES.values())),
+        "pages": pages,
+    }
+
+
+def run_rom(core, rom, frame_path, frames, cheats, key_mask=0, *, page=None):
     """Run one ROM; a guest fault leaves no frame and is reported by the caller."""
     keys = [str(key_mask)] * frames
+    if page:
+        index = list(STATUS_PAGES).index(page)
+        keys = ["0"] * 15 + ["128", "0", "0"] * index + ["1", "0", "0", "0"] + keys
     prefix = ["--cheats", str(cheats)] if cheats else []
     completed = subprocess.run(
         [str(core), *prefix, str(rom), str(frame_path), *keys],
@@ -218,7 +326,32 @@ def main():
         action="store_true",
         help="compare pinned hw-test PNGs (requires Pillow)",
     )
+    menu = parser.add_mutually_exclusive_group()
+    menu.add_argument(
+        "--status-page",
+        choices=[*STATUS_PAGES, "all"],
+        help="select hw-test page before waiting --frames",
+    )
+    menu.add_argument(
+        "--status-dma",
+        dest="status_page",
+        action="store_const",
+        const="dma",
+        help="alias for --status-page dma",
+    )
+    menu.add_argument("--ram-pages", action="store_true", help="capture four RAM timing SRAM traces")
+    parser.add_argument("--ram-reference", type=pathlib.Path, help="directory of matching hardware SRAM traces")
     args = parser.parse_args()
+    if args.ram_reference and not args.ram_pages:
+        parser.error("--ram-reference requires --ram-pages")
+    if args.ram_pages:
+        if args.profile != "hw-test" or args.only not in (None, RAM_ROM):
+            parser.error("--ram-pages requires hw-test and the ram-access-timing ROM")
+        args.only = RAM_ROM
+    if args.status_page:
+        if args.profile != "hw-test" or args.only not in (None, STATUS_ROM):
+            parser.error("status pages require hw-test and the status-irq-dma ROM")
+        args.only = STATUS_ROM
     references = {}
     if args.compare_frames and args.profile == "hw-test":
         references = json.loads(
@@ -244,6 +377,12 @@ def main():
         rom = suite / name
         if sha256(rom) != digest:
             raise ValueError(f"ROM SHA-256 mismatch: {name}")
+        if args.ram_pages:
+            results[name] = run_ram_pages(core, rom, args.out, args.ram_reference)
+            continue
+        if args.status_page == "all":
+            results[name] = run_status_pages(core, rom, args.out)
+            continue
         frame_path = args.out / (name.replace("/", "--") + ".rgb555")
         exit_code = run_rom(
             core,
@@ -252,6 +391,7 @@ def main():
             args.frames,
             cheat_file(suite, name),
             ROM_KEYS.get(rom.name, 0),
+            page=args.status_page,
         )
         if exit_code != 0:
             results[name] = {"status": "runner-error", "exit_code": exit_code}
@@ -270,21 +410,27 @@ def main():
             frame_path.unlink()
             continue
         lines = decode(cells, table)
-        verdict = classify(lines)
+        verdict = (
+            classify_status_page(lines, args.status_page)
+            if args.status_page
+            else classify(lines)
+        )
         verdict["text"] = "\n".join(lines).strip()
         results[name] = verdict
-        frame_path.unlink()
+        if not args.status_page:
+            frame_path.unlink()
 
     summary = {"pass": 0, "fail": 0, "undetermined": 0, "runner-error": 0}
     for verdict in results.values():
         summary[verdict["status"]] += 1
     report = {
         "profile": args.profile,
+        "input_mode": "ram-pages" if args.ram_pages else f"status-{args.status_page}" if args.status_page else "default",
         "repo": entry["repo"],
         "commit": entry["commit"],
         "revision": args.revision,
         "core_sha256": sha256(core),
-        "frames": args.frames,
+        "frames": 1350 if args.ram_pages else PAGE_FRAMES if args.status_page == "all" else args.frames,
         "results": results,
         "summary": summary,
     }

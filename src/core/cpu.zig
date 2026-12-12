@@ -64,7 +64,8 @@ pub const Core = struct {
         // data bus. Retire the DMA latch after a data access or an internal fetch.
         self.bus.cpu_dma_sample = null;
         self.data_accessed = false;
-        defer if (self.data_accessed or self.bus.code_addr < bus_mod.rom_base) {
+        const fallthrough = self.regs[15] +% (if (self.cpsr & 0x20 != 0) @as(u32, 2) else 4);
+        defer if (self.data_accessed or self.bus.code_addr < bus_mod.rom_base or self.regs[15] != fallthrough) {
             self.bus.dma_bus_pending = false;
         };
         self.bus.data_cycle_paid = true;
@@ -111,13 +112,18 @@ pub const Core = struct {
         return arm_mod.step(self);
     }
 
+    pub fn finishRefill(self: *Core) void {
+        self.bus.dma_bus_pending = false;
+        self.fetch_overlap = 0;
+        self.sequential_fetch = true;
+    }
+
     pub fn exchange(self: *Core, target: u32, cycles: *u32) void {
         const thumb = target & 1 != 0;
         registers.setThumb(self, thumb);
         self.regs[15] = target & (if (thumb) @as(u32, 0xffff_fffe) else @as(u32, 0xffff_fffc));
         self.charge(cycles, 2 + self.bus.waitstates.branch(self.regs[15], !thumb));
-        self.fetch_overlap = 0;
-        self.sequential_fetch = true;
+        self.finishRefill();
     }
 
     pub fn tick(self: *Core, count: u32) void {

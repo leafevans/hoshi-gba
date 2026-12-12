@@ -22,7 +22,14 @@ pub const cycles_per_line = 1232;
 /// Drawing lasts 1008 cycles (240 pixels plus the PPU's pipeline delay), then
 /// HBlank holds the remaining 224 cycles of the 1232-cycle line.
 pub const hblank_start = 1008;
+pub const hblank_status_cycle = hblank_start - 1;
 const hblank_dma_cycle = hblank_start + 2;
+const display_dma_delay = 2;
+const vblank_dma_cycle = display_dma_delay;
+const capture_request_cycle = 3;
+const capture_grant_cycle = capture_request_cycle + display_dma_delay;
+const capture_first_line = 2;
+const capture_end_line = capture_first_line + screen_height;
 const bg_enable_latch_cycle = 40;
 const pixel_output_start_cycle = 46;
 const cycles_per_pixel = 4;
@@ -33,6 +40,8 @@ pub const cycles_per_frame = cycles_per_line * lines_per_frame;
 
 pub const Video = struct {
     cycle: u32 = 0,
+    hblank_irq_pending: bool = false,
+    capture_armed: bool = false,
     window_y_active: [2]bool = @splat(false),
     window_y_initialized: bool = false,
     bg_enable_latch: [3]u16 = @splat(0),
@@ -71,8 +80,18 @@ pub const Video = struct {
         while (remaining != 0) {
             const line = self.cycle / cycles_per_line;
             const line_cycle = self.cycle % cycles_per_line;
-            const boundary: u32 = if (line_cycle < bg_enable_latch_cycle)
+            const boundary: u32 = if (line_cycle == 0)
+                1 // The comparator samples VCOUNT one clock after line start.
+            else if (line == screen_height and line_cycle < vblank_dma_cycle)
+                vblank_dma_cycle
+            else if (self.capture_armed and line >= capture_first_line and line < capture_end_line and line_cycle < capture_request_cycle)
+                capture_request_cycle
+            else if (self.capture_armed and line >= capture_first_line and line < capture_end_line and line_cycle < capture_grant_cycle)
+                capture_grant_cycle
+            else if (line_cycle < bg_enable_latch_cycle)
                 bg_enable_latch_cycle
+            else if (line_cycle < hblank_status_cycle)
+                hblank_status_cycle
             else if (line_cycle < hblank_start)
                 hblank_start
             else if (line_cycle < hblank_dma_cycle and line < screen_height)
@@ -86,15 +105,40 @@ pub const Video = struct {
                 }
                 self.advanceText(bus, line, line_cycle, line_cycle + elapsed);
             }
+            if (bus.display_if_pending != 0) {
+                bus.display_if_pending = if (elapsed == 1) bus.display_if_next else 0;
+                bus.display_if_next = 0;
+            }
             self.cycle += elapsed;
             remaining -= elapsed;
             if (line_cycle + elapsed != boundary) break;
 
-            if (boundary == bg_enable_latch_cycle) {
+            if (boundary == 1) {
+                const before = bus.irq_flags;
+                bus.updateVcountMatch();
+                const raised = bus.irq_flags & ~before;
+                bus.display_if_pending |= raised;
+                bus.display_if_next |= raised;
+            } else if (boundary == vblank_dma_cycle) {
+                bus.dma.grantDisplay();
+            } else if (boundary == capture_request_cycle) {
+                bus.dma.requestDisplay(.capture);
+            } else if (boundary == capture_grant_cycle) {
+                bus.dma.grantDisplay();
+            } else if (boundary == bg_enable_latch_cycle) {
                 self.bg_enable_latch = .{ self.bg_enable_latch[1], self.bg_enable_latch[2], bus.dispcnt };
+            } else if (boundary == hblank_status_cycle) {
+                self.hblank_irq_pending = bus.dispstat & 0x10 != 0;
+                bus.dispstat |= 2;
             } else if (boundary == hblank_start) {
-                bus.setDisplayStatus(1, true);
+                if (self.hblank_irq_pending) {
+                    const flag = @import("irq.zig").hblank;
+                    bus.display_if_pending |= flag & ~bus.irq_flags;
+                    bus.irq_flags |= flag;
+                }
+                self.hblank_irq_pending = false;
                 if (line < screen_height) {
+                    bus.dma.requestDisplay(.hblank);
                     self.renderLine(bus, line);
                 }
                 if (line + 1 < screen_height or line == lines_per_frame - 1) {
@@ -102,7 +146,7 @@ pub const Video = struct {
                     self.obj_scanline_valid = true;
                 }
             } else if (boundary == hblank_dma_cycle) {
-                bus.dma.triggerTiming(2);
+                bus.dma.grantDisplay();
             } else {
                 if (self.cycle == cycles_per_frame) {
                     self.cycle = 0;
@@ -121,14 +165,28 @@ pub const Video = struct {
                     }
                 }
                 bus.vcount = @intCast(self.cycle / cycles_per_line);
+                if (bus.vcount == screen_height) bus.dma.requestDisplay(.vblank);
                 self.text = @splat(.{});
                 self.text_backdrop_end = 0;
                 self.green_pairs = 0;
                 self.latchWindowY(bus, bus.vcount);
                 bus.setDisplayStatus(1, false);
+                const before = bus.irq_flags;
                 bus.setDisplayStatus(0, bus.vcount >= screen_height and bus.vcount < lines_per_frame - 1);
-                bus.updateVcountMatch();
-                if (bus.vcount == screen_height) bus.dma.triggerTiming(1);
+                const raised = bus.irq_flags & ~before;
+                bus.display_if_pending |= raised;
+                bus.display_if_next |= raised;
+                const capture = &bus.dma.channels[3];
+                if (bus.vcount == capture_end_line and self.capture_armed) {
+                    if (capture.enabled() and capture.startTiming() == 3) {
+                        bus.dma.writeControl(3, capture.control & ~@as(u16, 1 << 15));
+                    }
+                    self.capture_armed = false;
+                }
+                // Sample DMA3 at the end of line 162 for the following frame.
+                if (line == capture_end_line) {
+                    self.capture_armed = capture.enabled() and capture.startTiming() == 3;
+                }
             }
         }
         return wrapped;
@@ -567,6 +625,57 @@ test "scanline counter reaches VBlank and wraps without losing cycles" {
     try std.testing.expectEqual(@as(u32, 2), video.cycle);
 }
 
+test "enabling DMA3 after the capture latch skips the next frame" {
+    var bus: Bus = .{ .rom = &.{} };
+    var video: Video = .{};
+    _ = video.advance(&bus, (capture_end_line + 1) * cycles_per_line);
+    bus.dma.writeCount(3, 1);
+    bus.dma.writeControl(3, 0xb000);
+    _ = video.advance(&bus, cycles_per_frame - video.cycle + capture_first_line * cycles_per_line + capture_grant_cycle);
+    try std.testing.expect(!bus.dma.isPending(3));
+    _ = video.advance(&bus, cycles_per_frame);
+    try std.testing.expect(bus.dma.isPending(3));
+}
+
+test "video capture requests only DMA3 for 160 lines starting at line two" {
+    var bus: Bus = .{ .rom = &.{} };
+    var video: Video = .{};
+    bus.dma.writeControl(1, 0xb200);
+    bus.dma.writeSad(3, 0x0300_0000);
+    bus.dma.writeDad(3, 0x0200_0000);
+    bus.dma.writeCount(3, 1);
+    bus.dma.writeControl(3, 0xb200);
+    try std.testing.expect(video.advance(&bus, cycles_per_frame));
+    _ = video.advance(&bus, cycles_per_line);
+    try std.testing.expectEqual(@as(u4, 0), bus.dma.pending);
+    for (0..screen_height) |_| {
+        _ = video.advance(&bus, cycles_per_line - video.cycle % cycles_per_line);
+        try std.testing.expectEqual(@as(u4, 0), bus.dma.pending);
+        _ = video.advance(&bus, capture_request_cycle);
+        try std.testing.expectEqual(@as(u4, 0), bus.dma.pending);
+        _ = video.advance(&bus, display_dma_delay);
+        try std.testing.expectEqual(@as(u4, 8), bus.dma.pending);
+        _ = try bus.dma.runPending(&bus);
+    }
+    _ = video.advance(&bus, cycles_per_line);
+    try std.testing.expect(!bus.dma.channels[3].enabled());
+    try std.testing.expect(bus.dma.channels[1].enabled());
+    try std.testing.expectEqual(@as(u4, 0), bus.dma.pending);
+}
+
+test "VBlank grant ignores channels enabled or rearmed after the request" {
+    var bus: Bus = .{ .rom = &.{} };
+    var video: Video = .{ .cycle = screen_height * cycles_per_line - 1 };
+    bus.dma.writeControl(0, 0x9000);
+    bus.dma.writeControl(1, 0x9000);
+    _ = video.advance(&bus, 1);
+    bus.dma.writeControl(0, 0);
+    bus.dma.writeControl(0, 0x9000);
+    bus.dma.writeControl(2, 0x9000);
+    _ = video.advance(&bus, vblank_dma_cycle);
+    try std.testing.expectEqual(@as(u4, 0b0010), bus.dma.pending);
+}
+
 test "HBlank DMA runs once per visible line and reloads its destination" {
     var bus: Bus = .{ .rom = &.{} };
     try bus.write(u32, 0x0200_0000, 0x2222_1111);
@@ -575,9 +684,9 @@ test "HBlank DMA runs once per visible line and reloads its destination" {
     try bus.write(u32, 0x0400_00d8, 0x0300_0000);
     try bus.write(u32, 0x0400_00dc, 0xa260_0001);
 
-    var video: Video = .{ .cycle = 158 * cycles_per_line + hblank_start - 1 };
+    var video: Video = .{ .cycle = 158 * cycles_per_line + hblank_status_cycle - 1 };
     bus.vcount = 158;
-    _ = video.advance(&bus, 1);
+    _ = video.advance(&bus, hblank_start - hblank_status_cycle + 1);
     try std.testing.expect(bus.dispstat & 2 != 0);
     try std.testing.expect(!bus.dma.isPending(3));
     _ = video.advance(&bus, hblank_dma_cycle - hblank_start - 1);
@@ -594,6 +703,27 @@ test "HBlank DMA runs once per visible line and reloads its destination" {
     try std.testing.expectEqual(@as(u16, 0x2222), try bus.read(u16, 0x0300_0000));
 }
 
+test "display IF reads preserve older flags while adjacent requests propagate" {
+    var bus: Bus = .{ .rom = &.{}, .dispstat = (screen_height << 8) | 0x28, .irq_flags = 8 };
+    var video: Video = .{ .cycle = screen_height * cycles_per_line - 1 };
+    const if_addr = 0x0400_0202;
+    for ([_]u16{ 8, 8, 9, 13 }) |expected| {
+        _ = video.advance(&bus, 1);
+        try std.testing.expectEqual(expected, try bus.read(u16, if_addr));
+    }
+}
+
+test "HBlank status leads the latched IRQ request by one cycle" {
+    var bus: Bus = .{ .rom = &.{}, .dispstat = 0x10 };
+    var video: Video = .{};
+    _ = video.advance(&bus, hblank_status_cycle);
+    try std.testing.expect(bus.dispstat & 2 != 0);
+    try std.testing.expectEqual(@as(u16, 0), bus.irq_flags);
+    try bus.write(u16, 0x0400_0004, 0);
+    _ = video.advance(&bus, 1);
+    try std.testing.expectEqual(@as(u16, 2), bus.irq_flags);
+}
+
 test "DISPSTAT raises display IRQs on status edges" {
     var bus: Bus = .{ .rom = &.{} };
     var video: Video = .{};
@@ -605,6 +735,9 @@ test "DISPSTAT raises display IRQs on status edges" {
     _ = video.advance(&bus, 1);
     try std.testing.expectEqual(@as(u16, 0), bus.irq_flags);
     _ = video.advance(&bus, cycles_per_line - hblank_start - 1);
+    try std.testing.expectEqual(@as(u32, 0x0001_0138), try bus.read(u32, 0x0400_0004));
+    try std.testing.expectEqual(@as(u16, 0), bus.irq_flags);
+    _ = video.advance(&bus, 1);
     try std.testing.expectEqual(@as(u16, 4), bus.irq_flags);
     try std.testing.expectEqual(@as(u32, 0x0001_013c), try bus.read(u32, 0x0400_0004));
     try bus.write(u16, 0x0400_0202, 7);
@@ -1305,8 +1438,13 @@ test "VBlank transition triggers VBlank DMA" {
     // Start timing = 1 (VBlank), 32-bit, Enable
     try bus.write(u32, 0x0400_00dc, (@as(u32, 0x9400) << 16) | 1);
 
-    var video: Video = .{ .cycle = 160 * cycles_per_line - 1 };
-    _ = video.advance(&bus, 2);
+    var video: Video = .{ .cycle = screen_height * cycles_per_line - 1 };
+    _ = video.advance(&bus, 1);
+    try std.testing.expect(bus.dispstat & 1 != 0);
+    _ = video.advance(&bus, vblank_dma_cycle - 1);
+    try std.testing.expect(!bus.dma.isPending(3));
+    _ = video.advance(&bus, 1);
+    try std.testing.expect(bus.dma.isPending(3));
     _ = try bus.dma.runPending(&bus);
     try std.testing.expectEqual(@as(u32, 0xdead_beef), try bus.read(u32, 0x0300_0000));
 }

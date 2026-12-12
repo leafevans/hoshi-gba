@@ -476,6 +476,5 @@ pub fn branch(self: *Core, word: u32, cycles: *u32) Error!void {
     const refill = self.bus.waitstates.branch(target, true);
     self.charge(cycles, 2 + refill);
     self.regs[15] = target;
-    self.fetch_overlap = 0;
-    self.sequential_fetch = true;
+    self.finishRefill();
 }

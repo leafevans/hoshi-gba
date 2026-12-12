@@ -419,8 +419,7 @@ pub fn thumbBranch(self: *Core, op: u16, cycles: *u32) Error!void {
     const target = self.regs[15] +% 2 +% @as(u32, @bitCast(@as(i32, raw) * 2));
     self.charge(cycles, 2 + self.bus.waitstates.branch(target, false));
     self.regs[15] = target;
-    self.fetch_overlap = 0;
-    self.sequential_fetch = true;
+    self.finishRefill();
 }
 
 pub fn thumbConditionalBranch(self: *Core, op: u16, cycles: *u32) Error!void {
@@ -434,8 +433,7 @@ pub fn thumbConditionalBranch(self: *Core, op: u16, cycles: *u32) Error!void {
     const target = self.regs[15] +% 2 +% @as(u32, @bitCast(@as(i32, raw) * 2));
     self.charge(cycles, 2 + self.bus.waitstates.branch(target, false));
     self.regs[15] = target;
-    self.fetch_overlap = 0;
-    self.sequential_fetch = true;
+    self.finishRefill();
 }
 
 pub fn thumbBl(self: *Core, op: u16, cycles: *u32) Error!void {
@@ -454,5 +452,6 @@ pub fn thumbBl(self: *Core, op: u16, cycles: *u32) Error!void {
     self.regs[14] = self.regs[15] | 1;
     self.charge(cycles, 2 + self.bus.waitstates.branch(target, false));
     self.regs[15] = target;
+    self.bus.dma_bus_pending = false;
     self.sequential_fetch = false;
 }

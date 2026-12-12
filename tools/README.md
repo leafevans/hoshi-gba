@@ -125,6 +125,50 @@ follow the upstream hardware warnings.
 
 ## Screen-read suites
 
+### Manual PPU checks
+
+Use the hw-test profile with --compare-frames and Pillow installed to keep
+RGB555 captures beside the report. The five pinned PNGs are not native
+240x160 images. Do not count resized photographs as pixel-exact passes.
+The following observations use the c09a640 runner, built-in BIOS, and zero
+input at frames 10 and 30. Both captures matched for each ROM.
+
+| Case | Observed discrepancy against the supplied image |
+| --- | --- |
+| bgpd | The gradient restarts every 32 lines rather than forming two broad ramps and part of a third. |
+| bgx | Rows after the first are black instead of a green field with a white vertical line. |
+| dispcnt-latch | Forced blank ends and OBJ output resumes earlier than in the reference. |
+| greenswap | The whole screen repeats RGB; the reference has a different pattern on the left. |
+| sprite-hmosaic | Mosaic spans are cut off at sprite edges, for example near x=24 on row 94. |
+
+The other two cases require input. For status-irq-dma, start each page
+separately: 15 idle frames, repeat Down/idle/idle for the zero-based page
+index, then A/idle/idle/idle. Wait 2200, 450, 1500 and 450 frames respectively.
+Use `--profile hw-test --status-page all` to boot each page independently with
+its standard frame budget, keeping the four captures and one combined report.
+Run each page separately with `--profile hw-test --status-page PAGE --frames N`
+and a fresh output directory. The pages are `dispstat`, `vcount`, `if` and `dma` in
+menu order. The runner checks distinct labels and retains the frame. The
+four input replays passed 5/5, 1/1, 3/3 and 3/3 respectively. These results
+are separate from the no-input suite, which stops at the menu.
+
+For a hardware comparison, add `--ram-reference DIR`. Supply four matching
+hardware captures named `mode0-bg0-4bpp.sav`, `mode3.sav`, `mode4.sav` and
+`mode5.sav`. Only bytes 0-1230 are compared. Differences use one-based cycle
+numbers. Do not use emulator output as a hardware reference.
+
+Run `--profile hw-test --ram-pages` to capture all four SRAM traces in a fresh
+output directory. The report includes the stall count and SHA-256 for each
+trace. Missing, erased or non-binary samples are not measurements. A complete
+trace without a matching hardware reference is still `undetermined`.
+
+For ram-access-timing, use the same navigation with indices 0, 2, 3 and 4.
+Confirm three times for Mode 0 (BG0 4bpp, HOFS=0) and once for Modes 3-5.
+After 1350 idle frames inspect the first 1231 SRAM bytes, one per measured
+cycle. All four samples were zero, followed by erased SRAM. A hardware dump
+with identical settings is needed for a verdict.
+
+
 hw-test and Hades print their results through the libgba console, so the runner
 reads the 240x160 frame, locates the glyph table inside the ROM, and decodes the
 text; no OCR model or font copy is involved.

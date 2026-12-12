@@ -80,6 +80,9 @@ pub const Bus = struct {
     sio: sio_mod.Sio = .{},
     ie: u16 = 0,
     irq_flags: u16 = 0,
+    /// Display requests reach the CPU interrupt input before the IF read port.
+    display_if_pending: u16 = 0,
+    display_if_next: u16 = 0,
     irq_guest_ack: u16 = 0,
     ime: u16 = 0,
     dma: dma_mod.Dma = .{},
@@ -190,6 +193,8 @@ pub const Bus = struct {
     fn acknowledgeIrqs(self: *Bus, bits: u16) void {
         self.irq_guest_ack |= bits & self.irq_flags;
         self.irq_flags &= ~bits;
+        self.display_if_pending &= ~bits;
+        self.display_if_next &= ~bits;
         var timers: u4 = @truncate(bits >> 3);
         while (timers != 0) {
             self.timer_irq_at[@ctz(timers)] = 0;
@@ -739,8 +744,8 @@ pub const Bus = struct {
                 // at the data beat without raising IRQ or scheduling DMA twice.
                 if (!self.data_cycle_paid or self.in_dma) break :blk self.dispstat;
                 const video = @import("video.zig");
-                const phase = (self.clock() + self.ticked) % video.cycles_per_line;
-                break :blk if (phase >= video.hblank_start) self.dispstat | 2 else self.dispstat & ~@as(u16, 2);
+                const phase = (self.clock() + (self.ticked -| 1)) % video.cycles_per_line;
+                break :blk if (phase >= video.hblank_status_cycle) self.dispstat | 2 else self.dispstat & ~@as(u16, 2);
             },
             0x0400_0006 => self.vcount,
             0x0400_0008...0x0400_000e => blk: {
@@ -776,7 +781,7 @@ pub const Bus = struct {
             0x0400_0132 => 0,
             sio_mod.io_first...sio_mod.io_data_last, sio_mod.io_rcnt_first...sio_mod.io_last => self.sio.readHalf(address),
             0x0400_0200 => self.ie,
-            0x0400_0202 => self.irq_flags,
+            0x0400_0202 => self.irq_flags & ~self.display_if_pending,
             0x0400_0204 => self.waitstates.raw,
             0x0400_0208 => self.ime,
             0x0400_020a => 0,

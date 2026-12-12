@@ -17,6 +17,33 @@ const alu = @import("alu.zig");
 const registers = @import("registers.zig");
 const exception = @import("exception.zig");
 
+test "a branch to the next halfword still refills the instruction pipeline" {
+    // Both paths reach PC+2. Only the taken BNE discards the DMA bus sample.
+    const rom = [_]u8{ 0xff, 0xd1, 0x08, 0x68, 0, 0, 0x34, 0x12 };
+    for ([_]bool{ false, true }) |taken| {
+        var bus: Bus = .{ .rom = &rom, .dma_bus_pending = true, .dma_bus = 0xdead_beef };
+        var core = Core.init(&bus);
+        registers.setThumb(&core, true);
+        if (!taken) core.cpsr |= 1 << 30;
+        core.regs[1] = 0x1000_0000;
+        _ = try core.step();
+        try std.testing.expectEqual(bus_mod.rom_base + 2, core.regs[15]);
+        _ = try core.step();
+        try std.testing.expectEqual(@as(u32, if (taken) 0x1234_1234 else 0xdead_beef), core.regs[0]);
+    }
+}
+
+test "a taken ROM branch replaces the pending DMA sample on refill" {
+    const rom = [_]u8{ 0, 0xe0, 0, 0, 0x08, 0x68, 0, 0, 0x34, 0x12 };
+    var bus: Bus = .{ .rom = &rom, .dma_bus_pending = true, .dma_bus = 0xdead_beef };
+    var core = Core.init(&bus);
+    registers.setThumb(&core, true);
+    core.regs[1] = 0x1000_0000;
+    _ = try core.step();
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 0x1234_1234), core.regs[0]);
+}
+
 test "ROM ALU fetch leaves the DMA value for the next data access" {
     const rom = [_]u8{
         0x00, 0x00, 0xa0, 0xe1, // nop
@@ -1169,16 +1196,16 @@ test "IRQ propagation counts bus cycles and cancels when IF clears" {
 test "DISPSTAT samples HBlank at the load beat without committing video edges" {
     var bus: Bus = .{ .rom = &.{} };
     try bus.write(u32, 0x0300_0000, 0xe1d1_00b0); // ldrh r0, [r1]
-    for ([_]u32{ video_mod.hblank_start - 2, video_mod.hblank_start - 1, video_mod.cycles_per_line - 1 }) |start| {
+    for ([_]u32{ video_mod.hblank_status_cycle - 1, video_mod.hblank_status_cycle, video_mod.cycles_per_line - 1, video_mod.cycles_per_line }) |start| {
         var core = Core.init(&bus);
         core.regs[15] = 0x0300_0000;
         core.regs[1] = 0x0400_0004;
         bus.beginInstruction();
         bus.scheduler.now = start;
-        const latched: u16 = if (start >= video_mod.hblank_start) 0x12 else 0x10;
+        const latched: u16 = if (start >= video_mod.hblank_status_cycle) 0x12 else 0x10;
         bus.dispstat = latched;
         _ = try core.step();
-        const expected: u32 = if (start + 1 == video_mod.hblank_start) 0x12 else 0x10;
+        const expected: u32 = if (start % video_mod.cycles_per_line >= video_mod.hblank_status_cycle) 0x12 else 0x10;
         try std.testing.expectEqual(expected, core.regs[0]);
         try std.testing.expectEqual(latched, bus.dispstat);
         try std.testing.expectEqual(@as(u16, 0), bus.irq_flags);

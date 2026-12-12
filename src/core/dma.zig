@@ -75,6 +75,8 @@ fn isRom(address: u32) bool {
 pub const Dma = struct {
     channels: [4]Channel = @splat(.{}),
     pending: u4 = 0,
+    // Display requests are separated by more than the two-cycle grant delay.
+    display_requests: u4 = 0,
 
     fn bit(index: u2) u4 {
         return @as(u4, 1) << index;
@@ -163,7 +165,9 @@ pub const Dma = struct {
     pub fn writeControl(self: *Dma, index: u2, value: u16) void {
         const ch = &self.channels[index];
         const was_enabled = ch.enabled();
+        const previous_timing = ch.startTiming();
         ch.control = value & (if (index == 3) @as(u16, 0xffe0) else 0xf7e0);
+        if (!ch.enabled() or ch.startTiming() != previous_timing) self.display_requests &= ~bit(index);
         if (!was_enabled and ch.enabled()) {
             ch.internal_src = ch.sad;
             ch.internal_dst = ch.dad;
@@ -180,19 +184,35 @@ pub const Dma = struct {
         }
     }
 
-    pub fn triggerTiming(self: *Dma, timing: u2) void {
+    pub const DisplayEvent = enum(u2) { vblank = 1, hblank = 2, capture = 3 };
+
+    pub fn requestDisplay(self: *Dma, event: DisplayEvent) void {
+        self.display_requests = 0;
         for (&self.channels, 0..) |*ch, idx| {
-            if (ch.enabled() and ch.startTiming() == timing) {
-                // The first transfer after enabling uses the count latched
-                // then; later transfers reload from the register, which
-                // software may have rewritten while the channel was busy.
-                if (!ch.count_latched) {
-                    ch.internal_count = latchedCount(ch.*, @intCast(idx));
-                    ch.count_latched = true;
-                }
-                self.pending |= bit(@intCast(idx));
+            if (event == .capture and idx != 3) continue;
+            const id: u2 = @intCast(idx);
+            if (ch.enabled() and ch.startTiming() == @backingInt(event) and !self.isPending(id)) {
+                self.display_requests |= bit(id);
             }
         }
+    }
+
+    pub fn grantDisplay(self: *Dma) void {
+        while (self.display_requests != 0) {
+            const id: u2 = @intCast(@ctz(self.display_requests));
+            self.display_requests &= ~bit(id);
+            const ch = &self.channels[id];
+            if (!ch.count_latched) {
+                ch.internal_count = latchedCount(ch.*, id);
+                ch.count_latched = true;
+            }
+            self.pending |= bit(id);
+        }
+    }
+
+    fn triggerTiming(self: *Dma, timing: u2) void {
+        self.requestDisplay(@fromBackingInt(@intCast(timing)));
+        self.grantDisplay();
     }
 
     /// DMA1 and DMA2 may each target either direct-sound FIFO.
@@ -303,6 +323,10 @@ pub const Dma = struct {
             const start_delay: u32 = if (ch.startTiming() == 0 and !resumed and !continuing) 2 else 0;
             const saved_phase = bus.timer_phase;
             defer bus.timer_phase = saved_phase;
+            if (frame_grant and !continuing and !resumed and start_delay == 0 and !fifo) {
+                // The display event grants the bus before the first source read.
+                bus.timer_phase = saved_phase + 1;
+            }
             if (start_delay != 0) {
                 // The stepped clock stops at the enable write. Sample the timer
                 // after the source read, without advancing the live channel.
@@ -410,7 +434,7 @@ test "display edges preempt a DMA burst between beats without retiring its IRQ" 
     const video = @import("video.zig");
     for ([_]u2{ 1, 2 }) |timing| {
         var bus: Bus = .{ .rom = &.{} };
-        var screen: video.Video = .{ .cycle = if (timing == 1) video.screen_height * video.cycles_per_line - 1 else video.hblank_start + 1 };
+        var screen: video.Video = .{ .cycle = if (timing == 1) video.screen_height * video.cycles_per_line - 1 else video.hblank_start - 1 };
         const dma = &bus.dma;
         dma.writeSad(0, 0x0300_0000);
         dma.writeDad(0, 0x0300_0020);
@@ -422,6 +446,7 @@ test "display edges preempt a DMA burst between beats without retiring its IRQ" 
         dma.writeDad(3, 0x0300_0000);
         dma.writeCount(3, 2);
         dma.writeControl(3, 0xc400);
+        _ = screen.advance(&bus, 1);
         const first = try dma.runFrameGrant(&bus);
         try std.testing.expectEqual(@as(u16, 0), first.irq_mask);
         try std.testing.expectEqual(@as(u32, 0), try bus.read(u32, 0x0300_0004));

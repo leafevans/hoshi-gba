@@ -22,6 +22,8 @@ def compare(profile, old, new):
     ):
         if old.get(field) != new.get(field):
             raise ValueError(f"{profile}: different {field}")
+    if old.get("input_mode", "default") != new.get("input_mode", "default"):
+        raise ValueError(f"{profile}: different input modes")
     changes = []
 
     def add(kind, name, before, after):
