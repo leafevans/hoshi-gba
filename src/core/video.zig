@@ -39,11 +39,25 @@ pub const Video = struct {
     text: [4]TextLine = @splat(.{}),
     text_backdrop: [screen_width]u16 = @splat(0),
     text_backdrop_end: usize = 0,
+    green_pairs: GreenPairs = 0,
     /// Retained text samples are palette indices, independent of composition.
     bg_row: [4][screen_width]u8 = @splat(@splat(0)),
     obj_scanline: [0x400]u8 = @splat(0),
     obj_scanline_valid: bool = false,
     frame: Frame = @splat(0),
+
+    const pair_count = screen_width / 2;
+    const GreenPairs = u120;
+    comptime {
+        std.debug.assert(@bitSizeOf(GreenPairs) == pair_count);
+    }
+
+    // Latch a pair when its second pixel reaches the output stage.
+    fn completedPairs(cycle: u32) GreenPairs {
+        const count = @min(pair_count, (cycle -| pixel_output_start_cycle) / (2 * cycles_per_pixel));
+        if (count == pair_count) return ~@as(GreenPairs, 0);
+        return (@as(GreenPairs, 1) << @intCast(count)) - 1;
+    }
 
     /// Advance guest time and report when the next frame begins.
     pub fn advance(self: *Video, bus: *Bus, cycles: u32) bool {
@@ -67,6 +81,9 @@ pub const Video = struct {
                 cycles_per_line;
             const elapsed = @min(remaining, boundary - line_cycle);
             if (line < screen_height and line_cycle >= bg_enable_latch_cycle and line_cycle < hblank_start) {
+                if (bus.green_swap) {
+                    self.green_pairs |= completedPairs(line_cycle + elapsed) ^ completedPairs(line_cycle);
+                }
                 self.advanceText(bus, line, line_cycle, line_cycle + elapsed);
             }
             self.cycle += elapsed;
@@ -106,6 +123,7 @@ pub const Video = struct {
                 bus.vcount = @intCast(self.cycle / cycles_per_line);
                 self.text = @splat(.{});
                 self.text_backdrop_end = 0;
+                self.green_pairs = 0;
                 self.latchWindowY(bus, bus.vcount);
                 bus.setDisplayStatus(1, false);
                 bus.setDisplayStatus(0, bus.vcount >= screen_height and bus.vcount < lines_per_frame - 1);
@@ -139,14 +157,13 @@ pub const Video = struct {
             3, 4, 5 => self.renderBitmap(bus, line, pixels),
             else => @memset(pixels, 0),
         }
-        if (bus.green_swap) {
+        var pairs = self.green_pairs;
+        while (pairs != 0) : (pairs &= pairs - 1) {
+            const x = @as(usize, @ctz(pairs)) * 2;
             const green_mask = 0x03e0;
-            var x: usize = 0;
-            while (x < pixels.len) : (x += 2) {
-                const delta = (pixels[x] ^ pixels[x + 1]) & green_mask;
-                pixels[x] ^= delta;
-                pixels[x + 1] ^= delta;
-            }
+            const delta = (pixels[x] ^ pixels[x + 1]) & green_mask;
+            pixels[x] ^= delta;
+            pixels[x + 1] ^= delta;
         }
     }
 
@@ -506,6 +523,22 @@ fn inWindowRange(position: usize, bounds: u16) bool {
     const end = bounds & 0xff;
     // The ending coordinate is excluded; an inverted range crosses zero.
     return if (start <= end) position >= start and position < end else position >= start or position < end;
+}
+
+test "GREEN_SWAP changes affect only pairs output while enabled" {
+    var bus: Bus = .{ .rom = &.{} };
+    var video: Video = .{};
+    try bus.write(u16, 0x0400_0000, 0x0403);
+    for (0..3) |i| try bus.write(u32, 0x0600_0000 + @as(u32, @intCast(i * 4)), 0x03e0_001f);
+    const pair_cycles = 2 * cycles_per_pixel;
+    _ = video.advance(&bus, pixel_output_start_cycle + pair_cycles);
+    try bus.write(u16, 0x0400_0002, 1);
+    _ = video.advance(&bus, pair_cycles);
+    try bus.write(u16, 0x0400_0002, 0);
+    _ = video.advance(&bus, hblank_start - video.cycle);
+    try std.testing.expectEqualSlices(u16, &.{ 0x001f, 0x03e0, 0x03ff, 0, 0x001f, 0x03e0 }, video.frame[0..6]);
+    _ = video.advance(&bus, cycles_per_line - hblank_start);
+    try std.testing.expectEqual(@as(Video.GreenPairs, 0), video.green_pairs);
 }
 
 test "GREEN_SWAP exchanges only adjacent green components after composition" {

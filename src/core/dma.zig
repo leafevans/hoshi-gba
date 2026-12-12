@@ -268,23 +268,8 @@ pub const Dma = struct {
                 if (bus.cpu_dma_sample) |sample| bus.dma_bus = sample;
             }
             self.pending &= ~bit(@intCast(idx));
-            if (units != 0 and !hidden and !resumed) {
-                const first = 2 + bus.waitstates.nonseq(ch.internal_src, wide) +
-                    bus.waitstates.nonseq(ch.internal_dst, wide);
-                const streaming = 2 + bus.waitstates.seq(ch.internal_src, wide) +
-                    bus.waitstates.seq(ch.internal_dst, wide);
-                // A transfer that touches RAM needs two more cycles to finish;
-                // a cartridge-only transfer does not.
-                // Consecutive HBlank requests hand the bus directly to the next channel.
-                const handoff = ch.startTiming() == 2 and for (self.channels[idx + 1 ..], idx + 1..) |next, other| {
-                    if (self.isPending(@intCast(other))) break next.startTiming() == 2;
-                } else false;
-                const touches_ram = ch.internal_src < 0x0800_0000 or ch.internal_dst < 0x0800_0000;
-                const finish: u32 = if (touches_ram and !handoff) 2 else 0;
-                const correction = slotCorrection(bus, ch.internal_src, ch.internal_dst);
-                const base = first + (units - 1) * streaming + finish;
-                result.cycles += if (correction >= 0) base + @as(u32, @intCast(correction)) else base -| @as(u32, @intCast(-correction));
-            }
+            const start_src = ch.internal_src;
+            const start_dst = ch.internal_dst;
             const src_ctrl: u2 = @truncate(ch.control >> 7);
             const dst_ctrl: u2 = if (fifo) 2 else @truncate(ch.control >> 5);
 
@@ -303,11 +288,39 @@ pub const Dma = struct {
             var i: u32 = 0;
             bus.in_dma = true;
             defer bus.in_dma = false;
-            while (i < ch.internal_count) : (i += 1) {
-                try transferUnit(bus, ch, src_ctrl, dst_ctrl, wide, ch.internal_count - i);
+            const channel_bit = bit(@intCast(idx));
+            const higher_priority = channel_bit - 1;
+            while (i < units) {
+                try transferUnit(bus, ch, src_ctrl, dst_ctrl, wide, units - i);
+                i += 1;
+                // A control-register write can grant a higher priority channel
+                // the next beat. transferUnit has already advanced both addresses.
+                if (allow_overlap and self.pending & higher_priority != 0) break;
             }
-
-            if (units != 0) bus.dma_bus_pending = true;
+            const preempted = i < units;
+            if (i != 0 and !hidden and !resumed) {
+                const first = 2 + bus.waitstates.nonseq(start_src, wide) +
+                    bus.waitstates.nonseq(start_dst, wide);
+                const streaming = 2 + bus.waitstates.seq(start_src, wide) +
+                    bus.waitstates.seq(start_dst, wide);
+                // A transfer that touches RAM needs two more cycles to finish;
+                // a cartridge-only transfer does not.
+                // Consecutive HBlank requests hand the bus directly to the next channel.
+                const handoff = ch.startTiming() == 2 and for (self.channels[idx + 1 ..], idx + 1..) |next, other| {
+                    if (self.isPending(@intCast(other))) break next.startTiming() == 2;
+                } else false;
+                const touches_ram = start_src < 0x0800_0000 or start_dst < 0x0800_0000;
+                const finish: u32 = if (touches_ram and !handoff and !preempted) 2 else 0;
+                const correction = if (preempted) 0 else slotCorrection(bus, start_src, start_dst);
+                const base = first + (i - 1) * streaming + finish;
+                result.cycles += if (correction >= 0) base + @as(u32, @intCast(correction)) else base -| @as(u32, @intCast(-correction));
+            }
+            if (i != 0) bus.dma_bus_pending = true;
+            if (preempted) {
+                ch.internal_count = units - i;
+                self.pending |= channel_bit;
+                return result;
+            }
             if (ch.irqEnabled()) {
                 result.irq_mask |= irq_mod.dma(@intCast(idx));
             }
@@ -324,6 +337,35 @@ pub const Dma = struct {
         return result;
     }
 };
+
+test "DMA3 yields to DMA0 enabled by its first write and resumes at the next word" {
+    const std = @import("std");
+    const Bus = @import("bus.zig").Bus;
+    var bus: Bus = .{ .rom = &.{} };
+    const dma = &bus.dma;
+    dma.writeSad(0, 0x0300_0040);
+    dma.writeDad(0, 0x0300_0080);
+    try bus.write(u32, 0x0300_0040, 0x1234_5678);
+    try bus.write(u32, 0x0300_0000, 0xc400_0001);
+    try bus.write(u32, 0x0300_0004, 0x0200_1234);
+    dma.writeSad(3, 0x0300_0000);
+    dma.writeDad(3, 0x0400_00b8); // DMA0CNT followed by DMA1SAD
+    dma.writeCount(3, 2);
+    dma.writeControl(3, 0xc400);
+    const first = try dma.runPendingWithCpu(&bus);
+    try std.testing.expectEqual(@as(u16, 0), first.irq_mask);
+    try std.testing.expectEqual(@as(u32, 2), first.cycles);
+    try std.testing.expectEqual(@as(?u2, 0), dma.nextPending());
+    try std.testing.expectEqual(@as(u32, 1), dma.channels[3].internal_count);
+    try std.testing.expectEqual(@as(u32, 0), dma.channels[1].sad);
+    const high = try dma.runPendingWithCpu(&bus);
+    try std.testing.expectEqual(irq_mod.dma(0), high.irq_mask);
+    try std.testing.expectEqual(@as(u32, 0x1234_5678), try bus.read(u32, 0x0300_0080));
+    const last = try dma.runPendingWithCpu(&bus);
+    try std.testing.expectEqual(irq_mod.dma(3), last.irq_mask);
+    try std.testing.expectEqual(@as(u32, 0x0200_1234), dma.channels[1].sad);
+    try std.testing.expectEqual(@as(u4, 0), dma.pending);
+}
 
 test "DMA priority skips cancelled requests and drains in channel order" {
     const std = @import("std");
