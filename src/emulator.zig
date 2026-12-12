@@ -115,8 +115,9 @@ pub const Emulator = struct {
             }
             if (self.bus.sio.takeIrq()) self.bus.irq_flags |= irq_mod.serial;
             // Direct sound refills its FIFO with DMA1/2 in "special" timing.
-            if (self.bus.sound.fifoNeedsRefill(0)) self.bus.dma.triggerSpecial(1);
-            if (self.bus.sound.fifoNeedsRefill(1)) self.bus.dma.triggerSpecial(2);
+            inline for (0..2) |fifo| {
+                if (self.bus.sound.fifoNeedsRefill(fifo)) self.bus.dma.requestFifo(fifo);
+            }
             const wrapped = self.video.advance(&self.bus, cycles);
             if (stalled) {
                 self.dma_stall -= cycles;
@@ -125,7 +126,7 @@ pub const Emulator = struct {
                     self.dma_irq = 0;
                 }
             }
-            if (self.dma_stall == 0) {
+            if (self.dma_stall == 0 and (self.bus.dma.pending != 0 or self.bus.halt_request)) {
                 const completion = self.bus.dma.runPendingWithCpu(&self.bus) catch |err| {
                     self.noteFault(pc);
                     return err;

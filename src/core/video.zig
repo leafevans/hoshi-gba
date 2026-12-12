@@ -139,6 +139,15 @@ pub const Video = struct {
             3, 4, 5 => self.renderBitmap(bus, line, pixels),
             else => @memset(pixels, 0),
         }
+        if (bus.green_swap) {
+            const green_mask = 0x03e0;
+            var x: usize = 0;
+            while (x < pixels.len) : (x += 2) {
+                const delta = (pixels[x] ^ pixels[x + 1]) & green_mask;
+                pixels[x] ^= delta;
+                pixels[x + 1] ^= delta;
+            }
+        }
     }
 
     /// Modes 3-5: the bitmap is BG2, and sprites, windows, and color effects
@@ -499,6 +508,21 @@ fn inWindowRange(position: usize, bounds: u16) bool {
     return if (start <= end) position >= start and position < end else position >= start or position < end;
 }
 
+test "GREEN_SWAP exchanges only adjacent green components after composition" {
+    var bus: Bus = .{ .rom = &.{} };
+    var video: Video = .{};
+    try bus.write(u32, 0x0400_0000, 0x0001_0403);
+    try bus.write(u32, 0x0600_0000, 0x03e0_001f);
+    try bus.write(u32, 0x0600_0000 + screen_width * 2, 0x03e0_001f);
+    _ = video.advance(&bus, hblank_start);
+    try std.testing.expectEqual(@as(u16, 0x03ff), video.frame[0]);
+    try std.testing.expectEqual(@as(u16, 0), video.frame[1]);
+    try bus.write(u16, 0x0400_0002, 0);
+    _ = video.advance(&bus, cycles_per_line);
+    try std.testing.expectEqual(@as(u16, 0x001f), video.frame[screen_width]);
+    try std.testing.expectEqual(@as(u16, 0x03e0), video.frame[screen_width + 1]);
+}
+
 test "scanline counter reaches VBlank and wraps without losing cycles" {
     var bus: Bus = .{ .rom = &.{} };
     var video: Video = .{ .cycle = 160 * cycles_per_line - 1 };
@@ -522,11 +546,11 @@ test "HBlank DMA runs once per visible line and reloads its destination" {
     bus.vcount = 158;
     _ = video.advance(&bus, 1);
     try std.testing.expect(bus.dispstat & 2 != 0);
-    try std.testing.expect(!bus.dma.channels[3].pending);
+    try std.testing.expect(!bus.dma.isPending(3));
     _ = video.advance(&bus, hblank_dma_cycle - hblank_start - 1);
-    try std.testing.expect(!bus.dma.channels[3].pending);
+    try std.testing.expect(!bus.dma.isPending(3));
     _ = video.advance(&bus, 1);
-    try std.testing.expect(bus.dma.channels[3].pending);
+    try std.testing.expect(bus.dma.isPending(3));
     _ = try bus.dma.runPending(&bus);
     try std.testing.expectEqual(@as(u16, 0x1111), try bus.read(u16, 0x0300_0000));
     _ = video.advance(&bus, cycles_per_line);

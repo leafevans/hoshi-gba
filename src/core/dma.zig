@@ -12,13 +12,13 @@ const irq_mod = @import("irq.zig");
 /// every unit carries one bit (two when the transfer is 32-bit), and the
 /// engine needs the number of bits left in the burst to tell address bits from
 /// data bits.
-fn transferUnit(bus: anytype, ch: *Dma.Channel, src_ctrl: u2, dst_ctrl: u2, remaining: usize) !void {
-    const step_bytes: u32 = if (ch.is32Bit()) 4 else 2;
+fn transferUnit(bus: anytype, ch: *Dma.Channel, src_ctrl: u2, dst_ctrl: u2, wide: bool, remaining: usize) !void {
+    const step_bytes: u32 = if (wide) 4 else 2;
     const lane_mask = step_bytes - 1;
     const src = ch.internal_src & ~lane_mask;
     const dst = ch.internal_dst & ~lane_mask;
     if ((src >> 24 == 0x0d) or (dst >> 24 == 0x0d)) {
-        const bits: usize = if (ch.is32Bit()) 2 else 1;
+        const bits: usize = if (wide) 2 else 1;
         var sub: usize = 0;
         while (sub < bits) : (sub += 1) {
             const address: u32 = if (sub == 0) 0 else 2;
@@ -32,7 +32,7 @@ fn transferUnit(bus: anytype, ch: *Dma.Channel, src_ctrl: u2, dst_ctrl: u2, rema
                 try bus.write(u16, dst + address, value);
             }
         }
-    } else if (ch.is32Bit()) {
+    } else if (wide) {
         // DMA cannot read the BIOS window, so a word transfer there repeats the
         // value this channel latched last. Everywhere else the transfer latches
         // whatever the read drives, open bus included (MesenCE).
@@ -71,6 +71,19 @@ fn transferUnit(bus: anytype, ch: *Dma.Channel, src_ctrl: u2, dst_ctrl: u2, rema
 
 pub const Dma = struct {
     channels: [4]Channel = @splat(.{}),
+    pending: u4 = 0,
+
+    fn bit(index: u2) u4 {
+        return @as(u4, 1) << index;
+    }
+
+    pub fn isPending(self: *const Dma, index: u2) bool {
+        return self.pending & bit(index) != 0;
+    }
+
+    pub fn nextPending(self: *const Dma) ?u2 {
+        return if (self.pending == 0) null else @intCast(@ctz(self.pending));
+    }
 
     pub const Channel = struct {
         sad: u32 = 0,
@@ -86,7 +99,6 @@ pub const Dma = struct {
         /// True while internal_count is the value latched at enable time; a
         /// count written while the channel runs only applies at the reload.
         count_latched: bool = false,
-        pending: bool = false,
         overlaps_cpu: bool = false,
 
         // DMxCNT_H: enable (15), IRQ (14), timing (12-13), 32-bit (10),
@@ -151,10 +163,10 @@ pub const Dma = struct {
             ch.internal_count = latchedCount(ch.*, index);
             ch.count_latched = true;
             if (ch.startTiming() == 0) {
-                ch.pending = true;
+                self.pending |= bit(index);
             }
         } else if (!ch.enabled()) {
-            ch.pending = false;
+            self.pending &= ~bit(index);
             ch.count_latched = false;
             ch.overlaps_cpu = false;
         }
@@ -170,18 +182,19 @@ pub const Dma = struct {
                     ch.internal_count = latchedCount(ch.*, @intCast(idx));
                     ch.count_latched = true;
                 }
-                ch.pending = true;
+                self.pending |= bit(@intCast(idx));
             }
         }
     }
 
-    /// A sound-FIFO refill request for the channel whose start timing is
-    /// "special" (11b). The count reloads per burst, like the hardware does.
-    pub fn triggerSpecial(self: *Dma, index: u2) void {
-        const ch = &self.channels[index];
-        if (!ch.enabled() or ch.startTiming() != 3) return;
-        ch.internal_count = if (ch.count == 0) 0x4000 else ch.count;
-        ch.pending = true;
+    /// DMA1 and DMA2 may each target either direct-sound FIFO.
+    pub fn requestFifo(self: *Dma, fifo: u1) void {
+        const destination = @as(u32, 0x0400_00a0) + @as(u32, fifo) * 4;
+        for (self.channels[1..3], 1..) |*ch, idx| {
+            if (!ch.enabled() or ch.startTiming() != 3 or ch.internal_dst != destination) continue;
+            ch.internal_count = 4;
+            self.pending |= bit(@intCast(idx));
+        }
     }
 
     pub const Completion = struct { irq_mask: u16 = 0, cycles: u32 = 0 };
@@ -227,8 +240,9 @@ pub const Dma = struct {
     fn runPendingMode(self: *Dma, bus: anytype, allow_overlap: bool) !Completion {
         var result: Completion = .{};
         for (&self.channels, 0..) |*ch, idx| {
-            if (!ch.pending) continue;
-            const wide = ch.is32Bit();
+            if (!self.isPending(@intCast(idx))) continue;
+            const fifo = (idx == 1 or idx == 2) and ch.startTiming() == 3;
+            const wide = fifo or ch.is32Bit();
             // The first unit pays both regions' non-sequential timing; the rest
             // stream sequentially. Each unit costs two internal cycles, and the
             // controller needs two more to finish.
@@ -253,7 +267,7 @@ pub const Dma = struct {
                 ch.overlaps_cpu = false;
                 if (bus.cpu_dma_sample) |sample| bus.dma_bus = sample;
             }
-            ch.pending = false;
+            self.pending &= ~bit(@intCast(idx));
             if (units != 0 and !hidden and !resumed) {
                 const first = 2 + bus.waitstates.nonseq(ch.internal_src, wide) +
                     bus.waitstates.nonseq(ch.internal_dst, wide);
@@ -262,8 +276,8 @@ pub const Dma = struct {
                 // A transfer that touches RAM needs two more cycles to finish;
                 // a cartridge-only transfer does not.
                 // Consecutive HBlank requests hand the bus directly to the next channel.
-                const handoff = ch.startTiming() == 2 and for (self.channels[idx + 1 ..]) |next| {
-                    if (next.pending) break next.startTiming() == 2;
+                const handoff = ch.startTiming() == 2 and for (self.channels[idx + 1 ..], idx + 1..) |next, other| {
+                    if (self.isPending(@intCast(other))) break next.startTiming() == 2;
                 } else false;
                 const touches_ram = ch.internal_src < 0x0800_0000 or ch.internal_dst < 0x0800_0000;
                 const finish: u32 = if (touches_ram and !handoff) 2 else 0;
@@ -272,7 +286,7 @@ pub const Dma = struct {
                 result.cycles += if (correction >= 0) base + @as(u32, @intCast(correction)) else base -| @as(u32, @intCast(-correction));
             }
             const src_ctrl: u2 = @truncate(ch.control >> 7);
-            const dst_ctrl: u2 = @truncate(ch.control >> 5);
+            const dst_ctrl: u2 = if (fifo) 2 else @truncate(ch.control >> 5);
 
             // An immediate transfer starts two cycles after the enable retires.
             // A timer read inside it already sees those cycles, without moving
@@ -290,7 +304,7 @@ pub const Dma = struct {
             bus.in_dma = true;
             defer bus.in_dma = false;
             while (i < ch.internal_count) : (i += 1) {
-                try transferUnit(bus, ch, src_ctrl, dst_ctrl, ch.internal_count - i);
+                try transferUnit(bus, ch, src_ctrl, dst_ctrl, wide, ch.internal_count - i);
             }
 
             if (units != 0) bus.dma_bus_pending = true;
@@ -310,6 +324,43 @@ pub const Dma = struct {
         return result;
     }
 };
+
+test "DMA priority skips cancelled requests and drains in channel order" {
+    const std = @import("std");
+    const Bus = @import("bus.zig").Bus;
+    var bus: Bus = .{ .rom = &.{} };
+    const dma = &bus.dma;
+    for ([_]u2{ 3, 0, 2 }) |id| {
+        dma.writeSad(id, 0x0200_0000);
+        dma.writeDad(id, 0x0300_0000);
+        dma.writeCount(id, 1);
+        dma.writeControl(id, 0x8000);
+    }
+    try std.testing.expectEqual(@as(?u2, 0), dma.nextPending());
+    dma.writeControl(0, 0);
+    try std.testing.expectEqual(@as(?u2, 2), dma.nextPending());
+    _ = try dma.runPendingWithCpu(&bus);
+    try std.testing.expectEqual(@as(?u2, 3), dma.nextPending());
+    _ = try dma.runPendingWithCpu(&bus);
+    try std.testing.expectEqual(@as(?u2, null), dma.nextPending());
+}
+
+test "FIFO B accepts DMA1 with fixed destination and four words regardless of count" {
+    const std = @import("std");
+    const Bus = @import("bus.zig").Bus;
+    var bus: Bus = .{ .rom = &.{} };
+    bus.dma.writeSad(1, 0x0300_0000);
+    bus.dma.writeDad(1, 0x0400_00a4);
+    bus.dma.writeCount(1, 0);
+    bus.dma.writeControl(1, 0xb200);
+    bus.dma.requestFifo(0);
+    try std.testing.expect(!bus.dma.isPending(1));
+    bus.dma.requestFifo(1);
+    _ = try bus.dma.runPending(&bus);
+    try std.testing.expectEqual(@as(u32, 0x0300_0010), bus.dma.channels[1].internal_src);
+    try std.testing.expectEqual(@as(u32, 0x0400_00a4), bus.dma.channels[1].internal_dst);
+    try std.testing.expectEqual(@as(usize, 16), bus.sound.fifo[1].count);
+}
 
 test "immediate DMA samples after startup and the read beat without advancing the timer" {
     const std = @import("std");
@@ -340,7 +391,7 @@ test "simultaneous HBlank channels sample timers on successive bus grants" {
     const first = try bus.dma.runPendingWithCpu(&bus);
     try std.testing.expectEqual(irq_mod.dma(1), first.irq_mask);
     try std.testing.expectEqual(@as(u32, 2), first.cycles);
-    try std.testing.expect(bus.dma.channels[3].pending);
+    try std.testing.expect(bus.dma.isPending(3));
     try std.testing.expectEqual(@as(u32, 0x0080_0000), try bus.read(u32, 0x0300_0000));
     try std.testing.expectEqual(@as(u32, 0), try bus.read(u32, 0x0300_0004));
 

@@ -49,6 +49,7 @@ pub const Bus = struct {
     oam: [0x400]u8 = @splat(0),
     save: save_mod.Save = .{},
     dispcnt: u16 = 0x0080,
+    green_swap: bool = false,
     /// Last value the CPU prefetched; read-only I/O registers report it as open
     /// bus, like hardware.
     open_bus: u16 = 0,
@@ -444,11 +445,16 @@ pub const Bus = struct {
             }
             switch (aligned) {
                 0x0400_0000, 0x0400_0001 => {
+                    if (T == u32) self.green_swap = value & (1 << 16) != 0;
                     const previous = self.dispcnt;
                     self.dispcnt = if (T != u8) @truncate(value) else if (aligned & 1 == 0)
                         (previous & 0xff00) | value
                     else
                         (previous & 0x00ff) | (@as(u16, value) << 8);
+                    return;
+                },
+                0x0400_0002 => {
+                    self.green_swap = value & 1 != 0;
                     return;
                 },
                 0x0400_0004, 0x0400_0005 => {
@@ -717,7 +723,7 @@ pub const Bus = struct {
     fn ioRead(self: *Bus, address: u32) Error!u16 {
         return switch (address) {
             0x0400_0000 => self.dispcnt,
-            0x0400_0002 => 0,
+            0x0400_0002 => @intFromBool(self.green_swap),
             0x0400_0004 => blk: {
                 // The video loop commits edges after retirement. Sample HBlank
                 // at the data beat without raising IRQ or scheduling DMA twice.

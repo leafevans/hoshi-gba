@@ -10,7 +10,11 @@ on Android and the headless tools on the desktop.
 | `src/root.zig` | Public API: the machine, the frame type, and the screen size. |
 | `src/machine.zig` | System-neutral wrapper (`System` GBA/GB/GBC); only GBA exists. |
 | `src/emulator.zig` | Frame loop: CPU, bus, video, audio, and save accessors. |
-| `src/core/cpu.zig` | ARM/Thumb execution, banked modes, exceptions, HLE interrupt path. |
+| `src/core/cpu.zig` | CPU state, instruction boundary, bus cycles, DMA and shared data access. |
+| `src/core/cpu/arm.zig`, `src/core/cpu/thumb.zig` | Instruction decoding and execution. |
+| `src/core/cpu/alu.zig` | Conditions, flags, shifts and multiplier timing. |
+| `src/core/cpu/registers.zig` | Register banks, pipeline PC and status register access. |
+| `src/core/cpu/exception.zig` | Exception entry, return, software interrupts and BIOS dispatch. |
 | `src/core/bus.zig` | Memory map, I/O registers, open bus, save routing. |
 | `src/core/waitstates.zig` | WAITCNT region wait tables. |
 | `src/core/scheduler.zig` | Global cycle clock shared by every component. |
