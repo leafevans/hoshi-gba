@@ -34,6 +34,8 @@ pub const Core = struct {
     cpsr: u32 = 0x1f,
     /// True when the next fetch continues a sequential instruction stream.
     sequential_fetch: bool = false,
+    /// Cartridge cycles available to the next sequential fetch during internal data beats.
+    fetch_overlap: u32 = 0,
     /// Saved program status of the current mode.
     spsr: u32 = 0,
     /// Banked stack and link registers for the two modes the core enters.
@@ -130,7 +132,7 @@ pub const Core = struct {
             self.bus.waitstates.nonseq(pc, true)
         else
             self.bus.waitstates.seq(pc, true);
-        self.charge(&cycles, fetch_wait);
+        self.chargeFetch(&cycles, pc, fetch_wait);
         const word = try self.bus.read(u32, pc);
         self.bus.code_addr = pc;
         self.bus.code_thumb = false;
@@ -230,10 +232,23 @@ pub const Core = struct {
         self.sampleIrq();
     }
 
-    /// Without prefetch, a data beat breaks the ROM instruction stream.
-    fn chargeData(self: *Core, cycles: *u32, wait: u32) void {
-        if (!self.bus.waitstates.prefetch) self.sequential_fetch = false;
+    /// Internal data beats leave the cartridge available for sequential prefetch.
+    fn chargeData(self: *Core, cycles: *u32, address: u32, wait: u32) void {
+        if (!self.bus.waitstates.prefetch or (address >= 0x0800_0000 and address < 0x1000_0000)) {
+            self.sequential_fetch = false;
+            self.fetch_overlap = 0;
+        } else if (self.sequential_fetch) {
+            self.fetch_overlap +|= wait;
+        }
         self.charge(cycles, wait);
+    }
+
+    fn chargeFetch(self: *Core, cycles: *u32, pc: u32, wait: u32) void {
+        const overlap = self.fetch_overlap;
+        self.fetch_overlap = 0;
+        const streaming = self.sequential_fetch and self.bus.waitstates.prefetch and
+            pc >= 0x0800_0000 and pc < 0x0e00_0000;
+        self.charge(cycles, if (streaming) wait -| overlap else wait);
     }
 
     /// Charge cycles to the bus clock and to this instruction.
@@ -610,7 +625,7 @@ pub const Core = struct {
         const adjusted = if (up) base +% offset else base -% offset;
         const address = if (pre) adjusted else base;
         const wide = !byte_mode;
-        self.chargeData(cycles, 1 + self.bus.waitstates.nonseq(address, wide));
+        self.chargeData(cycles, address, 1 + self.bus.waitstates.nonseq(address, wide));
         if (load) {
             const value: u32 = if (byte_mode) try self.bus.read(u8, address) else blk: {
                 // Unaligned word loads rotate the aligned word.
@@ -620,7 +635,7 @@ pub const Core = struct {
             if (!pre or writeback) self.regs[rn] = adjusted;
             self.regs[rd] = value;
             // Loads spend one internal cycle before the value is available.
-            self.charge(cycles, 1);
+            self.chargeInternal(cycles, 1);
             // Loading PC branches; the pipeline refills at the target.
             if (rd == 15) self.sequential_fetch = false;
         } else {
@@ -646,7 +661,7 @@ pub const Core = struct {
         const adjusted = if (up) base +% offset else base -% offset;
         const address = if (pre) adjusted else base;
         // Sample the load at the beginning of its data beat. Stores commit at the end.
-        self.chargeData(cycles, self.bus.waitstates.nonseq(address, false) + @as(u32, @intFromBool(!load)));
+        self.chargeData(cycles, address, self.bus.waitstates.nonseq(address, false) + @as(u32, @intFromBool(!load)));
         if (load) {
             const value: u32 = switch (sh) {
                 1 => blk: {
@@ -662,7 +677,7 @@ pub const Core = struct {
             };
             if (!pre or writeback) self.regs[rn] = adjusted;
             self.regs[rd] = value;
-            self.charge(cycles, 2); // data beat and load interlock
+            self.chargeInternal(cycles, 2); // data beat and load interlock
             if (rd == 15) self.sequential_fetch = false;
         } else {
             if (sh != 1) return error.UnsupportedInstruction;
@@ -679,6 +694,14 @@ pub const Core = struct {
         // banks it in SVC mode and restores it on return.
         const return_pc = self.regs[15];
         const thumb = self.cpsr & 0x20 != 0;
+        // HLE entry and exit include the two caller-region refills. The SWI
+        // fetch has already been charged by the ARM or Thumb decoder.
+        if (comment >= 0x06 and comment <= 0x0c) {
+            const caller = return_pc -% (if (thumb) @as(u32, 2) else 4);
+            const waits = &self.bus.waitstates;
+            // The decoder already charged one of the 46 service cycles.
+            self.charge(cycles, 45 + 2 * waits.nonseq(caller, !thumb) + waits.seq(caller, false));
+        }
         switch (comment) {
             0x06, 0x07 => { // Div / DivArm
                 const num: i32 = if (comment == 0x07) @bitCast(self.regs[1]) else @bitCast(self.regs[0]);
@@ -729,7 +752,7 @@ pub const Core = struct {
                 self.regs[0] = @as(u32, @bitCast(@as(i32, result.value)));
                 self.regs[1] = @bitCast(result.r1);
                 self.regs[3] = @bitCast(result.r3);
-                self.charge(cycles, result.cycles);
+                self.charge(cycles, result.cycles -| 3);
             },
             0x0a => { // ArcTan2
                 const result = bios_mod.arcTan2(@bitCast(self.regs[0]), @bitCast(self.regs[1]));
@@ -759,7 +782,7 @@ pub const Core = struct {
             else => return error.UnsupportedInstruction,
         }
         self.regs[15] = return_pc;
-        self.sequential_fetch = false;
+        self.sequential_fetch = comment >= 0x06 and comment <= 0x0c;
         // The service stub's last fetched word stays in the BIOS stream.
         self.bus.bios_prefetch = 0xE3A0_2004;
     }
@@ -777,14 +800,18 @@ pub const Core = struct {
         const stride: u32 = if (wide) 4 else 2;
         var value: u32 = 0;
         for (0..count) |i| {
+            const first = i % 8 == 0;
+            const waits = &self.bus.waitstates;
+            self.charge(cycles, if (first) waits.nonseq(src, wide) else waits.seq(src, wide));
             if (!fill or i == 0) {
                 value = if (wide) try self.bus.readDma(u32, src) else if (src & 1 != 0) try self.bus.readDma(u8, src) else try self.bus.readDma(u16, src);
             }
+            self.charge(cycles, if (first) waits.nonseq(dst, true) else waits.seq(dst, true));
             if (wide) try self.bus.write(u32, dst, value) else try self.bus.write(u16, dst, @truncate(value));
             if (!fill) src +%= stride;
             dst +%= stride;
+            self.charge(cycles, 3);
         }
-        self.charge(cycles, count * stride);
     }
 
     /// BIOS IntrWait/VBlankIntrWait. The dispatcher records acknowledged
@@ -909,7 +936,7 @@ pub const Core = struct {
             self.bus.waitstates.nonseq(pc, false)
         else
             self.bus.waitstates.seq(pc, false);
-        self.charge(&cycles, fetch_wait);
+        self.chargeFetch(&cycles, pc, fetch_wait);
         const op = try self.bus.read(u16, pc);
         self.bus.code_addr = pc;
         self.bus.code_thumb = true;
@@ -1072,6 +1099,7 @@ pub const Core = struct {
                         self.setNzResult(self.regs[rd]);
                     },
                     0xd => {
+                        self.chargeInternal(cycles, multiplierCycles(a, true));
                         self.regs[rd] = a *% b;
                         self.setNzResult(self.regs[rd]);
                     },
@@ -1088,9 +1116,9 @@ pub const Core = struct {
             0b01001 => { // ldr rd, [pc, #imm]
                 const rd: u4 = @truncate((op >> 8) & 0x7);
                 const addr = ((self.regs[15] +% 2) & 0xffff_fffc) +% (@as(u32, op & 0xff) * 4);
-                self.chargeData(cycles, 1 + self.bus.waitstates.nonseq(addr, true));
+                self.chargeData(cycles, addr, 1 + self.bus.waitstates.nonseq(addr, true));
                 self.regs[rd] = try self.bus.read(u32, addr);
-                self.charge(cycles, 1);
+                self.chargeInternal(cycles, 1);
             },
             0b01010, 0b01011 => try self.thumbLoadStoreRegister(op, cycles),
             0b01100, 0b01101, 0b01110, 0b01111 => { // ldr/str immediate
@@ -1101,7 +1129,7 @@ pub const Core = struct {
                 const rb: u4 = @truncate((op >> 3) & 0x7);
                 const rd: u4 = @truncate(op & 0x7);
                 const addr = self.regs[rb] +% (if (byte_mode) imm5 else imm5 * 4);
-                self.chargeData(cycles, 1 + self.bus.waitstates.nonseq(addr, !byte_mode));
+                self.chargeData(cycles, addr, 1 + self.bus.waitstates.nonseq(addr, !byte_mode));
                 if (load) {
                     if (byte_mode) {
                         self.regs[rd] = try self.bus.read(u8, addr);
@@ -1110,7 +1138,7 @@ pub const Core = struct {
                         const raw = try self.bus.read(u32, addr);
                         self.regs[rd] = std.math.rotr(u32, raw, @as(u5, @intCast((addr & 3) * 8)));
                     }
-                    self.charge(cycles, 1);
+                    self.chargeInternal(cycles, 1);
                 } else {
                     if (byte_mode) try self.bus.write(u8, addr, @truncate(self.regs[rd])) else try self.bus.write(u32, addr, self.regs[rd]);
                 }
@@ -1121,11 +1149,13 @@ pub const Core = struct {
                 const rb: u4 = @truncate((op >> 3) & 0x7);
                 const rd: u4 = @truncate(op & 0x7);
                 const addr = self.regs[rb] +% (imm5 * 2);
-                self.chargeData(cycles, 1 + self.bus.waitstates.nonseq(addr, false));
+                // Like ARM LDRH, sample at the start of the data beat.
+                const wait = self.bus.waitstates.nonseq(addr, false);
+                self.chargeData(cycles, addr, wait + @as(u32, @intFromBool(!load)));
                 if (load) {
                     const raw: u32 = try self.bus.readCpuHalf(addr);
                     self.regs[rd] = if (addr & 1 != 0) std.math.rotr(u32, raw, 8) else raw;
-                    self.charge(cycles, 1);
+                    self.chargeInternal(cycles, 2);
                 } else {
                     try self.bus.write(u16, addr, @truncate(self.regs[rd]));
                 }
@@ -1134,12 +1164,12 @@ pub const Core = struct {
                 const load = op & 0x0800 != 0;
                 const rd: u4 = @truncate((op >> 8) & 0x7);
                 const addr = self.regs[13] +% (@as(u32, op & 0xff) * 4);
-                self.chargeData(cycles, 1 + self.bus.waitstates.nonseq(addr, true));
+                self.chargeData(cycles, addr, 1 + self.bus.waitstates.nonseq(addr, true));
                 if (load) {
                     // Unaligned word loads rotate the aligned word.
                     const raw = try self.bus.read(u32, addr);
                     self.regs[rd] = std.math.rotr(u32, raw, @as(u5, @intCast((addr & 3) * 8)));
-                    self.charge(cycles, 1);
+                    self.chargeInternal(cycles, 1);
                 } else {
                     try self.bus.write(u32, addr, self.regs[rd]);
                 }
@@ -1160,7 +1190,7 @@ pub const Core = struct {
                     // STM stores the pipeline PC. Both step the base by 0x40.
                     const addr = self.regs[rb];
                     self.regs[rb] = addr +% 0x40;
-                    self.chargeData(cycles, 1 + self.bus.waitstates.nonseq(addr, true));
+                    self.chargeData(cycles, addr, 1 + self.bus.waitstates.nonseq(addr, true));
                     if (load) {
                         const value = try self.bus.read(u32, addr);
                         self.regs[15] = value & 0xffff_fffe;
@@ -1172,15 +1202,17 @@ pub const Core = struct {
                     }
                     return;
                 }
-                const final_base = self.regs[rb] +% (@as(u32, @popCount(list)) * 4);
-                var addr = self.regs[rb];
+                const start = self.regs[rb];
+                const final_base = start +% (@as(u32, @popCount(list)) * 4);
+                var addr = start;
                 const first_reg: u4 = @intCast(@ctz(list));
                 var first = true;
                 var i: u4 = 0;
                 while (i < 8) : (i += 1) {
                     if (list & (@as(u8, 1) << @as(u3, @intCast(i))) == 0) continue;
-                    const wait = if (first) self.bus.waitstates.nonseq(addr, true) else self.bus.waitstates.seq(addr, true);
-                    self.chargeData(cycles, 1 + wait);
+                    if (!first and addr == bus_mod.rom_base) self.cartHandoff(cycles, start, final_base);
+                    const wait = self.blockWait(addr, first);
+                    self.chargeData(cycles, addr, 1 + wait);
                     first = false;
                     if (load) {
                         self.regs[i] = try self.bus.read(u32, addr);
@@ -1190,7 +1222,7 @@ pub const Core = struct {
                     }
                     addr +%= 4;
                 }
-                if (load) self.charge(cycles, 1);
+                if (load) self.chargeInternal(cycles, 1);
                 if (!load or list & (@as(u8, 1) << @as(u3, @intCast(rb))) == 0) {
                     self.regs[rb] = final_base;
                 }
@@ -1210,7 +1242,7 @@ pub const Core = struct {
         if (op & 0x0200 != 0) {
             // The halfword and sign-extended forms: bits 11:10 select.
             const kind: u2 = @truncate(op >> 10);
-            self.chargeData(cycles, 1 + self.bus.waitstates.nonseq(addr, false));
+            self.chargeData(cycles, addr, 1 + self.bus.waitstates.nonseq(addr, false));
             switch (kind) {
                 0 => try self.bus.write(u16, addr, @truncate(self.regs[rd])), // STRH
                 1 => self.regs[rd] = @bitCast(@as(i32, @as(i8, @bitCast(try self.bus.read(u8, addr))))), // LDRSB
@@ -1223,12 +1255,12 @@ pub const Core = struct {
                 else
                     @bitCast(@as(i32, @as(i16, @bitCast(try self.bus.readCpuHalf(addr))))),
             }
-            if (kind != 0) self.charge(cycles, 1);
+            if (kind != 0) self.chargeInternal(cycles, 1);
             return;
         }
         const load = op & (1 << 11) != 0;
         const byte_mode = op & (1 << 10) != 0;
-        self.chargeData(cycles, 1 + self.bus.waitstates.nonseq(addr, !byte_mode));
+        self.chargeData(cycles, addr, 1 + self.bus.waitstates.nonseq(addr, !byte_mode));
         if (load) {
             if (byte_mode) {
                 self.regs[rd] = try self.bus.read(u8, addr);
@@ -1237,10 +1269,26 @@ pub const Core = struct {
                 const raw = try self.bus.read(u32, addr);
                 self.regs[rd] = std.math.rotr(u32, raw, @as(u5, @intCast((addr & 3) * 8)));
             }
-            self.charge(cycles, 1);
+            self.chargeInternal(cycles, 1);
         } else {
             if (byte_mode) try self.bus.write(u8, addr, @truncate(self.regs[rd])) else try self.bus.write(u32, addr, self.regs[rd]);
         }
+    }
+
+    // ARM and Thumb block transfers visit words in ascending address order.
+    // The first beat in a new bus region cannot continue the previous burst.
+    fn blockWait(self: *const Core, addr: u32, first: bool) u32 {
+        const restart = first or (addr >> 24) != ((addr -% 4) >> 24);
+        return if (restart) self.bus.waitstates.nonseq(addr, true) else self.bus.waitstates.seq(addr, true);
+    }
+
+    /// Match the cartridge handoff phase used by Cpu.burstWait. A single
+    /// ROM word has no following sequential beat to delay.
+    fn cartHandoff(self: *Core, cycles: *u32, start: u32, end: u32) void {
+        if (!self.bus.waitstates.prefetch or start >= bus_mod.rom_base or end <= bus_mod.rom_base + 4) return;
+        const internal_words = (bus_mod.rom_base - start) >> 2;
+        const short_seq = self.bus.waitstates.raw & 0x10 != 0;
+        if ((internal_words & 1 != 0) == short_seq) self.charge(cycles, 1);
     }
 
     fn thumbMisc(self: *Core, op: u16, cycles: *u32) Error!void {
@@ -1263,15 +1311,15 @@ pub const Core = struct {
             var i: u4 = 0;
             while (i < 8) : (i += 1) {
                 if (list & (@as(u8, 1) << @as(u3, @intCast(i))) == 0) continue;
-                const wait = if (first) self.bus.waitstates.nonseq(addr, true) else self.bus.waitstates.seq(addr, true);
-                self.chargeData(cycles, 1 + wait);
+                const wait = self.blockWait(addr, first);
+                self.chargeData(cycles, addr, 1 + wait);
                 first = false;
                 try self.bus.write(u32, addr, self.regs[i]);
                 addr +%= 4;
             }
             if (lr) {
-                const wait = if (first) self.bus.waitstates.nonseq(addr, true) else self.bus.waitstates.seq(addr, true);
-                self.chargeData(cycles, 1 + wait);
+                const wait = self.blockWait(addr, first);
+                self.chargeData(cycles, addr, 1 + wait);
                 try self.bus.write(u32, addr, self.regs[14]);
             }
             return;
@@ -1285,21 +1333,21 @@ pub const Core = struct {
             var i: u4 = 0;
             while (i < 8) : (i += 1) {
                 if (list & (@as(u8, 1) << @as(u3, @intCast(i))) == 0) continue;
-                const wait = if (first) self.bus.waitstates.nonseq(addr, true) else self.bus.waitstates.seq(addr, true);
-                self.chargeData(cycles, 1 + wait);
+                const wait = self.blockWait(addr, first);
+                self.chargeData(cycles, addr, 1 + wait);
                 first = false;
                 self.regs[i] = try self.bus.read(u32, addr);
                 addr +%= 4;
             }
             if (pc_bit) {
-                const wait = if (first) self.bus.waitstates.nonseq(addr, true) else self.bus.waitstates.seq(addr, true);
-                self.chargeData(cycles, 1 + wait);
+                const wait = self.blockWait(addr, first);
+                self.chargeData(cycles, addr, 1 + wait);
                 const target = try self.bus.read(u32, addr);
                 // A Thumb pop that loads the PC also selects the instruction
                 // set from the loaded address's low bit.
                 self.setThumb(target & 1 != 0);
                 self.regs[15] = target & 0xffff_fffe;
-                self.charge(cycles, 1);
+                self.chargeInternal(cycles, 1);
                 self.sequential_fetch = false;
             }
             self.regs[13] = self.regs[13] +% (count * 4);
@@ -1314,7 +1362,7 @@ pub const Core = struct {
         const target = self.regs[15] +% 2 +% @as(u32, @bitCast(@as(i32, raw) * 2));
         self.charge(cycles, 2 + self.bus.waitstates.branch(target, false));
         self.regs[15] = target;
-        self.sequential_fetch = false;
+        self.sequential_fetch = true;
     }
 
     fn thumbConditionalBranch(self: *Core, op: u16, cycles: *u32) Error!void {
@@ -1384,7 +1432,7 @@ pub const Core = struct {
 
         if (empty) {
             // An empty list transfers PC like a single word branch.
-            self.chargeData(cycles, 1 + self.bus.waitstates.nonseq(addr, true));
+            self.chargeData(cycles, addr, 1 + self.bus.waitstates.nonseq(addr, true));
             if (load) {
                 self.regs[15] = (try self.bus.read(u32, addr)) & 0xffff_fffc;
                 self.sequential_fetch = false;
@@ -1397,6 +1445,8 @@ pub const Core = struct {
             return;
         }
 
+        const start = addr;
+        const burst_end = start +% total;
         const first_reg: u4 = @intCast(@ctz(list));
         var first = true;
         var i: u5 = 0;
@@ -1404,8 +1454,9 @@ pub const Core = struct {
             const bit = @as(u16, 1) << @as(u4, @intCast(i));
             if (list & bit == 0) continue;
             const register: u4 = @intCast(i);
-            const wait = if (first) self.bus.waitstates.nonseq(addr, true) else self.bus.waitstates.seq(addr, true);
-            self.chargeData(cycles, 1 + wait);
+            if (!first and addr == bus_mod.rom_base) self.cartHandoff(cycles, start, burst_end);
+            const wait = self.blockWait(addr, first);
+            self.chargeData(cycles, addr, 1 + wait);
             first = false;
             if (load) {
                 self.regs[register] = try self.bus.read(u32, addr);
@@ -1420,7 +1471,7 @@ pub const Core = struct {
             }
             addr +%= 4;
         }
-        if (load) self.charge(cycles, 1);
+        if (load) self.chargeInternal(cycles, 1);
         if (writeback and (!load or (list & (@as(u16, 1) << rn) == 0))) {
             self.regs[rn] = final_base;
         }
@@ -1437,11 +1488,25 @@ pub const Core = struct {
 
     /// Cycles a multiply spends on its multiplier operand: one internal cycle
     /// per significant byte, plus the accumulate and long-result cycles.
-    fn multiplierCycles(value: u32) u32 {
-        return 1 +
-            @as(u32, @intFromBool(value > 0xff)) +
-            @as(u32, @intFromBool(value > 0xffff)) +
-            @as(u32, @intFromBool(value > 0xffffff));
+    fn multiplierCycles(value: u32, signed: bool) u32 {
+        // Short and signed-long products terminate on either zero or sign extension.
+        const significant = if (signed) @min(value, ~value) else value;
+        if (significant <= 0xff) return 1;
+        if (significant <= 0xffff) return 2;
+        if (significant <= 0xffffff) return 3;
+        return 4;
+    }
+
+    // Multiply internal cycles interrupt the instruction bus unless the
+    // cartridge prefetcher can keep the sequential stream active.
+    fn chargeMultiply(self: *Core, cycles: *u32, count: u32) void {
+        if (!self.bus.waitstates.prefetch) self.sequential_fetch = false;
+        self.chargeInternal(cycles, count);
+    }
+
+    fn chargeInternal(self: *Core, cycles: *u32, count: u32) void {
+        if (self.bus.waitstates.prefetch and self.sequential_fetch) self.fetch_overlap +|= count;
+        self.charge(cycles, count);
     }
 
     fn multiply(self: *Core, word: u32, cycles: *u32) Error!void {
@@ -1451,18 +1516,19 @@ pub const Core = struct {
         const rn: u4 = @truncate(word >> 12);
         const rs: u4 = @truncate(word >> 8);
         const rm: u4 = @truncate(word);
+        const multiplier = self.readReg(rs);
         // The flag behaviour (including the C carry-out) follows the hardware
         // multiplier model the aggregate core uses.
         const product = if (accumulate)
-            arm_mul.mla(self.readReg(rm), self.readReg(rs), self.readReg(rn))
+            arm_mul.mla(self.readReg(rm), multiplier, self.readReg(rn))
         else
-            arm_mul.mul(self.readReg(rm), self.readReg(rs));
+            arm_mul.mul(self.readReg(rm), multiplier);
         self.regs[rd] = @truncate(product.value);
         if (set_flags) {
             self.setNzResult(self.regs[rd]);
             self.setCarry(product.carry);
         }
-        self.charge(cycles, multiplierCycles(self.readReg(rs)) + @as(u32, @intFromBool(accumulate)));
+        self.chargeMultiply(cycles, multiplierCycles(multiplier, true) + @as(u32, @intFromBool(accumulate)));
     }
 
     fn longMultiply(self: *Core, word: u32, cycles: *u32) Error!void {
@@ -1489,7 +1555,7 @@ pub const Core = struct {
             self.setNZ(product.value >> 63 != 0, product.value == 0);
             self.setCarry(product.carry);
         }
-        self.charge(cycles, multiplierCycles(self.readReg(rs)) + 1 + @as(u32, @intFromBool(accumulate)));
+        self.chargeMultiply(cycles, multiplierCycles(s_val, signed) + 1 + @as(u32, @intFromBool(accumulate)));
     }
 
     fn setNZ(self: *Core, negative: bool, zero: bool) void {
@@ -1551,7 +1617,7 @@ test "internal data access breaks ROM sequencing only without prefetch" {
         var core = Core.init(&bus);
         core.regs[1] = 0x0300_0000;
         _ = try core.step();
-        const next = if (cnt == 0) bus.waitstates.nonseq(0x0800_0004, true) else bus.waitstates.seq(0x0800_0004, true);
+        const next = if (cnt == 0) bus.waitstates.nonseq(0x0800_0004, true) else bus.waitstates.seq(0x0800_0004, true) - 2;
         try std.testing.expectEqual(next + 1, try core.step());
         try std.testing.expectEqual(bus.waitstates.seq(0x0800_0008, true) + 1, try core.step());
     }
@@ -1628,6 +1694,43 @@ test "mov between registers" {
     try std.testing.expectEqual(@as(u32, 0x0600_0000), core.regs[4]);
 }
 
+test "cartridge handoff only delays a continuing prefetched burst" {
+    var bus: Bus = .{ .rom = &.{} };
+    var core = Core.init(&bus);
+    var cycles: u32 = 0;
+    const rom = bus_mod.rom_base;
+    core.cartHandoff(&cycles, rom - 8, rom + 8);
+    bus.waitstates.adjust(0x4000);
+    core.cartHandoff(&cycles, rom - 8, rom + 4);
+    core.cartHandoff(&cycles, rom - 4, rom + 8);
+    try std.testing.expectEqual(@as(u32, 0), cycles);
+    core.cartHandoff(&cycles, rom - 8, rom + 8);
+    try std.testing.expectEqual(@as(u32, 1), cycles);
+    bus.waitstates.adjust(0x4010);
+    core.cartHandoff(&cycles, rom - 4, rom + 8);
+    try std.testing.expectEqual(@as(u32, 2), cycles);
+}
+
+test "ARM and Thumb LDM restart the burst on entering Game Pak ROM" {
+    const rom = [_]u8{ 0x78, 0x56, 0x34, 0x12, 0xef, 0xcd, 0xab, 0x90 };
+    var bus: Bus = .{ .rom = &rom };
+    try bus.write(u32, 0x07ff_fffc, 0x1122_3344);
+    for ([_]bool{ false, true }) |thumb| {
+        var core = Core.init(&bus);
+        core.setThumb(thumb);
+        core.regs[15] = 0x0300_0000;
+        core.regs[2] = 0x07ff_fffc;
+        // ldmia r2!, {r3-r5}: OAM, first ROM word, sequential ROM word.
+        try bus.write(u32, core.regs[15], if (thumb) 0xca38 else 0xe8b2_0038);
+        const expected = 5 + bus.waitstates.nonseq(0x0800_0000, true) + bus.waitstates.seq(0x0800_0004, true);
+        try std.testing.expectEqual(expected, try core.step());
+        try std.testing.expectEqual(@as(u32, 0x0800_0008), core.regs[2]);
+        try std.testing.expectEqual(@as(u32, 0x1122_3344), core.regs[3]);
+        try std.testing.expectEqual(@as(u32, 0x1234_5678), core.regs[4]);
+        try std.testing.expectEqual(@as(u32, 0x90ab_cdef), core.regs[5]);
+    }
+}
+
 test "block transfers write and read back in order" {
     const program = [_]u8{
         0x03, 0x00, 0x2d, 0xe9, // stmfd sp!, {r0, r1}
@@ -1653,6 +1756,72 @@ test "block transfers write and read back in order" {
     try std.testing.expectEqual(@as(u32, 0x1111_1111), core.regs[0]);
     try std.testing.expectEqual(@as(u32, 0x2222_2222), core.regs[1]);
     try std.testing.expectEqual(@as(u32, 0x0300_1000), core.regs[13]);
+}
+
+test "multiply timing uses the original multiplier before writeback" {
+    const rom = [_]u8{ 0x90, 0x01, 0x01, 0xe0 }; // mul r1, r0, r1
+    var bus: Bus = .{ .rom = &rom };
+    var core = Core.init(&bus);
+    core.regs[0] = 0;
+    core.regs[1] = 0x1234_5678;
+    try std.testing.expectEqual(bus.waitstates.nonseq(0x0800_0000, true) + 5, try core.step());
+    try std.testing.expectEqual(@as(u32, 0), core.regs[1]);
+    try std.testing.expectEqual(@as(u32, 1), Core.multiplierCycles(0xffff_ff00, true));
+    try std.testing.expectEqual(@as(u32, 4), Core.multiplierCycles(0xffff_ff00, false));
+}
+
+test "Thumb LDRH samples TM0 before the data beat completes" {
+    var bus: Bus = .{ .rom = &.{} };
+    var core = Core.init(&bus);
+    core.setThumb(true);
+    core.regs[15] = 0x0300_0000;
+    core.regs[1] = 0x0400_0100;
+    try bus.write(u16, core.regs[15], 0x8808); // ldrh r0, [r1]
+    bus.timers.writeControl(0, 0x80);
+    try std.testing.expectEqual(@as(u32, 3), try core.step());
+    try std.testing.expectEqual(@as(u32, 1), core.regs[0]);
+    try std.testing.expectEqual(@as(u16, 3), bus.timers.channels[0].counter);
+}
+
+test "taken Thumb branch pays the ROM non-sequential wait once" {
+    const rom = [_]u8{ 0, 0xe0, 0, 0, 0xc0, 0x46 };
+    var bus: Bus = .{ .rom = &rom };
+    var core = Core.init(&bus);
+    core.setThumb(true);
+    const n = bus.waitstates.nonseq(0x0800_0000, false);
+    const seq = bus.waitstates.seq(0x0800_0004, false);
+    try std.testing.expectEqual(3 + n + n + seq, try core.step());
+    try std.testing.expectEqual(@as(u32, 0x0800_0004), core.regs[15]);
+    try std.testing.expectEqual(1 + seq, try core.step());
+}
+
+test "Thumb multiply uses the old destination as multiplier" {
+    const rom = [_]u8{ 0x48, 0x43 }; // mul r0, r1
+    var bus: Bus = .{ .rom = &rom };
+    var core = Core.init(&bus);
+    core.cpsr |= 0x20;
+    core.regs[0] = 0x1234;
+    core.regs[1] = 1;
+    try std.testing.expectEqual(bus.waitstates.nonseq(0x0800_0000, false) + 3, try core.step());
+}
+
+test "ARM multiply breaks ROM sequencing unless prefetch keeps running" {
+    const rom = [_]u8{
+        0x90, 0x01, 0x04, 0xe0, // mul r4, r0, r1
+        0x00, 0x00, 0xa0, 0xe1, // nop
+        0x00, 0x00, 0xa0, 0xe1, // nop
+    };
+    var bus: Bus = .{ .rom = &rom };
+    for ([_]u16{ 0, 0x4000 }) |cnt| {
+        bus.waitstates.adjust(cnt);
+        var core = Core.init(&bus);
+        core.regs[1] = 0x1234;
+        _ = try core.step();
+        const seq = bus.waitstates.seq(0x0800_0004, true);
+        const wait = if (cnt == 0) bus.waitstates.nonseq(0x0800_0004, true) else seq - 2;
+        try std.testing.expectEqual(wait + 1, try core.step());
+        try std.testing.expectEqual(seq + 1, try core.step());
+    }
 }
 
 test "multiply and the multiplier cycles" {
@@ -1793,6 +1962,22 @@ test "BIOS copies reject protected sources and zero-extend odd halfword reads" {
     core.regs[2] = 2;
     try core.biosCall(0x0b, &cycles);
     try std.testing.expectEqual(@as(u32, 0x00fe_00ab), try bus.read(u32, core.regs[1]));
+}
+
+test "BIOS math charges the caller's instruction width on both refills" {
+    const rom = [_]u8{ 0, 0, 8, 0xef, 8, 0xdf };
+    var bus: Bus = .{ .rom = &rom };
+    for ([_]bool{ false, true }) |thumb| {
+        var core = Core.init(&bus);
+        core.setThumb(thumb);
+        if (thumb) core.regs[15] +%= 4;
+        core.regs[0] = 81;
+        const pc = core.regs[15];
+        const n = bus.waitstates.nonseq(pc, !thumb);
+        const expected = n + 46 + 2 * n + bus.waitstates.seq(pc, false) + bios_mod.sqrt(81).cycles;
+        try std.testing.expectEqual(expected, try core.step());
+        try std.testing.expectEqual(@as(u32, 9), core.regs[0]);
+    }
 }
 
 test "CpuSet fills a halfword region" {
