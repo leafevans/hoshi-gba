@@ -15,8 +15,12 @@ const irq_mod = @import("irq.zig");
 fn transferUnit(bus: anytype, ch: *Dma.Channel, src_ctrl: u2, dst_ctrl: u2, wide: bool, remaining: usize) !void {
     const step_bytes: u32 = if (wide) 4 else 2;
     const lane_mask = step_bytes - 1;
-    const src = ch.internal_src & ~lane_mask;
+    const logical = ch.internal_src & ~lane_mask;
+    const src = if (isRom(logical)) ch.rom_next orelse logical else logical;
+    if (isRom(logical)) ch.rom_next = src +% step_bytes;
     const dst = ch.internal_dst & ~lane_mask;
+    if (isRom(dst)) ch.rom_next = (ch.rom_next orelse dst) +% step_bytes;
+    if (!isRom(logical) and !isRom(dst)) ch.rom_next = null;
     if ((src >> 24 == 0x0d) or (dst >> 24 == 0x0d)) {
         const bits: usize = if (wide) 2 else 1;
         var sub: usize = 0;
@@ -52,12 +56,7 @@ fn transferUnit(bus: anytype, ch: *Dma.Channel, src_ctrl: u2, dst_ctrl: u2, wide
         try bus.write(u16, dst, value);
         if (src >= 0x0200_0000) bus.dma_bus = (ch.latch & 0xffff) | (ch.latch << 16);
     }
-    // The cartridge bus always streams forward: the GBA ignores the source
-    // control bits for ROM sources, which the test suite checks.
-    const rom_source = src >> 24 >= 0x08 and src >> 24 <= 0x0d;
-    ch.internal_src = if (rom_source)
-        ch.internal_src +% step_bytes
-    else switch (src_ctrl) {
+    ch.internal_src = switch (src_ctrl) {
         0 => ch.internal_src +% step_bytes,
         1 => ch.internal_src -% step_bytes,
         2, 3 => ch.internal_src,
@@ -67,6 +66,10 @@ fn transferUnit(bus: anytype, ch: *Dma.Channel, src_ctrl: u2, dst_ctrl: u2, wide
         1 => ch.internal_dst -% step_bytes,
         2 => ch.internal_dst,
     };
+}
+
+fn isRom(address: u32) bool {
+    return address >= 0x0800_0000 and address < 0x0d00_0000;
 }
 
 pub const Dma = struct {
@@ -101,6 +104,9 @@ pub const Dma = struct {
         count_latched: bool = false,
         overlaps_cpu: bool = false,
         continuation: bool = false,
+        // Game Pak reads and writes share a forward-only burst counter.
+        rom_next: ?u32 = null,
+        last_page_end: bool = false,
 
         // DMxCNT_H: enable (15), IRQ (14), timing (12-13), 32-bit (10),
         // repeat (9), address control (5-7).
@@ -200,7 +206,7 @@ pub const Dma = struct {
         }
     }
 
-    pub const Completion = struct { irq_mask: u16 = 0, cycles: u32 = 0 };
+    pub const Completion = struct { irq_mask: u16 = 0, cycles: u32 = 0, defer_stall: bool = false };
 
     pub fn runPending(self: *Dma, bus: anytype) !u16 {
         return (try self.runPendingTimed(bus)).irq_mask;
@@ -265,6 +271,10 @@ pub const Dma = struct {
             // An immediate transfer that uses an already-prefetched CPU slot
             // samples an undriven I/O source after that slot completes.
             const continuing = ch.continuation;
+            if (!continuing) {
+                ch.rom_next = null;
+                ch.last_page_end = false;
+            }
             const overlap = allow_overlap and !continuing and hidden and
                 ch.startTiming() == 0 and @TypeOf(bus.*).unmappedDmaIo(ch.internal_src);
             if (overlap and !ch.overlaps_cpu) {
@@ -321,7 +331,19 @@ pub const Dma = struct {
                 for (self.channels[0..idx]) |other| {
                     if (other.enabled() and other.startTiming() != 0) break true;
                 } else false;
+            var cartridge_cycles: u32 = 0;
+            var used_cartridge = false;
+            const width: u32 = if (wide) 4 else 2;
             while (i < units) {
+                const src = ch.internal_src & ~(width - 1);
+                const dst = ch.internal_dst & ~(width - 1);
+                const first_beat = i == 0 and !continuing;
+                const in_rom = isRom(src) or isRom(dst);
+                const restart = first_beat or ch.last_page_end or (in_rom and ch.rom_next == null);
+                used_cartridge = used_cartridge or in_rom;
+                cartridge_cycles += 2 + (if (restart) bus.waitstates.nonseq(src, wide) else bus.waitstates.seq(src, wide)) +
+                    (if (restart) bus.waitstates.nonseq(dst, wide) else bus.waitstates.seq(dst, wide));
+                ch.last_page_end = isRom(src) and @TypeOf(bus.waitstates).startsRomPage(src +% width);
                 if (timer_stream and i != 0) {
                     const write_wait = if (i == 1 and !continuing) bus.waitstates.nonseq(start_dst, wide) else bus.waitstates.seq(start_dst, wide);
                     bus.timer_phase += 2 + write_wait;
@@ -337,7 +359,11 @@ pub const Dma = struct {
                 // Internal instruction fetch can overlap setup, not the peripheral read and writeback.
                 result.cycles += 1 + 2 * i;
             }
-            if (i != 0 and !hidden and !resumed) {
+            if (hidden and used_cartridge and !resumed and start_delay != 0) {
+                // A prefetched successor can retire before the cartridge stall.
+                result.defer_stall = frame_grant and !preempted;
+                result.cycles += cartridge_cycles + @as(u32, if (preempted) 0 else 2);
+            } else if (i != 0 and !hidden and !resumed) {
                 const first = 2 + bus.waitstates.nonseq(start_src, wide) +
                     bus.waitstates.nonseq(start_dst, wide);
                 const streaming = 2 + bus.waitstates.seq(start_src, wide) +
@@ -635,6 +661,35 @@ test "DMA address registers mask instead of dropping" {
     // DMA0 masks the cartridge window down past the BIOS into open bus.
     try bus.write(u32, 0x0400_00b0, 0x0803_0000);
     try std.testing.expectEqual(@as(u32, 0x0003_0000), bus.dma.channels[0].sad);
+}
+
+test "DMA restarts a ROM burst on crossing a 128 KiB page" {
+    const std = @import("std");
+    const Bus = @import("bus.zig").Bus;
+    var bus: Bus = .{ .rom = &.{}, .code_addr = 0x0300_0000 };
+    for ([_]u32{ 0x0801_fff0, 0x0801_fff8 }, [_]u32{ 32, 34 }) |src, expected| {
+        bus.dma.writeSad(1, src);
+        bus.dma.writeDad(1, 0x0300_0000);
+        bus.dma.writeCount(1, 4);
+        bus.dma.writeControl(1, 0x8440);
+        const grant = try bus.dma.runFrameGrant(&bus);
+        try std.testing.expectEqual(expected, grant.cycles);
+    }
+}
+
+test "Game Pak write advances the burst address before a following ROM read" {
+    const std = @import("std");
+    const Bus = @import("bus.zig").Bus;
+    const rom = [_]u8{ 1, 0, 2, 0, 3, 0 };
+    var bus: Bus = .{ .rom = &rom, .code_addr = 0x0300_0000 };
+    bus.dma.writeSad(3, 0x07ff_fffe);
+    bus.dma.writeDad(3, 0x0800_0000);
+    bus.dma.writeCount(3, 3);
+    bus.dma.writeControl(3, 0x8020);
+    const grant = try bus.dma.runFrameGrant(&bus);
+    try std.testing.expectEqual(@as(u32, 16), grant.cycles);
+    try std.testing.expectEqual(@as(u16, 2), try bus.read(u16, 0x07ff_fffe));
+    try std.testing.expectEqual(@as(u16, 3), try bus.read(u16, 0x07ff_fffc));
 }
 
 test "cartridge DMA sources always advance" {

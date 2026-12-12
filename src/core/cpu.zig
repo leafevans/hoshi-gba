@@ -217,7 +217,7 @@ pub const Core = struct {
     // ARM and Thumb block transfers visit words in ascending address order.
     // The first beat in a new bus region cannot continue the previous burst.
     pub fn blockWait(self: *const Core, addr: u32, first: bool) u32 {
-        const restart = first or (addr >> 24) != ((addr -% 4) >> 24);
+        const restart = first or (addr >> 24) != ((addr -% 4) >> 24) or @import("waitstates.zig").Waitstates.startsRomPage(addr & ~@as(u32, 3));
         return if (restart) self.bus.waitstates.nonseq(addr, true) else self.bus.waitstates.seq(addr, true);
     }
 

@@ -15,7 +15,6 @@ const paletteColor = format.paletteColor;
 
 pub const TextLine = struct {
     enabled: bool = false,
-    drawn: bool = false,
     prefetched: bool = false,
     first: usize = 0,
     horizontal: u32 = 0,
@@ -26,20 +25,17 @@ pub const TextLine = struct {
     orders: [screen_width]u8 = @splat(0),
 
     pub fn advance(self: *TextLine, bus: *const Bus, bg: u2, line: usize, begin: usize, end: usize, row: *[screen_width]u8) void {
-        var start = begin;
         if (!self.enabled) {
             if (begin != 0 or !self.prefetched) self.configure(bus, bg, line);
             // Approximate the shifter restart; exact line-start timing is unresolved.
             self.first = if (begin == 0) 0 else (begin / 8) * 8 + 2;
-            if (!self.drawn and begin < 8) start = 0;
             self.enabled = true;
-            self.drawn = true;
         }
         self.fetcher.bus = bus;
         const offset = if (self.first == 0) 0 else (self.first + self.horizontal) & 7;
         const next_tile = self.first + 8 - offset;
         const order = @as(u8, @truncate(bus.bgcnt[bg] & 3)) * 5 + 1 + bg;
-        for (start..end) |x| {
+        for (begin..end) |x| {
             if (x >= self.first) {
                 const sx = self.sourceX(x, offset, next_tile);
                 row[x] = @intCast(self.fetcher.pixel(sx));

@@ -84,6 +84,11 @@ pub const Waitstates = struct {
         }
     }
 
+    pub fn startsRomPage(address: u32) bool {
+        const page_bytes = 128 * 1024;
+        return address >= 0x0800_0000 and address < 0x0e00_0000 and address & (page_bytes - 1) == 0;
+    }
+
     /// Wait cycles for a non-sequential access to `address`.
     pub fn nonseq(self: *const Waitstates, address: u32, wide: bool) u32 {
         const table = if (wide) self.nonseq32 else self.nonseq16;

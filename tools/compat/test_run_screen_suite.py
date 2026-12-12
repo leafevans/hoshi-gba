@@ -74,6 +74,16 @@ class ComparisonTests(unittest.TestCase):
 
 
 class DecodeTests(unittest.TestCase):
+    def test_shifted_font_with_padding_does_not_replace_spaces(self):
+        from run_screen_suite import find_font
+
+        blank = bytes(8)
+        glyphs = [blank] + [bytes([i]) * 8 for i in range(1, 96)]
+        rom = blank + bytes([255]) * 8 + b"".join(glyphs)
+        cells = [[glyphs[33], blank, glyphs[34]]]
+        table = find_font(rom, cells)
+        self.assertEqual(decode(cells, table), ["A B"])
+
     def test_unknown_glyphs_become_question_marks(self):
         cells = [[b"\x01" * 8] * 8]
         self.assertEqual(decode(cells, {}), ["????????"])

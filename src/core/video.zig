@@ -992,6 +992,24 @@ test "Mode 0 rectangular windows override OBJ coverage and wrap across zero" {
     try std.testing.expectEqualSlices(u16, &.{ 0x03e0, 0x7c00, 0x7c00 }, video.frame[3 * screen_width - 3 ..][0..3]);
 }
 
+test "early BG restart cannot repaint pixels already output with the backdrop" {
+    var bus: Bus = .{ .rom = &.{}, .dispcnt = 0x0100 };
+    var video: Video = .{};
+    try bus.write(u16, 0x0400_0008, 0x0100);
+    try bus.write(u32, 0x0600_0000, 0x1111_1111);
+    try bus.write(u32, 0x0600_0004, 0x2222_2222);
+    try bus.write(u16, 0x0500_0000, 0x7fff);
+    try bus.write(u16, 0x0500_0002, 0x001f);
+    try bus.write(u16, 0x0500_0004, 0x03e0);
+    _ = video.advance(&bus, cycles_per_line);
+    try bus.write(u16, 0x0400_0000, 0);
+    const on = pixel_output_start_cycle + 2 * cycles_per_pixel;
+    _ = video.advance(&bus, on);
+    try bus.write(u16, 0x0400_0000, 0x0100);
+    _ = video.advance(&bus, hblank_start - on);
+    try std.testing.expectEqualSlices(u16, &.{ 0x7fff, 0x7fff, 0x03e0 }, video.frame[screen_width..][0..3]);
+}
+
 test "late text BG re-enable delays the first tile without shifting the next" {
     var bus: Bus = .{ .rom = &.{}, .dispcnt = 0x0100 };
     var video: Video = .{};

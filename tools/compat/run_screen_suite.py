@@ -83,6 +83,11 @@ def find_font(rom, cells):
             rom[offset + CELL * i : offset + CELL * (i + 1)]: chr(FIRST_CHAR + i)
             for i in range(GLYPHS)
         }
+        # A shifted candidate can cover every visible glyph but map padding
+        # to a printable character. The actual ASCII space must remain blank.
+        if table.get(blank) != " ":
+            offset = rom.find(blank, offset + 1)
+            continue
         covered = sum(1 for glyph in needed if glyph in table)
         if covered > best[0]:
             best = (covered, table)

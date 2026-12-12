@@ -27,6 +27,7 @@ pub const Emulator = struct {
     video: video_mod.Video,
     fault: ?Fault,
     dma_stall: u32,
+    deferred_dma: u32,
     /// Guest cycles retired so far; used by the tracing tools.
     total_cycles: u64,
     dma_irq: u16,
@@ -54,6 +55,7 @@ pub const Emulator = struct {
         @memset(&self.video.frame, 0x7fff);
         self.fault = null;
         self.dma_stall = 0;
+        self.deferred_dma = 0;
         self.total_cycles = 0;
         self.dma_irq = 0;
         self.cheats = .{};
@@ -130,12 +132,17 @@ pub const Emulator = struct {
                     self.dma_irq = 0;
                 }
             }
-            if (self.dma_stall == 0 and (self.bus.dma.pending != 0 or self.bus.halt_request)) {
+            if (self.deferred_dma != 0) {
+                self.dma_stall = self.deferred_dma;
+                self.deferred_dma = 0;
+            } else if (self.dma_stall == 0 and (self.bus.dma.pending != 0 or self.bus.halt_request)) {
                 const completion = self.bus.dma.runFrameGrant(&self.bus) catch |err| {
                     self.noteFault(pc);
                     return err;
                 };
-                self.dma_stall = completion.cycles;
+                if (completion.defer_stall and !stalled and !self.bus.halt_request) {
+                    self.deferred_dma = completion.cycles;
+                } else self.dma_stall = completion.cycles;
                 if (self.bus.halt_request) {
                     self.bus.halt_request = false;
                     if (self.bus.nextTimerDeadline()) |at| {
