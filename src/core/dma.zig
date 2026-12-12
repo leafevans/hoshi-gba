@@ -297,8 +297,19 @@ pub const Dma = struct {
                 // The stepped clock stops at the enable write. Sample the timer
                 // after the source read, without advancing the live channel.
                 const read_beat = 1;
-                bus.timer_phase = saved_phase + start_delay + read_beat;
+                // An in-flight fetch blocks the DMA grant. ROM prefetch has
+                // already consumed its first beat when the enable write retires.
+                const code = bus.code_addr;
+                const prefetched = bus.waitstates.prefetch and code >= 0x0800_0000 and code < 0x0e00_0000;
+                const fetch = if (prefetched)
+                    bus.waitstates.seq(code, !bus.code_thumb)
+                else
+                    1 + bus.waitstates.nonseq(code, !bus.code_thumb);
+                bus.timer_phase = saved_phase + read_beat + @max(start_delay, fetch);
             }
+            // A fixed timer source can wrap between reads. Project each sample
+            // from the live counter; the caller advances it once for the stall.
+            const timer_stream = src_ctrl == 2 and start_src >= 0x0400_0100 and start_src < 0x0400_0110;
             var i: u32 = 0;
             bus.in_dma = true;
             defer bus.in_dma = false;
@@ -311,6 +322,10 @@ pub const Dma = struct {
                     if (other.enabled() and other.startTiming() != 0) break true;
                 } else false;
             while (i < units) {
+                if (timer_stream and i != 0) {
+                    const write_wait = if (i == 1 and !continuing) bus.waitstates.nonseq(start_dst, wide) else bus.waitstates.seq(start_dst, wide);
+                    bus.timer_phase += 2 + write_wait;
+                }
                 try transferUnit(bus, ch, src_ctrl, dst_ctrl, wide, units - i);
                 i += 1;
                 // A control-register write can grant a higher priority channel
@@ -318,6 +333,10 @@ pub const Dma = struct {
                 if (interruptible or (allow_overlap and self.pending & higher_priority != 0)) break;
             }
             const preempted = i < units;
+            if (i != 0 and hidden and !resumed and start_delay != 0 and start_src >> 24 == 4 and !wide) {
+                // Internal instruction fetch can overlap setup, not the peripheral read and writeback.
+                result.cycles += 1 + 2 * i;
+            }
             if (i != 0 and !hidden and !resumed) {
                 const first = 2 + bus.waitstates.nonseq(start_src, wide) +
                     bus.waitstates.nonseq(start_dst, wide);
@@ -477,6 +496,47 @@ test "FIFO B accepts DMA1 with fixed destination and four words regardless of co
     try std.testing.expectEqual(@as(u32, 0x0300_0010), bus.dma.channels[1].internal_src);
     try std.testing.expectEqual(@as(u32, 0x0400_00a4), bus.dma.channels[1].internal_dst);
     try std.testing.expectEqual(@as(usize, 16), bus.sound.fifo[1].count);
+}
+
+test "immediate DMA samples after the outstanding fetch without shifting the CPU timer" {
+    const std = @import("std");
+    const Bus = @import("bus.zig").Bus;
+    const Case = struct { pc: u32, waitcnt: u16 = 0, sample: u16 };
+    for ([_]Case{
+        .{ .pc = 0x0300_0000, .sample = 3 },
+        .{ .pc = 0x0200_0000, .sample = 7 },
+        .{ .pc = 0x0800_0000, .sample = 9 },
+        .{ .pc = 0x0800_0000, .waitcnt = 0x4000, .sample = 6 },
+    }) |case| {
+        var bus: Bus = .{ .rom = &.{}, .code_addr = case.pc };
+        bus.waitstates.adjust(case.waitcnt);
+        bus.timers.writeControl(0, 0x80);
+        bus.dma.writeSad(0, 0x0400_0100);
+        bus.dma.writeDad(0, 0x0300_0000);
+        bus.dma.writeCount(0, 1);
+        bus.dma.writeControl(0, 0x8000);
+        const grant = try bus.dma.runFrameGrant(&bus);
+        try std.testing.expectEqual(case.sample, try bus.read(u16, 0x0300_0000));
+        try std.testing.expectEqual(@as(u16, 0), try bus.read(u16, 0x0400_0100));
+        try std.testing.expectEqual(@as(u32, if (case.pc == 0x0300_0000) 3 else 4), grant.cycles);
+    }
+}
+
+test "a fixed timer source is sampled again on every DMA read beat" {
+    const std = @import("std");
+    const Bus = @import("bus.zig").Bus;
+    var bus: Bus = .{ .rom = &.{} };
+    bus.timers.writeControl(0, 0x80);
+    bus.dma.writeSad(0, 0x0400_0100);
+    bus.dma.writeDad(0, 0x0200_0000);
+    bus.dma.writeCount(0, 3);
+    bus.dma.writeControl(0, 0x8100); // Fixed source, incrementing EWRAM destination.
+    const completion = try bus.dma.runPendingWithCpu(&bus);
+    try std.testing.expectEqual(@as(u32, 14), completion.cycles);
+    for ([_]u16{ 3, 7, 11 }, 0..) |expected, i| {
+        try std.testing.expectEqual(expected, try bus.read(u16, 0x0200_0000 + @as(u32, @intCast(i * 2))));
+    }
+    try std.testing.expectEqual(@as(u16, 0), try bus.read(u16, 0x0400_0100));
 }
 
 test "immediate DMA samples after startup and the read beat without advancing the timer" {
