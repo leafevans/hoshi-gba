@@ -130,6 +130,10 @@ pub const Bus = struct {
     /// A timer register write lands after the store's first cycle, so one
     /// cycle is charged before the write and the rest after it.
     timer_write_charge: u32 = 0,
+    /// The cycle core already elapsed the access before committing the store.
+    data_cycle_paid: bool = false,
+    /// Newly enabled channels load on the next clock edge, before counting.
+    timer_start_pending: u4 = 0,
     /// Absolute emulator cycle at the start of the current instruction.
     /// Absolute cycle at the start of the current instruction. `scheduler` is
     /// the single clock the components are migrating onto (M1b); until every
@@ -215,7 +219,12 @@ pub const Bus = struct {
     /// cycles from what it advances when the instruction finishes.
     pub fn tick(self: *Bus, cycles: u32) void {
         if (cycles == 0) return;
-        self.advanceTimers(self.clock() + self.ticked, cycles, 0);
+        const start = self.clock() + self.ticked;
+        if (self.timer_start_pending != 0) {
+            self.advanceTimers(start, 1, self.timer_start_pending);
+            self.timer_start_pending = 0;
+            if (cycles > 1) self.advanceTimers(start + 1, cycles - 1, 0);
+        } else self.advanceTimers(start, cycles, 0);
         self.sio.advance(cycles);
         self.sound.advance(cycles);
         self.ticked +|= cycles;
@@ -566,7 +575,7 @@ pub const Bus = struct {
                     return;
                 },
                 0x0400_0100...0x0400_010e => {
-                    if (self.timer_write_charge == 0) {
+                    if (!self.data_cycle_paid and self.timer_write_charge == 0) {
                         self.advanceTimers(self.clock(), 1, 0);
                         self.timer_write_charge = 1;
                     }
@@ -584,7 +593,9 @@ pub const Bus = struct {
                         self.timers.writeReload(idx, @truncate(value));
                     }
                     if (!was_enabled and self.timers.channels[idx].enabled()) {
-                        self.timers.advanceChannel(idx, self.timerStartOffset());
+                        if (self.data_cycle_paid) {
+                            self.timer_start_pending |= @as(u4, 1) << idx;
+                        } else self.timers.advanceChannel(idx, self.timerStartOffset());
                         // A freshly started channel raises its first interrupt after
                         // (0x10000 - reload) ticks; after that the request needs the
                         // fixed delivery latency before the CPU can take it.
@@ -594,6 +605,7 @@ pub const Bus = struct {
                             self.timer_irq_at[idx] = self.now +% ticks +% irq_delivery_cycles;
                         }
                     } else if (was_enabled and !self.timers.channels[idx].enabled()) {
+                        self.timer_start_pending &= ~(@as(u4, 1) << idx);
                         self.timer_irq_at[idx] = 0;
                     }
                     return;

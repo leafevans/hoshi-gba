@@ -85,7 +85,7 @@ pub fn main(init: std.process.Init) !void {
         if (frames == 0) return error.InvalidArguments;
         const emu = try loadRom(init, args[2], null);
         for (0..frames) |i| try runFrame(emu, i + 1);
-        std.debug.print("completed {d} frame(s); guest pc=0x{x:0>8}; test results not evaluated\n", .{ frames, emu.cpu.regs[15] });
+        std.debug.print("completed {d} frame(s); guest pc=0x{x:0>8}; test results not evaluated\n", .{ frames, activePc(emu) });
         return;
     }
     if (is(args[1], "--sram")) {
@@ -115,11 +115,12 @@ pub fn main(init: std.process.Init) !void {
             emu.setKeys(try std.fmt.parseInt(u10, input, 0));
             try runFrame(emu, number);
             const bios_if = emu.bus.read(u16, 0x0300_7ff8) catch 0xffff;
-            std.debug.print("frame {d}: pc={x:0>8} thumb={} mode={s} ie={x} if={x} ime={x} bios_if={x}\n", .{
-                number,            emu.cpu.regs[15],
-                emu.cpu.isThumb(), @tagName(emu.cpu.currentMode()),
-                emu.bus.ie,        emu.bus.irq_flags,
-                emu.bus.ime,       bios_if,
+            std.debug.print("frame {d}: pc={x:0>8} cpsr={x:0>8} lr={x:0>8} sp={x:0>8} ie={x} if={x} ime={x} bios_if={x}\n", .{
+                number,            activePc(emu),
+                activeCpsr(emu),   activeLr(emu),
+                activeSp(emu),     emu.bus.ie,
+                emu.bus.irq_flags, emu.bus.ime,
+                bios_if,
             });
         }
         return;
@@ -189,6 +190,22 @@ fn loadRom(init: std.process.Init, rom_path: []const u8, bios_path: ?[]const u8)
         emu.bus.bios = try std.Io.Dir.cwd().readFileAlloc(init.io, path, allocator, .limited(0x4000 + 1));
     }
     return emu;
+}
+
+fn activePc(emu: *const gba.Emulator) u32 {
+    return if (emu.use_cycle_core) emu.cycle_core.regs[15] else emu.cpu.regs[15];
+}
+
+fn activeCpsr(emu: *const gba.Emulator) u32 {
+    return if (emu.use_cycle_core) emu.cycle_core.cpsr else emu.cpu.cpsr;
+}
+
+fn activeLr(emu: *const gba.Emulator) u32 {
+    return if (emu.use_cycle_core) emu.cycle_core.regs[14] else emu.cpu.regs[14];
+}
+
+fn activeSp(emu: *const gba.Emulator) u32 {
+    return if (emu.use_cycle_core) emu.cycle_core.regs[13] else emu.cpu.regs[13];
 }
 
 /// Step one frame at a time; each key-mask applies to one frame.

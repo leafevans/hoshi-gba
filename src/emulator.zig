@@ -177,7 +177,8 @@ pub const Emulator = struct {
 
     /// Record where a guest fault happened.
     fn noteFault(self: *Emulator, pc: u32) void {
-        self.fault = .{ .pc = pc, .instruction = self.cpu.instruction };
+        const instruction = if (self.use_cycle_core) self.cycle_core.instruction else self.cpu.instruction;
+        self.fault = .{ .pc = pc, .instruction = instruction };
     }
 
     /// The save device the cartridge markers asked for.

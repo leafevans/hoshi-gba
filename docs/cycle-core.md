@@ -202,7 +202,7 @@ What the new core does today:
 | Exceptions: IRQ and SWI entry, banked stacks, return through SPSR | done |
 | BIOS calls: Div, DivArm, Sqrt, GetBiosChecksum, CpuSet, CpuFastSet, IntrWait, LZ77, RLE | done |
 | Clock: timers see each instruction's cycles in order; a transfer due mid-instruction runs then and stalls the CPU | done |
-| mGBA suite through the new core | stops after about 298 frames |
+| mGBA suite through the new core | see scored replay below |
 
 Both cartridge fixtures (ARM and Thumb Mode 3) draw their frames through this
 core in the integration tests, and the unit tests pin the timer ordering, the
@@ -221,12 +221,60 @@ Each one stopped the suite earlier:
 6. A Thumb BL applied its high offset to `first half + 2` instead of `+ 4`, so
    the target landed two bytes early.
 
-### Remaining lead
+### First scored replay
 
-The suite now runs to about frame 298 and then jumps into the cartridge header.
-A PC history shows the jump comes from a `bx r0` whose value was popped from the
-stack, so some caller passes a bad target; per-instruction comparison against the
-aggregate core is blocked because the two enter interrupts at different points
-(the aggregate delays the entry), which offsets the instruction streams by one.
-Aligning the interrupt sampling is the next step before the comparison can serve
-as an oracle.
+The Thumb interworking veneer uses BX PC. Reading the next halfword instead
+of the architectural PC re-executed the veneer as an ARM store and changed SP.
+The IRQ dispatcher now calls the installed handler and resumes through 0x138.
+
+ReleaseFast, built-in BIOS, official r94 inputs and scored case ID hashes.
+These are CPU suite results only; no video comparisons are included.
+
+| Section | Cycle core | Default |
+| --- | ---: | ---: |
+| Memory | 1485/1552 | 1552/1552 |
+| I/O read | 130/130 | 130/130 |
+| Timing | 387/2020 | 2020/2020 |
+| Timer count-up | 354/936 | 729/936 |
+| Timer IRQ | 4/90 | 90/90 |
+| Shifter | 140/140 | 140/140 |
+| Carry | 93/93 | 93/93 |
+| Multiply long | 72/72 | 72/72 |
+| BIOS math | 615/615 | 615/615 |
+| DMA | 1244/1244 | 1244/1244 |
+| SIO read | 90/90 | 90/90 |
+| SIO timing | 0/4 | 4/4 |
+| Misc Edge | 4/12 | 7/12 |
+
+IRQ propagation currently counts five charged cycles from the observed line.
+Sampling at the ends of bus waits does not establish the exact phase of an
+edge inside a wait. Next compare timer overflow, IF, vector entry and the
+handler's first timer read before tuning the fetch and refill timings.
+
+### Data beats and timer writes
+
+The wait tables encode extra cycles. Each data beat also consumes one base
+cycle and a taken branch has two refill beats. Timer writes through the
+stepped core no longer pay the aggregate write charge a second time. The
+first clock after enable is reserved for the start edge. ARM halfword loads
+sample before the data beat completes. Same replay and ID checks as above.
+
+| Section | Cycle core | Default |
+| --- | ---: | ---: |
+| Memory | 1485/1552 | 1552/1552 |
+| I/O read | 130/130 | 130/130 |
+| Timing | 372/2020 | 2020/2020 |
+| Timer count-up | 582/936 | 729/936 |
+| Timer IRQ | 90/90 | 90/90 |
+| Shifter | 140/140 | 140/140 |
+| Carry | 93/93 | 93/93 |
+| Multiply long | 72/72 | 72/72 |
+| BIOS math | 615/615 | 615/615 |
+| DMA | 1244/1244 | 1244/1244 |
+| SIO read | 90/90 | 90/90 |
+| SIO timing | 0/4 | 4/4 |
+| Misc Edge | 7/12 | 7/12 |
+
+An unmasked timer can raise IF inside a multi-cycle wait. Its overflow edge
+counts as the first of the five propagation cycles. Entry stays at the next
+instruction boundary. Video IRQ edges still arrive from the frame loop.

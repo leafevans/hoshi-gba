@@ -19,6 +19,7 @@
 //! and branches. Anything else reports `UnsupportedInstruction` instead of
 //! guessing.
 const std = @import("std");
+const arm_mul = @import("arm_mul.zig");
 const bus_mod = @import("bus.zig");
 const bios_mod = @import("bios.zig");
 const Bus = bus_mod.Bus;
@@ -31,8 +32,6 @@ pub const Core = struct {
     cpsr: u32 = 0x1f,
     /// The fetch after a branch is non-sequential.
     sequential_fetch: bool = false,
-    /// BL's first-half target, until the second half completes the branch.
-    bl_base: ?u32 = null,
     /// Saved program status of the current mode.
     spsr: u32 = 0,
     /// Banked stack and link registers for the two modes the core enters.
@@ -46,12 +45,19 @@ pub const Core = struct {
     /// switches away from them.
     user_sp: u32 = 0x0300_7f00,
     user_lr: u32 = 0,
-    /// Pending interrupt sample, so the entry is not taken twice.
-    irq_pending_entry: bool = false,
-    /// Cycles left before a pending request is entered; the entry is not
-    /// instantaneous, and this is what lets the aggregate core and this one
-    /// stay instruction-aligned while a request is pending.
-    irq_delay: u32 = 0,
+    /// Remaining propagation time for a continuously asserted IRQ line.
+    irq_delay: ?u32 = null,
+    /// Interrupt sources latched for the BIOS dispatcher; acknowledged on return
+    /// so a handler that never writes REG_IF cannot re-enter forever.
+    bios_irq_ack: u16 = 0,
+    /// This entry came from an IME unmask, which uses a shorter BIOS cost.
+    irq_unmasked_entry: bool = false,
+    /// IntrWait keeps the SWI resident; the entry-time flag discard happens once.
+    intr_waiting: bool = false,
+    /// User/system saved status, needed when MSR switches banks.
+    user_spsr: u32 = 0,
+    /// The instruction currently executing, for fault reports.
+    instruction: ?u32 = null,
     bus: *Bus,
 
     pub fn init(bus: *Bus) Core {
@@ -63,26 +69,55 @@ pub const Core = struct {
         return core;
     }
 
+    /// BIOS flag word: registers the acknowledged interrupt sources.
+    const bios_flag_word: u32 = 0x0300_7ff8;
+    /// Where the guest installs its IRQ handler.
+    const bios_irq_handler: u32 = 0x0300_7ffc;
+    /// Interrupt vector and the dispatcher's epilogue slot. The real BIOS
+    /// prologue runs at 0x128 and sets LR to 0x138 before calling the handler.
+    const irq_vector: u32 = 0x0000_0018;
+    const bios_irq_return: u32 = 0x0000_0138;
+    /// Cycles the HLE dispatcher charges for its prologue and epilogue.
+    const bios_entry_cycles: u32 = 17;
+    const bios_entry_cycles_unmasked: u32 = 16;
+    const bios_exit_cycles: u32 = 8 + 3;
+
+    /// Read a register as an instruction operand. During ARM execution
+    /// `regs[15]` holds `pc + 4`, but the PC register reads `pc + 8`; in
+    /// Thumb mode it holds `pc + 2` and reads `pc + 4`.
+    fn readReg(self: *const Core, index: u4) u32 {
+        if (index == 15) return self.regs[15] +% (if (self.cpsr & 0x20 != 0) @as(u32, 2) else @as(u32, 4));
+        return self.regs[index];
+    }
+
     /// Execute one instruction and return the cycles it took.
     pub fn step(self: *Core) Error!u32 {
-        // An interrupt is sampled between instructions, but the entry takes a
-        // few cycles: the request arms a countdown and the boundary after it
-        // expires enters. Instructions executed meanwhile subtract from it.
-        const pending = self.cpsr & 0x80 == 0 and self.bus.ime != 0 and self.bus.ie & self.bus.irq_flags != 0;
-        if (pending) {
-            if (self.irq_delay == 0) {
-                self.irq_delay = 1;
-            } else if (self.irq_delay <= 1) {
-                var cycles: u32 = 0;
-                self.irq_delay = 0;
-                self.irq_pending_entry = true;
-                self.enterException(0x18, self.regs[15] +% 4, 0x12, &cycles);
-                return cycles;
-            }
-        } else {
-            self.irq_delay = 0;
+        self.bus.data_cycle_paid = true;
+        defer self.bus.data_cycle_paid = false;
+        self.instruction = null;
+        self.sampleIrq();
+        if (self.irq_delay != null and self.irq_delay.? == 0) {
+            var cycles: u32 = 0;
+            self.irq_delay = null;
+            // The BIOS handler records the acknowledged sources in the IWRAM
+            // flag word that IntrWait polls after the guest clears REG_IF.
+            self.bios_irq_ack = self.bus.ie & self.bus.irq_flags;
+            self.bus.irq_guest_ack = 0;
+            const bios_if = try self.bus.read(u16, bios_flag_word);
+            try self.bus.write(u16, bios_flag_word, bios_if | self.bios_irq_ack);
+            self.irq_unmasked_entry = self.bus.ime_unmasked;
+            self.bus.ime_unmasked = false;
+            self.enterException(irq_vector, self.regs[15] +% 4, 0x12, &cycles);
+            return cycles;
         }
-        self.irq_pending_entry = false;
+        // The BIOS interrupt dispatcher is emulated rather than executed: with
+        // an HLE BIOS the vector region reads as open bus, so its prologue and
+        // epilogue are intercepted here.
+        if (self.bus.bios.len == 0 and self.cpsr & 0x3f == 0x12 and (self.regs[15] == irq_vector or self.regs[15] == bios_irq_return)) {
+            var cycles: u32 = 0;
+            try self.biosIrqStub(self.regs[15], &cycles);
+            return cycles;
+        }
         if (self.cpsr & 0x20 != 0) return self.thumbStep();
         const pc = self.regs[15] & 0xffff_fffc;
         var cycles: u32 = 0;
@@ -94,12 +129,18 @@ pub const Core = struct {
             self.bus.waitstates.seq(pc, true);
         self.charge(&cycles, fetch_wait);
         const word = try self.bus.read(u32, pc);
+        self.bus.code_addr = pc;
+        self.bus.code_thumb = false;
+        // The pipeline holds the next instruction word; read-only I/O and
+        // unmapped reads report it as open bus (GBATEK).
+        self.bus.prefetch_word = self.bus.read(u32, pc +% 8) catch self.bus.prefetch_word;
+        self.bus.open_bus = @truncate(self.bus.prefetch_word);
         // The pipeline's internal cycle.
         self.charge(&cycles, 1);
         self.regs[15] = pc +% 4;
         self.sequential_fetch = true;
+        self.instruction = word;
 
-        if (self.irq_delay > 1) self.irq_delay -= 1;
         const cond: u4 = @truncate(word >> 28);
         if (!self.condition(cond)) return cycles;
 
@@ -122,17 +163,22 @@ pub const Core = struct {
         // SWI runs the BIOS service directly; without a BIOS image the vector
         // would fault.
         if (word & 0x0f00_0000 == 0x0f00_0000) {
-            try self.biosCall(@truncate(word & 0xff), &cycles);
+            try self.biosCall(@truncate(word >> 16), &cycles);
+            return cycles;
+        }
+        // MRS and MSR move between the status registers and the register file.
+        if (word & 0x0fbf_0fff == 0x010f_0000) {
+            self.mrs(word);
+            return cycles;
+        }
+        if (word & 0x0fb0_fff0 == 0x0120_f000 or word & 0x0fb0_f000 == 0x0320_f000) {
+            self.msr(word);
             return cycles;
         }
         // BX and BLX share the data-processing space.
         if (word & 0x0fff_fff0 == 0x012f_ff10 or word & 0x0fff_fff0 == 0x012f_ff30) {
             const rm: u4 = @truncate(word);
-            const target = self.regs[rm];
-            self.setThumb(target & 1 != 0);
-            self.charge(&cycles, self.bus.waitstates.branch(target & ~@as(u32, 1), !(target & 1 != 0)));
-            self.regs[15] = target & ~@as(u32, 1);
-            self.sequential_fetch = false;
+            self.exchange(self.readReg(rm), &cycles);
             return cycles;
         }
         switch ((word >> 25) & 0x7) {
@@ -145,9 +191,42 @@ pub const Core = struct {
         return cycles;
     }
 
+    fn exchange(self: *Core, target: u32, cycles: *u32) void {
+        const thumb = target & 1 != 0;
+        self.setThumb(thumb);
+        self.regs[15] = target & (if (thumb) @as(u32, 0xffff_fffe) else @as(u32, 0xffff_fffc));
+        self.charge(cycles, 2 + self.bus.waitstates.branch(self.regs[15], !thumb));
+        self.sequential_fetch = false;
+    }
+
+    fn sampleIrq(self: *Core) void {
+        if (self.cpsr & 0x80 != 0 or self.bus.ime & 1 == 0 or self.bus.ie & self.bus.irq_flags == 0) {
+            self.irq_delay = null;
+        } else if (self.irq_delay == null) self.irq_delay = 5;
+    }
+
+    fn tick(self: *Core, count: u32) void {
+        self.sampleIrq();
+        // The clock edge that raises IF is the first propagation cycle.
+        // Split waits only while a timer can assert an unmasked IRQ.
+        if (self.irq_delay == null and self.cpsr & 0x80 == 0 and self.bus.ime & 1 != 0 and
+            self.bus.ie & 0x78 != 0 and self.bus.timers.enabledMask() != 0)
+        {
+            for (0..count) |_| {
+                self.bus.tick(1);
+                self.sampleIrq();
+                if (self.irq_delay) |*remaining| remaining.* -|= 1;
+            }
+            return;
+        }
+        if (self.irq_delay) |*remaining| remaining.* -|= count;
+        self.bus.tick(count);
+        self.sampleIrq();
+    }
+
     /// Charge cycles to the bus clock and to this instruction.
     fn charge(self: *Core, cycles: *u32, wait: u32) void {
-        self.bus.tick(wait);
+        self.tick(wait);
         cycles.* += wait;
         self.runDma(cycles);
     }
@@ -161,8 +240,8 @@ pub const Core = struct {
             self.bus.irq_flags |= completion.irq_mask;
             return;
         }
+        self.tick(completion.cycles);
         self.bus.irq_flags |= completion.irq_mask;
-        self.bus.tick(completion.cycles);
         cycles.* += completion.cycles;
     }
 
@@ -198,6 +277,24 @@ pub const Core = struct {
         if (carry) cpsr |= 1 << 29;
         if (overflow) cpsr |= 1 << 28;
         self.cpsr = cpsr;
+    }
+
+    /// Set N and Z from a result, leaving C and V alone (Thumb logical ALU).
+    fn setNzResult(self: *Core, result: u32) void {
+        self.setNZ(result & 0x8000_0000 != 0, result == 0);
+    }
+
+    /// Set C from a computed carry, leaving N, Z, and V alone.
+    fn setCarry(self: *Core, carry: bool) void {
+        self.cpsr = (self.cpsr & ~@as(u32, 0x2000_0000)) | (if (carry) @as(u32, 0x2000_0000) else 0);
+    }
+
+    /// Set N and Z from the result and C from the shifter; V is untouched
+    /// (ARM logical data processing and the Thumb shifts).
+    fn setNzCarry(self: *Core, result: u32, carry: bool) void {
+        const v = self.cpsr & 0x1000_0000;
+        self.setFlags(result, carry, false);
+        self.cpsr = (self.cpsr & ~@as(u32, 0x1000_0000)) | v;
     }
 
     /// A value and the carry the barrel shifter produced with it.
@@ -238,6 +335,13 @@ pub const Core = struct {
                 return .{ .value = if (signed < 0) 0xffff_ffff else 0, .carry = signed < 0 };
             },
             else => { // ROR
+                if (!by_reg and raw_amount == 0) {
+                    // ROR #0 encodes RRX: the carry enters at bit 31.
+                    return .{
+                        .value = (value >> 1) | (@as(u32, @intFromBool(carry_in)) << 31),
+                        .carry = value & 1 != 0,
+                    };
+                }
                 if (amount == 0) return .{ .value = value, .carry = carry_in };
                 const rot: u8 = amount & 31;
                 if (rot == 0) return .{ .value = value, .carry = value >> 31 != 0 };
@@ -256,14 +360,112 @@ pub const Core = struct {
             return .{ .value = value, .carry = if (rot == 0) carry_in else value >> 31 != 0 };
         }
         const rm: u4 = @truncate(word);
-        const value = self.regs[rm];
+        const value = self.readReg(rm);
         if (word & (1 << 4) != 0) {
             // Register-specified shift.
             const rs: u4 = @truncate(word >> 8);
-            return shift(value, @truncate(word >> 5), @truncate(self.regs[rs]), true, carry_in);
+            return shift(if (rm == 15) value +% 4 else value, @truncate(word >> 5), @truncate(self.readReg(rs)), true, carry_in);
         }
         // Immediate shift amount is bits 11:7.
         return shift(value, @truncate(word >> 5), @truncate((word >> 7) & 0x1f), false, carry_in);
+    }
+
+    /// MRS: move CPSR or SPSR into a general register.
+    fn mrs(self: *Core, word: u32) void {
+        const use_spsr = word & (1 << 22) != 0;
+        const rd: u4 = @truncate(word >> 12);
+        if (rd == 15) return; // Unpredictable; do not branch.
+        self.regs[rd] = if (use_spsr) self.spsr else self.cpsr;
+    }
+
+    /// MSR: write the fsx/control fields of CPSR or SPSR. The field mask bits
+    /// are c = bit 16, x = bit 17, s = bit 18, f = bit 19.
+    fn msr(self: *Core, word: u32) void {
+        const immediate = word & (1 << 25) != 0;
+        const use_spsr = word & (1 << 22) != 0;
+        const value: u32 = if (immediate) blk: {
+            const rot: u5 = @intCast(((word >> 8) & 0xf) * 2);
+            break :blk std.math.rotr(u32, word & 0xff, rot);
+        } else self.readReg(@as(u4, @truncate(word)));
+        const mode = @as(u5, @truncate(self.cpsr));
+
+        var mask: u32 = 0;
+        // The s and x fields are reserved on the ARM7TDMI and stay unchanged.
+        if (word & (1 << 19) != 0) mask |= 0xf000_0000; // f
+        if (word & (1 << 16) != 0 and mode != 0x10) mask |= 0x0000_00ff; // c
+
+        if (use_spsr) {
+            if (mode != 0x10 and mode != 0x1f) {
+                self.spsr = (self.spsr & ~mask) | (value & mask);
+            }
+            return;
+        }
+        // MSR cannot directly change the T bit on the ARM7TDMI.
+        mask &= ~@as(u32, 0x20);
+        if (mask == 0) return;
+        if (mask & 0xff != 0) {
+            const target = @as(u5, @truncate(value));
+            if (target == 0x1f or target == 0x10 or target == 0x12 or target == 0x13) {
+                self.switchMode(target);
+                self.cpsr = (self.cpsr & ~mask) | (value & mask);
+            } else {
+                // An invalid mode field leaves the mode bits unchanged.
+                const kept = self.cpsr & 0x1f;
+                self.cpsr = ((self.cpsr & ~mask) | (value & mask) & ~@as(u32, 0x1f)) | kept;
+            }
+        } else {
+            self.cpsr = (self.cpsr & ~mask) | (value & mask);
+        }
+    }
+
+    fn saveBank(self: *Core, mode: u5) void {
+        switch (mode) {
+            0x1f, 0x10 => {
+                self.user_sp = self.regs[13];
+                self.user_lr = self.regs[14];
+                self.user_spsr = self.spsr;
+            },
+            0x12 => {
+                self.irq_sp = self.regs[13];
+                self.irq_lr = self.regs[14];
+                self.irq_spsr = self.spsr;
+            },
+            0x13 => {
+                self.svc_sp = self.regs[13];
+                self.svc_lr = self.regs[14];
+                self.svc_spsr = self.spsr;
+            },
+            else => {},
+        }
+    }
+
+    fn loadBank(self: *Core, mode: u5) void {
+        switch (mode) {
+            0x1f, 0x10 => {
+                self.regs[13] = self.user_sp;
+                self.regs[14] = self.user_lr;
+                self.spsr = self.user_spsr;
+            },
+            0x12 => {
+                self.regs[13] = self.irq_sp;
+                self.regs[14] = self.irq_lr;
+                self.spsr = self.irq_spsr;
+            },
+            0x13 => {
+                self.regs[13] = self.svc_sp;
+                self.regs[14] = self.svc_lr;
+                self.spsr = self.svc_spsr;
+            },
+            else => {},
+        }
+    }
+
+    fn switchMode(self: *Core, new_mode: u5) void {
+        const old_mode = @as(u5, @truncate(self.cpsr));
+        if (old_mode == new_mode) return;
+        self.saveBank(old_mode);
+        self.cpsr = (self.cpsr & ~@as(u32, 0x1f)) | new_mode;
+        self.loadBank(new_mode);
     }
 
     fn dataProcessing(self: *Core, word: u32) Error!void {
@@ -273,7 +475,8 @@ pub const Core = struct {
         const rd: u4 = @truncate(word >> 12);
         const carry_in = self.cpsr & (1 << 29) != 0;
         const operand = self.operand2(word, carry_in);
-        const a = self.regs[rn];
+        const reg_shift = word & (1 << 25) == 0 and word & (1 << 4) != 0;
+        const a = if (reg_shift and rn == 15) self.regs[15] +% 8 else self.readReg(rn);
         const b = operand.value;
         var result: u32 = 0;
         var carry: bool = operand.carry;
@@ -306,26 +509,28 @@ pub const Core = struct {
             },
             0x6 => { // SBC
                 const borrow: u64 = @intFromBool(!carry_in);
-                const wide = @as(u64, a) - @as(u64, b) - borrow;
+                const wide = @as(u64, a) -% @as(u64, b) -% borrow;
                 result = @truncate(wide);
                 carry = @as(u64, a) >= @as(u64, b) + borrow;
                 overflow = ((a ^ b) & (a ^ result) & 0x8000_0000) != 0;
             },
             0x7 => { // RSC
                 const borrow: u64 = @intFromBool(!carry_in);
-                const wide = @as(u64, b) - @as(u64, a) - borrow;
+                const wide = @as(u64, b) -% @as(u64, a) -% borrow;
                 result = @truncate(wide);
                 carry = @as(u64, b) >= @as(u64, a) + borrow;
                 overflow = ((b ^ a) & (b ^ result) & 0x8000_0000) != 0;
             },
             0x8 => { // TST
                 result = a & b;
-                self.setFlags(result, operand.carry, false);
+                self.setNzCarry(result, operand.carry);
+                self.restoreSpsrForCompare(rd);
                 return;
             },
             0x9 => { // TEQ
                 result = a ^ b;
-                self.setFlags(result, operand.carry, false);
+                self.setNzCarry(result, operand.carry);
+                self.restoreSpsrForCompare(rd);
                 return;
             },
             0xa => { // CMP
@@ -333,6 +538,7 @@ pub const Core = struct {
                 carry = a >= b;
                 overflow = ((a ^ b) & (a ^ result) & 0x8000_0000) != 0;
                 self.setFlags(result, carry, overflow);
+                self.restoreSpsrForCompare(rd);
                 return;
             },
             0xb => { // CMN
@@ -341,6 +547,7 @@ pub const Core = struct {
                 carry = wide > 0xffff_ffff;
                 overflow = (~(a ^ b) & (a ^ result) & 0x8000_0000) != 0;
                 self.setFlags(result, carry, overflow);
+                self.restoreSpsrForCompare(rd);
                 return;
             },
             0xc => result = a | b, // ORR
@@ -348,7 +555,10 @@ pub const Core = struct {
             0xe => result = a & ~b, // BIC
             0xf => result = ~b, // MVN
         }
-        if (set_flags) self.setFlags(result, carry, overflow);
+        if (set_flags) switch (op) {
+            0x0, 0x1, 0xc, 0xd, 0xe, 0xf => self.setNzCarry(result, operand.carry),
+            else => self.setFlags(result, carry, overflow),
+        };
         if (op != 0x8 and op != 0x9 and op != 0xa and op != 0xb) {
             if (rd == 15) {
                 self.regs[15] = result;
@@ -361,71 +571,102 @@ pub const Core = struct {
     }
 
     fn singleTransfer(self: *Core, word: u32, cycles: *u32) Error!void {
-        const load = word & (1 << 20) != 0;
+        const reg_offset = word & (1 << 25) != 0;
+        const pre = word & (1 << 24) != 0;
+        const up = word & (1 << 23) != 0;
         const byte_mode = word & (1 << 22) != 0;
+        const writeback = word & (1 << 21) != 0;
+        const load = word & (1 << 20) != 0;
         const rn: u4 = @truncate(word >> 16);
         const rd: u4 = @truncate(word >> 12);
-        const offset = if (word & (1 << 25) != 0)
-            self.operand2(word, self.cpsr & (1 << 29) != 0).value
-        else
-            word & 0xfff;
-        const base = self.regs[rn];
-        const address = if (word & (1 << 23) != 0) base +% offset else base -% offset;
+        // A register offset is shifted immediately; bit 4 is reserved.
+        const offset: u32 = if (reg_offset) blk: {
+            const value = self.readReg(@as(u4, @truncate(word)));
+            const amount: u5 = @truncate(word >> 7);
+            const sign = value >> 31 != 0;
+            break :blk switch (@as(u2, @truncate(word >> 5))) {
+                0 => value << amount,
+                1 => if (amount == 0) 0 else value >> amount,
+                2 => if (amount == 0) (if (sign) @as(u32, 0xffff_ffff) else 0) else @bitCast(@as(i32, @bitCast(value)) >> amount),
+                3 => if (amount == 0)
+                    (value >> 1) | (@as(u32, @intFromBool(self.cpsr & (1 << 29) != 0)) << 31)
+                else
+                    std.math.rotr(u32, value, amount),
+            };
+        } else word & 0xfff;
+        const base = self.readReg(rn);
+        const adjusted = if (up) base +% offset else base -% offset;
+        const address = if (pre) adjusted else base;
         const wide = !byte_mode;
-        const wait = self.bus.waitstates.nonseq(address, wide);
-        // The access happens before the value is used.
-        self.charge(cycles, wait);
+        self.charge(cycles, 1 + self.bus.waitstates.nonseq(address, wide));
         if (load) {
-            self.regs[rd] = if (byte_mode) try self.bus.read(u8, address) else try self.bus.read(u32, address);
+            const value: u32 = if (byte_mode) try self.bus.read(u8, address) else blk: {
+                // Unaligned word loads rotate the aligned word.
+                const raw = try self.bus.read(u32, address);
+                break :blk std.math.rotr(u32, raw, @as(u5, @intCast((address & 3) * 8)));
+            };
+            if (!pre or writeback) self.regs[rn] = adjusted;
+            self.regs[rd] = value;
             // Loads spend one internal cycle before the value is available.
             self.charge(cycles, 1);
+            // Loading PC branches; the pipeline refills at the target.
+            if (rd == 15) self.sequential_fetch = false;
         } else {
-            if (byte_mode) try self.bus.write(u8, address, @truncate(self.regs[rd])) else try self.bus.write(u32, address, self.regs[rd]);
+            // A stored PC reads as the instruction address plus 12.
+            const value = if (rd == 15) self.regs[15] +% 8 else self.regs[rd];
+            if (byte_mode) try self.bus.write(u8, address, @truncate(value)) else try self.bus.write(u32, address, value);
+            if (!pre or writeback) self.regs[rn] = adjusted;
         }
-        if (word & (1 << 21) != 0) self.regs[rn] = address;
     }
 
     fn halfTransfer(self: *Core, word: u32, cycles: *u32) Error!void {
         const pre = word & (1 << 24) != 0;
         const up = word & (1 << 23) != 0;
         const immediate = word & (1 << 22) != 0;
+        const writeback = word & (1 << 21) != 0;
         const load = word & (1 << 20) != 0;
         const rn: u4 = @truncate(word >> 16);
         const rd: u4 = @truncate(word >> 12);
+        const sh: u2 = @truncate(word >> 5);
         const high: u32 = (word >> 4) & 0xf0;
-        const offset = if (immediate) high | (word & 0xf) else self.regs[@as(u4, @truncate(word))];
-        const base = self.regs[rn];
-        const address = if (!pre) base else if (up) base +% offset else base -% offset;
-        const wait = self.bus.waitstates.nonseq(address, false);
-        self.charge(cycles, wait);
-        const signed = word & (1 << 6) != 0;
-        const wide_load = word & (1 << 5) != 0;
+        const offset = if (immediate) high | (word & 0xf) else self.readReg(@as(u4, @truncate(word)));
+        const base = self.readReg(rn);
+        const adjusted = if (up) base +% offset else base -% offset;
+        const address = if (pre) adjusted else base;
+        // Sample the load at the beginning of its data beat. Stores commit at the end.
+        self.charge(cycles, self.bus.waitstates.nonseq(address, false) + @as(u32, @intFromBool(!load)));
         if (load) {
-            if (signed) {
-                self.regs[rd] = if (wide_load)
-                    @bitCast(@as(i32, @as(i16, @bitCast(try self.bus.read(u16, address)))))
+            const value: u32 = switch (sh) {
+                1 => blk: {
+                    const raw: u32 = try self.bus.readCpuHalf(address);
+                    break :blk if (address & 1 != 0) std.math.rotr(u32, raw, 8) else raw;
+                },
+                2 => @bitCast(@as(i32, @as(i8, @bitCast(try self.bus.read(u8, address))))),
+                3 => if (address & 1 != 0)
+                    @bitCast(@as(i32, @as(i8, @bitCast(try self.bus.read(u8, address)))))
                 else
-                    @bitCast(@as(i32, @as(i8, @bitCast(try self.bus.read(u8, address)))));
-            } else {
-                self.regs[rd] = try self.bus.read(u16, address);
-            }
-            self.charge(cycles, 1);
+                    @bitCast(@as(i32, @as(i16, @bitCast(try self.bus.readCpuHalf(address))))),
+                else => return error.UnsupportedInstruction, // LDRD/STRD are ARMv5TE
+            };
+            if (!pre or writeback) self.regs[rn] = adjusted;
+            self.regs[rd] = value;
+            self.charge(cycles, 2); // data beat and load interlock
+            if (rd == 15) self.sequential_fetch = false;
         } else {
-            try self.bus.write(u16, address, @truncate(self.regs[rd]));
-        }
-        if (!pre) {
-            const updated = if (up) base +% offset else base -% offset;
-            self.regs[rn] = updated;
-        } else if (word & (1 << 21) != 0) {
-            self.regs[rn] = address;
+            if (sh != 1) return error.UnsupportedInstruction;
+            const value = if (rd == 15) self.regs[15] +% 8 else self.regs[rd];
+            try self.bus.write(u16, address, @truncate(value));
+            if (!pre or writeback) self.regs[rn] = adjusted;
         }
     }
 
     /// Run a BIOS service and return to the caller. Only the services the core
     /// can execute are accepted; anything else is reported instead of guessed.
     fn biosCall(self: *Core, comment: u8, cycles: *u32) Error!void {
-        // The SWI link register is the instruction after the call.
-        self.regs[14] = self.regs[15];
+        // The HLE service must leave the caller's LR untouched: the real SWI
+        // banks it in SVC mode and restores it on return.
+        const return_pc = self.regs[15];
+        const thumb = self.cpsr & 0x20 != 0;
         switch (comment) {
             0x06, 0x07 => { // Div / DivArm
                 const num: i32 = if (comment == 0x07) @bitCast(self.regs[1]) else @bitCast(self.regs[0]);
@@ -442,8 +683,14 @@ pub const Core = struct {
                 self.charge(cycles, result.cycles);
             },
             0x04, 0x05 => { // IntrWait / VBlankIntrWait
-                self.bus.halt_request = true;
-                self.charge(cycles, 3);
+                const discard = if (comment == 0x05) true else self.regs[0] & 1 != 0;
+                const mask: u16 = if (comment == 0x05) 1 else @truncate(self.regs[1]);
+                if (!try self.biosIntrWait(discard, mask, cycles)) {
+                    // Still halted: keep the SWI resident so it re-executes
+                    // after the interrupt acknowledges the requested source.
+                    self.regs[15] = return_pc -% (if (thumb) @as(u32, 2) else @as(u32, 4));
+                    return;
+                }
             },
             0x0b => { // CpuSet
                 const control = self.regs[2];
@@ -492,37 +739,119 @@ pub const Core = struct {
                 self.regs[0] = cursor.source;
                 self.regs[1] = cursor.dest;
             },
+            0x09 => { // ArcTan
+                const result = bios_mod.arcTan(@bitCast(self.regs[0]));
+                self.regs[0] = @as(u32, @bitCast(@as(i32, result.value)));
+                self.regs[1] = @bitCast(result.r1);
+                self.regs[3] = @bitCast(result.r3);
+                self.charge(cycles, result.cycles);
+            },
+            0x0a => { // ArcTan2
+                const result = bios_mod.arcTan2(@bitCast(self.regs[0]), @bitCast(self.regs[1]));
+                self.regs[0] = result.value;
+                if (result.r1) |intermediate| self.regs[1] = @bitCast(intermediate);
+                self.regs[3] = 0x170;
+                self.charge(cycles, result.cycles);
+            },
+            0x02, 0x03 => { // Halt / Stop wake on enabled IF even with IME clear.
+                if (self.bus.ie & self.bus.irq_flags == 0) {
+                    self.regs[15] = return_pc -% (if (thumb) @as(u32, 2) else 4);
+                    self.charge(cycles, 3);
+                    return;
+                }
+                self.charge(cycles, 32);
+            },
             else => return error.UnsupportedInstruction,
         }
-        self.regs[15] = self.regs[14] & ~@as(u32, 1);
-        self.setThumb(self.regs[14] & 1 != 0);
+        self.regs[15] = return_pc;
         self.sequential_fetch = false;
+        // The service stub's last fetched word stays in the BIOS stream.
+        self.bus.bios_prefetch = 0xE3A0_2004;
+    }
+
+    /// BIOS IntrWait/VBlankIntrWait. The dispatcher records acknowledged
+    /// sources in the IWRAM flag word; the call returns once the requested bits
+    /// appear there. Until then the SWI stays resident and the CPU polls it.
+    fn biosIntrWait(self: *Core, discard: bool, mask: u16, cycles: *u32) Error!bool {
+        var flag = try self.bus.read(u16, bios_flag_word);
+        if (!self.intr_waiting) {
+            if (discard) {
+                flag &= ~mask;
+                try self.bus.write(u16, bios_flag_word, flag);
+            }
+            self.intr_waiting = true;
+        }
+        self.bus.ime = 1;
+        if (flag & mask == 0) {
+            self.charge(cycles, 3);
+            return false;
+        }
+        self.intr_waiting = false;
+        try self.bus.write(u16, bios_flag_word, flag & ~mask);
+        self.charge(cycles, 3);
+        return true;
+    }
+
+    /// Emulated BIOS interrupt dispatcher. With an HLE BIOS the vector region
+    /// reads as open bus, so the prologue at 0x18 and the epilogue at 0x138 are
+    /// intercepted here instead of executed.
+    fn biosIrqStub(self: *Core, pc: u32, cycles: *u32) Error!void {
+        if (pc == irq_vector) {
+            const saved = [_]u32{ self.regs[0], self.regs[1], self.regs[2], self.regs[3], self.regs[12], self.regs[14] };
+            var sp = self.regs[13] -% @as(u32, saved.len * 4);
+            self.regs[13] = sp;
+            for (saved) |value| {
+                try self.bus.write(u32, sp, value);
+                sp +%= 4;
+            }
+            const handler = try self.bus.read(u32, bios_irq_handler);
+            // The guest handler sees LR = 0x138 and r0 = 0x04000000.
+            self.regs[14] = bios_irq_return;
+            self.regs[0] = 0x0400_0000;
+            if (handler == 0) {
+                self.regs[15] = bios_irq_return;
+            } else {
+                const thumb = handler & 1 != 0;
+                self.setThumb(thumb);
+                self.regs[15] = handler & (if (thumb) @as(u32, 0xffff_fffe) else @as(u32, 0xffff_fffc));
+            }
+            self.sequential_fetch = false;
+            self.bus.bios_prefetch = 0xe25e_f004;
+            self.charge(cycles, if (self.irq_unmasked_entry) bios_entry_cycles_unmasked else bios_entry_cycles);
+            return;
+        }
+        // 0x138: restore the caller's registers, drop the acknowledged sources,
+        // and return through the saved SPSR.
+        self.bus.irq_flags &= ~(self.bios_irq_ack & ~self.bus.irq_guest_ack);
+        self.bios_irq_ack = 0;
+        var sp = self.regs[13];
+        for ([_]u4{ 0, 1, 2, 3, 12, 14 }) |reg| {
+            self.regs[reg] = try self.bus.read(u32, sp);
+            sp +%= 4;
+        }
+        self.regs[13] = sp;
+        const ret_pc = self.regs[14] -% 4;
+        self.returnFromException();
+        self.regs[15] = ret_pc;
+        self.sequential_fetch = false;
+        self.bus.bios_prefetch = 0xe55e_c002;
+        self.charge(cycles, bios_exit_cycles);
     }
 
     /// Enter an exception: bank the current mode's stack and link registers,
     /// save the status, switch mode with interrupts disabled, and vector.
     fn enterException(self: *Core, vector: u32, return_address: u32, target_mode: u5, cycles: *u32) void {
         const saved = self.cpsr;
-        const from = saved & 0x1f;
-        if (from == 0x1f or from == 0x10) {
-            self.user_sp = self.regs[13];
-            self.user_lr = self.regs[14];
-        } else if (from == 0x12) {
-            self.irq_sp = self.regs[13];
-            self.irq_lr = self.regs[14];
-            self.irq_spsr = self.spsr;
-        } else if (from == 0x13) {
-            self.svc_sp = self.regs[13];
-            self.svc_lr = self.regs[14];
-            self.svc_spsr = self.spsr;
-        }
+        self.saveBank(@truncate(saved));
         self.cpsr = (saved & ~@as(u32, 0x1f)) | target_mode | 0x80;
-        self.spsr = saved;
         if (target_mode == 0x12) {
             self.regs[13] = self.irq_sp;
         } else if (target_mode == 0x13) {
             self.regs[13] = self.svc_sp;
         }
+        // The new mode's SPSR receives the old status; the banked registers it
+        // already held are what entry restores.
+        self.spsr = saved;
         self.regs[14] = return_address;
         self.regs[15] = vector;
         self.sequential_fetch = false;
@@ -534,31 +863,19 @@ pub const Core = struct {
     /// and the target mode's banked registers come back.
     fn returnFromException(self: *Core) void {
         const saved = self.spsr;
-        const mode = saved & 0x1f;
-        const current = self.cpsr & 0x1f;
-        if (current == 0x12) {
-            self.irq_sp = self.regs[13];
-            self.irq_lr = self.regs[14];
-            self.irq_spsr = self.spsr;
-        } else if (current == 0x13) {
-            self.svc_sp = self.regs[13];
-            self.svc_lr = self.regs[14];
-            self.svc_spsr = self.spsr;
-        }
+        self.saveBank(@truncate(self.cpsr));
         self.cpsr = saved;
+        self.loadBank(@truncate(saved));
         self.sequential_fetch = false;
-        if (mode == 0x1f or mode == 0x10) {
-            self.regs[13] = self.user_sp;
-            self.regs[14] = self.user_lr;
-        } else if (mode == 0x12) {
-            self.regs[13] = self.irq_sp;
-            self.regs[14] = self.irq_lr;
-            self.spsr = self.irq_spsr;
-        } else if (mode == 0x13) {
-            self.regs[13] = self.svc_sp;
-            self.regs[14] = self.svc_lr;
-            self.spsr = self.svc_spsr;
-        }
+    }
+
+    /// A test/compare encoding with Rd = 15 restores the SPSR without
+    /// branching on the ARM7TDMI.
+    fn restoreSpsrForCompare(self: *Core, rd: u4) void {
+        if (rd != 15) return;
+        const mode = @as(u5, @truncate(self.cpsr));
+        if (mode == 0x1f or mode == 0x10) return;
+        self.cpsr = self.spsr;
     }
 
     fn setThumb(self: *Core, thumb: bool) void {
@@ -576,9 +893,14 @@ pub const Core = struct {
             self.bus.waitstates.seq(pc, false);
         self.charge(&cycles, fetch_wait);
         const op = try self.bus.read(u16, pc);
+        self.bus.code_addr = pc;
+        self.bus.code_thumb = true;
+        self.bus.prefetch_word = self.bus.read(u16, pc +% 4) catch @truncate(self.bus.prefetch_word);
+        self.bus.open_bus = @truncate(self.bus.prefetch_word);
         self.charge(&cycles, 1);
         self.regs[15] = pc +% 2;
         self.sequential_fetch = true;
+        self.instruction = op;
         try self.thumbExecute(op, &cycles);
         return cycles;
     }
@@ -593,7 +915,7 @@ pub const Core = struct {
                 const amount: u5 = @intCast((op >> 6) & 0x1f);
                 const shifted = shift(self.regs[rs], kind, amount, false, self.cpsr & (1 << 29) != 0);
                 self.regs[rd] = shifted.value;
-                self.setFlags(shifted.value, shifted.carry, false);
+                self.setNzCarry(shifted.value, shifted.carry);
             },
             0b00011 => { // add/subtract
                 const immediate = op & 0x0400 != 0;
@@ -618,21 +940,23 @@ pub const Core = struct {
                 switch (kind) {
                     0 => {
                         self.regs[rd] = imm;
-                        self.setFlags(imm, self.cpsr & (1 << 29) != 0, false);
+                        self.setNzResult(imm);
                     },
                     1 => {
                         const difference = self.regs[rd] -% imm;
                         self.setFlags(difference, self.regs[rd] >= imm, ((self.regs[rd] ^ imm) & (self.regs[rd] ^ difference) & 0x8000_0000) != 0);
                     },
                     2 => {
-                        const wide = @as(u64, self.regs[rd]) + imm;
+                        const a = self.regs[rd];
+                        const wide = @as(u64, a) + imm;
                         self.regs[rd] = @truncate(wide);
-                        self.setFlags(@truncate(wide), wide > 0xffff_ffff, false);
+                        self.setFlags(@truncate(wide), wide > 0xffff_ffff, (~(a ^ imm) & (a ^ @as(u32, @truncate(wide))) & 0x8000_0000) != 0);
                     },
                     else => {
-                        const wide = self.regs[rd] -% imm;
-                        self.regs[rd] = wide;
-                        self.setFlags(wide, self.regs[rd] >= imm, ((self.regs[rd] ^ imm) & (self.regs[rd] ^ wide) & 0x8000_0000) != 0);
+                        const a = self.regs[rd];
+                        const result = a -% imm;
+                        self.regs[rd] = result;
+                        self.setFlags(result, a >= imm, ((a ^ imm) & (a ^ result) & 0x8000_0000) != 0);
                     },
                 }
             },
@@ -642,15 +966,11 @@ pub const Core = struct {
                     const rs: u4 = (@as(u4, @truncate((op >> 3) & 0x7))) | (@as(u4, @truncate((op >> 6) & 1)) << 3);
                     const rd: u4 = (@as(u4, @truncate(op & 0x7))) | (@as(u4, @truncate((op >> 7) & 1)) << 3);
                     if (action == 3) { // BX
-                        const target = self.regs[rs];
-                        self.setThumb(target & 1 != 0);
-                        self.regs[15] = target & ~@as(u32, 1);
-                        self.charge(cycles, self.bus.waitstates.branch(self.regs[15], target & 1 == 0));
-                        self.sequential_fetch = false;
+                        self.exchange(self.readReg(rs), cycles);
                         return;
                     }
-                    const a = self.regs[rd];
-                    const b = self.regs[rs];
+                    const a = self.readReg(rd);
+                    const b = self.readReg(rs);
                     switch (action) {
                         0 => self.regs[rd] = a +% b,
                         1 => {
@@ -674,78 +994,108 @@ pub const Core = struct {
                 const a = self.regs[rd];
                 const b = self.regs[rs];
                 switch (subop) {
-                    0x0 => self.regs[rd] = a & b,
-                    0x1 => self.regs[rd] = a ^ b,
+                    0x0 => {
+                        self.regs[rd] = a & b;
+                        self.setNzResult(self.regs[rd]);
+                    },
+                    0x1 => {
+                        self.regs[rd] = a ^ b;
+                        self.setNzResult(self.regs[rd]);
+                    },
                     0x2, 0x3, 0x4 => {
                         const shifted = shift(a, @truncate(subop - 2), @truncate(b), true, self.cpsr & (1 << 29) != 0);
                         self.regs[rd] = shifted.value;
-                        self.setFlags(shifted.value, shifted.carry, false);
+                        self.setNzCarry(shifted.value, shifted.carry);
                     },
-                    0x5 => {
-                        const wide = @as(u64, a) + @as(u64, b) + @as(u64, @intFromBool(self.cpsr & (1 << 29) != 0));
-                        self.regs[rd] = @truncate(wide);
-                        self.setFlags(@truncate(wide), wide > 0xffff_ffff, false);
+                    0x5 => { // ADC
+                        const carry_in = self.cpsr & (1 << 29) != 0;
+                        const wide = @as(u64, a) + @as(u64, b) + @as(u64, @intFromBool(carry_in));
+                        const result = @as(u32, @truncate(wide));
+                        self.regs[rd] = result;
+                        self.setFlags(result, wide > 0xffff_ffff, (~(a ^ b) & (a ^ result) & 0x8000_0000) != 0);
                     },
-                    0x6 => {
+                    0x6 => { // SBC
                         const borrow: u64 = @intFromBool(self.cpsr & (1 << 29) == 0);
-                        const wide = @as(u64, a) - @as(u64, b) - borrow;
-                        self.regs[rd] = @truncate(wide);
-                        self.setFlags(@truncate(wide), a >= b, false);
+                        const wide = @as(u64, a) -% @as(u64, b) -% borrow;
+                        const result = @as(u32, @truncate(wide));
+                        self.regs[rd] = result;
+                        self.setFlags(result, @as(u64, a) >= @as(u64, b) + borrow, ((a ^ b) & (a ^ result) & 0x8000_0000) != 0);
                     },
-                    0x7 => {
-                        const amount: u5 = @intCast(b & 0x1f);
-                        const rotated = std.math.rotr(u32, a, amount);
+                    0x7 => { // ROR
+                        // A zero low byte leaves the value and flags alone; a
+                        // multiple of 32 rotates by none but sets C from bit 31.
+                        const s: u8 = @truncate(b);
+                        const s5: u5 = @truncate(s);
+                        const rotated = if (s == 0) a else std.math.rotr(u32, a, s5);
                         self.regs[rd] = rotated;
-                        self.setFlags(rotated, rotated >> 31 != 0, false);
+                        self.setNzResult(rotated);
+                        if (s != 0) {
+                            const carry = if (s5 == 0) a >> 31 != 0 else rotated >> 31 != 0;
+                            self.setCarry(carry);
+                        }
                     },
-                    0x8 => self.setFlags(a & b, self.cpsr & (1 << 29) != 0, false),
-                    0x9 => {
+                    0x8 => self.setNzResult(a & b), // TST
+                    0x9 => { // NEG
                         const negative = 0 -% b;
                         self.regs[rd] = negative;
-                        self.setFlags(negative, b == 0, (b & 0x8000_0000) != 0);
+                        self.setFlags(negative, b == 0, (b & negative & 0x8000_0000) != 0);
                     },
-                    0xa => {
+                    0xa => { // CMP
                         const difference = a -% b;
                         self.setFlags(difference, a >= b, ((a ^ b) & (a ^ difference) & 0x8000_0000) != 0);
                     },
-                    0xb => {
+                    0xb => { // CMN
                         const wide = @as(u64, a) + @as(u64, b);
-                        self.setFlags(@truncate(wide), wide > 0xffff_ffff, false);
+                        const result = @as(u32, @truncate(wide));
+                        self.setFlags(result, wide > 0xffff_ffff, (~(a ^ b) & (a ^ result) & 0x8000_0000) != 0);
                     },
-                    0xc => self.regs[rd] = a | b,
-                    0xd => self.regs[rd] = a *% b,
-                    0xe => self.regs[rd] = a & ~b,
+                    0xc => {
+                        self.regs[rd] = a | b;
+                        self.setNzResult(self.regs[rd]);
+                    },
+                    0xd => {
+                        self.regs[rd] = a *% b;
+                        self.setNzResult(self.regs[rd]);
+                    },
+                    0xe => {
+                        self.regs[rd] = a & ~b;
+                        self.setNzResult(self.regs[rd]);
+                    },
                     else => {
                         self.regs[rd] = ~b;
-                        self.setFlags(~b, self.cpsr & (1 << 29) != 0, false);
+                        self.setNzResult(self.regs[rd]);
                     },
                 }
             },
             0b01001 => { // ldr rd, [pc, #imm]
                 const rd: u4 = @truncate((op >> 8) & 0x7);
                 const addr = ((self.regs[15] +% 2) & 0xffff_fffc) +% (@as(u32, op & 0xff) * 4);
-                self.charge(cycles, self.bus.waitstates.nonseq(addr, true));
+                self.charge(cycles, 1 + self.bus.waitstates.nonseq(addr, true));
                 self.regs[rd] = try self.bus.read(u32, addr);
                 self.charge(cycles, 1);
             },
             0b01010, 0b01011 => try self.thumbLoadStoreRegister(op, cycles),
-            0b01100, 0b01101, 0b01110, 0b01111 => { // ldr/str immediate, word
-                const word_op = op & 0x0800 != 0;
+            0b01100, 0b01101, 0b01110, 0b01111 => { // ldr/str immediate
+                // 0110 = word (0x6xxx), 0111 = byte (0x7xxx).
+                const byte_mode = op & 0x1000 != 0;
                 const load = op & 0x0800 != 0;
-                const byte_mode = op & 0x1000 == 0;
                 const imm5: u32 = (op >> 6) & 0x1f;
                 const rb: u4 = @truncate((op >> 3) & 0x7);
                 const rd: u4 = @truncate(op & 0x7);
                 const addr = self.regs[rb] +% (if (byte_mode) imm5 else imm5 * 4);
-                const wide = !byte_mode;
-                self.charge(cycles, self.bus.waitstates.nonseq(addr, wide));
+                self.charge(cycles, 1 + self.bus.waitstates.nonseq(addr, !byte_mode));
                 if (load) {
-                    self.regs[rd] = if (byte_mode) try self.bus.read(u8, addr) else try self.bus.read(u32, addr);
+                    if (byte_mode) {
+                        self.regs[rd] = try self.bus.read(u8, addr);
+                    } else {
+                        // Unaligned word loads rotate the aligned word.
+                        const raw = try self.bus.read(u32, addr);
+                        self.regs[rd] = std.math.rotr(u32, raw, @as(u5, @intCast((addr & 3) * 8)));
+                    }
                     self.charge(cycles, 1);
                 } else {
                     if (byte_mode) try self.bus.write(u8, addr, @truncate(self.regs[rd])) else try self.bus.write(u32, addr, self.regs[rd]);
                 }
-                _ = word_op;
             },
             0b10000, 0b10001 => { // ldrh/strh immediate
                 const load = op & 0x0800 != 0;
@@ -753,9 +1103,10 @@ pub const Core = struct {
                 const rb: u4 = @truncate((op >> 3) & 0x7);
                 const rd: u4 = @truncate(op & 0x7);
                 const addr = self.regs[rb] +% (imm5 * 2);
-                self.charge(cycles, self.bus.waitstates.nonseq(addr, false));
+                self.charge(cycles, 1 + self.bus.waitstates.nonseq(addr, false));
                 if (load) {
-                    self.regs[rd] = try self.bus.read(u16, addr);
+                    const raw: u32 = try self.bus.readCpuHalf(addr);
+                    self.regs[rd] = if (addr & 1 != 0) std.math.rotr(u32, raw, 8) else raw;
                     self.charge(cycles, 1);
                 } else {
                     try self.bus.write(u16, addr, @truncate(self.regs[rd]));
@@ -765,9 +1116,11 @@ pub const Core = struct {
                 const load = op & 0x0800 != 0;
                 const rd: u4 = @truncate((op >> 8) & 0x7);
                 const addr = self.regs[13] +% (@as(u32, op & 0xff) * 4);
-                self.charge(cycles, self.bus.waitstates.nonseq(addr, true));
+                self.charge(cycles, 1 + self.bus.waitstates.nonseq(addr, true));
                 if (load) {
-                    self.regs[rd] = try self.bus.read(u32, addr);
+                    // Unaligned word loads rotate the aligned word.
+                    const raw = try self.bus.read(u32, addr);
+                    self.regs[rd] = std.math.rotr(u32, raw, @as(u5, @intCast((addr & 3) * 8)));
                     self.charge(cycles, 1);
                 } else {
                     try self.bus.write(u32, addr, self.regs[rd]);
@@ -784,23 +1137,45 @@ pub const Core = struct {
                 const load = op & 0x0800 != 0;
                 const rb: u4 = @truncate((op >> 8) & 0x7);
                 const list: u8 = @truncate(op);
+                if (list == 0) {
+                    // An empty list transfers PC: LDM loads it as a branch and
+                    // STM stores the pipeline PC. Both step the base by 0x40.
+                    const addr = self.regs[rb];
+                    self.regs[rb] = addr +% 0x40;
+                    self.charge(cycles, 1 + self.bus.waitstates.nonseq(addr, true));
+                    if (load) {
+                        const value = try self.bus.read(u32, addr);
+                        self.regs[15] = value & 0xffff_fffe;
+                        self.sequential_fetch = false;
+                    } else {
+                        // The stored value is the instruction address plus six;
+                        // `regs[15]` is already instruction + 2.
+                        try self.bus.write(u32, addr, self.regs[15] +% 4);
+                    }
+                    return;
+                }
+                const final_base = self.regs[rb] +% (@as(u32, @popCount(list)) * 4);
                 var addr = self.regs[rb];
+                const first_reg: u4 = @intCast(@ctz(list));
                 var first = true;
                 var i: u4 = 0;
                 while (i < 8) : (i += 1) {
                     if (list & (@as(u8, 1) << @as(u3, @intCast(i))) == 0) continue;
                     const wait = if (first) self.bus.waitstates.nonseq(addr, true) else self.bus.waitstates.seq(addr, true);
-                    self.charge(cycles, wait);
+                    self.charge(cycles, 1 + wait);
                     first = false;
                     if (load) {
                         self.regs[i] = try self.bus.read(u32, addr);
                     } else {
-                        try self.bus.write(u32, addr, self.regs[i]);
+                        const value = if (i == rb and i != first_reg) final_base else self.regs[i];
+                        try self.bus.write(u32, addr, value);
                     }
                     addr +%= 4;
                 }
                 if (load) self.charge(cycles, 1);
-                if (!load) self.regs[rb] = addr;
+                if (!load or list & (@as(u8, 1) << @as(u3, @intCast(rb))) == 0) {
+                    self.regs[rb] = final_base;
+                }
             },
             0b11010, 0b11011 => try self.thumbConditionalBranch(op, cycles),
             0b11100 => try self.thumbBranch(op, cycles),
@@ -814,11 +1189,40 @@ pub const Core = struct {
         const rb: u4 = @truncate((op >> 3) & 0x7);
         const ro: u4 = @truncate((op >> 6) & 0x7);
         const addr = self.regs[rb] +% self.regs[ro];
-        self.charge(cycles, self.bus.waitstates.nonseq(addr, true));
-        self.regs[rd] = try self.bus.read(u32, addr);
-        self.charge(cycles, 1);
-        const kind: u2 = @truncate(op >> 9);
-        _ = kind;
+        if (op & 0x0200 != 0) {
+            // The halfword and sign-extended forms: bits 11:10 select.
+            const kind: u2 = @truncate(op >> 10);
+            self.charge(cycles, 1 + self.bus.waitstates.nonseq(addr, false));
+            switch (kind) {
+                0 => try self.bus.write(u16, addr, @truncate(self.regs[rd])), // STRH
+                1 => self.regs[rd] = @bitCast(@as(i32, @as(i8, @bitCast(try self.bus.read(u8, addr))))), // LDRSB
+                2 => { // LDRH
+                    const raw: u32 = try self.bus.readCpuHalf(addr);
+                    self.regs[rd] = if (addr & 1 != 0) std.math.rotr(u32, raw, 8) else raw;
+                },
+                else => self.regs[rd] = if (addr & 1 != 0) // LDRSH
+                    @bitCast(@as(i32, @as(i8, @bitCast(try self.bus.read(u8, addr)))))
+                else
+                    @bitCast(@as(i32, @as(i16, @bitCast(try self.bus.readCpuHalf(addr))))),
+            }
+            if (kind != 0) self.charge(cycles, 1);
+            return;
+        }
+        const load = op & (1 << 11) != 0;
+        const byte_mode = op & (1 << 10) != 0;
+        self.charge(cycles, 1 + self.bus.waitstates.nonseq(addr, !byte_mode));
+        if (load) {
+            if (byte_mode) {
+                self.regs[rd] = try self.bus.read(u8, addr);
+            } else {
+                // Unaligned word loads rotate the aligned word.
+                const raw = try self.bus.read(u32, addr);
+                self.regs[rd] = std.math.rotr(u32, raw, @as(u5, @intCast((addr & 3) * 8)));
+            }
+            self.charge(cycles, 1);
+        } else {
+            if (byte_mode) try self.bus.write(u8, addr, @truncate(self.regs[rd])) else try self.bus.write(u32, addr, self.regs[rd]);
+        }
     }
 
     fn thumbMisc(self: *Core, op: u16, cycles: *u32) Error!void {
@@ -842,14 +1246,14 @@ pub const Core = struct {
             while (i < 8) : (i += 1) {
                 if (list & (@as(u8, 1) << @as(u3, @intCast(i))) == 0) continue;
                 const wait = if (first) self.bus.waitstates.nonseq(addr, true) else self.bus.waitstates.seq(addr, true);
-                self.charge(cycles, wait);
+                self.charge(cycles, 1 + wait);
                 first = false;
                 try self.bus.write(u32, addr, self.regs[i]);
                 addr +%= 4;
             }
             if (lr) {
                 const wait = if (first) self.bus.waitstates.nonseq(addr, true) else self.bus.waitstates.seq(addr, true);
-                self.charge(cycles, wait);
+                self.charge(cycles, 1 + wait);
                 try self.bus.write(u32, addr, self.regs[14]);
             }
             return;
@@ -864,14 +1268,14 @@ pub const Core = struct {
             while (i < 8) : (i += 1) {
                 if (list & (@as(u8, 1) << @as(u3, @intCast(i))) == 0) continue;
                 const wait = if (first) self.bus.waitstates.nonseq(addr, true) else self.bus.waitstates.seq(addr, true);
-                self.charge(cycles, wait);
+                self.charge(cycles, 1 + wait);
                 first = false;
                 self.regs[i] = try self.bus.read(u32, addr);
                 addr +%= 4;
             }
             if (pc_bit) {
                 const wait = if (first) self.bus.waitstates.nonseq(addr, true) else self.bus.waitstates.seq(addr, true);
-                self.charge(cycles, wait);
+                self.charge(cycles, 1 + wait);
                 const target = try self.bus.read(u32, addr);
                 // A Thumb pop that loads the PC also selects the instruction
                 // set from the loaded address's low bit.
@@ -887,10 +1291,10 @@ pub const Core = struct {
     }
 
     fn thumbBranch(self: *Core, op: u16, cycles: *u32) Error!void {
-        var offset: i32 = @as(i32, @bitCast(@as(u32, op & 0x7ff) << 21)) >> 20;
-        offset = (offset << 1);
-        const target = self.regs[15] +% @as(u32, @bitCast(offset));
-        self.charge(cycles, self.bus.waitstates.branch(target, false));
+        const raw: i11 = @bitCast(@as(u11, @truncate(op)));
+        // Thumb PC reads as `instruction + 4`; `regs[15]` is `instruction + 2`.
+        const target = self.regs[15] +% 2 +% @as(u32, @bitCast(@as(i32, raw) * 2));
+        self.charge(cycles, 2 + self.bus.waitstates.branch(target, false));
         self.regs[15] = target;
         self.sequential_fetch = false;
     }
@@ -903,29 +1307,29 @@ pub const Core = struct {
         }
         if (!self.condition(cond)) return;
         const raw: i8 = @bitCast(@as(u8, @truncate(op)));
-        const target = self.regs[15] +% @as(u32, @bitCast(@as(i32, raw) * 2));
-        self.charge(cycles, self.bus.waitstates.branch(target, false));
+        const target = self.regs[15] +% 2 +% @as(u32, @bitCast(@as(i32, raw) * 2));
+        self.charge(cycles, 2 + self.bus.waitstates.branch(target, false));
         self.regs[15] = target;
         self.sequential_fetch = false;
     }
 
     fn thumbBl(self: *Core, op: u16, cycles: *u32) Error!void {
         if (op & 0x0800 == 0) {
-            // First half: the high offset is applied to the next instruction.
+            // First half: LR receives the high offset applied to the PC.
             var high: i32 = @intCast(op & 0x7ff);
             if (high & 0x400 != 0) high -= 0x800;
             // The PC reads as `first half + 4`; `regs[15]` is already past the
             // first half, so the remaining two bytes are added here.
-            self.bl_base = self.regs[15] +% 2 +% @as(u32, @bitCast(high << 12));
+            self.regs[14] = self.regs[15] +% 2 +% @as(u32, @bitCast(high << 12));
             return;
         }
         const low: u32 = @as(u32, op & 0x7ff) << 1;
-        const target = (self.bl_base orelse self.regs[15]) +% low;
+        const target = self.regs[14] +% low;
+        // The link register points just past the pair; `regs[15]` already is.
         self.regs[14] = self.regs[15] | 1;
-        self.charge(cycles, self.bus.waitstates.branch(target, false));
+        self.charge(cycles, 2 + self.bus.waitstates.branch(target, false));
         self.regs[15] = target;
         self.sequential_fetch = false;
-        self.bl_base = null;
     }
 
     /// Block transfer: the first unit pays its region's non-sequential time and
@@ -934,16 +1338,48 @@ pub const Core = struct {
     fn blockTransfer(self: *Core, word: u32, cycles: *u32) Error!void {
         const pre = word & (1 << 24) != 0;
         const up = word & (1 << 23) != 0;
-        const load = word & (1 << 20) != 0;
+        const psr_user = word & (1 << 22) != 0;
         const writeback = word & (1 << 21) != 0;
+        const load = word & (1 << 20) != 0;
         const rn: u4 = @truncate(word >> 16);
         const list: u16 = @truncate(word);
-        const count: u32 = if (list == 0) 16 else @popCount(list);
-        const base = self.regs[rn];
+        const empty = list == 0;
+        const count: u32 = if (empty) 16 else @popCount(list);
+        const base = self.readReg(rn);
         const total = count * 4;
-        const pre_bump: u32 = if (pre) 4 else 0;
-        const post_bump: u32 = if (pre) 0 else 4;
-        var addr: u32 = if (up) base +% pre_bump else base -% total +% post_bump;
+        const final_base = if (up) base +% total else base -% total;
+        var addr: u32 = if (up)
+            (if (pre) base +% 4 else base)
+        else
+            (if (pre) final_base else final_base +% 4);
+
+        // LDM^/STM^ read the user bank when they do not return from an
+        // exception; a load that writes PC IS the exception return.
+        const user_bank = psr_user and (!load or (list & (1 << 15) == 0));
+        const saved_mode = @as(u5, @truncate(self.cpsr));
+        if (user_bank and saved_mode != 0x10 and saved_mode != 0x1f) {
+            self.switchMode(0x10);
+        }
+        defer if (user_bank and @as(u5, @truncate(self.cpsr)) != saved_mode) {
+            self.switchMode(saved_mode);
+        };
+
+        if (empty) {
+            // An empty list transfers PC like a single word branch.
+            self.charge(cycles, 1 + self.bus.waitstates.nonseq(addr, true));
+            if (load) {
+                self.regs[15] = (try self.bus.read(u32, addr)) & 0xffff_fffc;
+                self.sequential_fetch = false;
+                self.charge(cycles, 2);
+            } else {
+                try self.bus.write(u32, addr, self.regs[15] +% 8);
+                self.sequential_fetch = false;
+            }
+            if (writeback) self.regs[rn] = final_base;
+            return;
+        }
+
+        const first_reg: u4 = @intCast(@ctz(list));
         var first = true;
         var i: u5 = 0;
         while (i < 16) : (i += 1) {
@@ -951,17 +1387,34 @@ pub const Core = struct {
             if (list & bit == 0) continue;
             const register: u4 = @intCast(i);
             const wait = if (first) self.bus.waitstates.nonseq(addr, true) else self.bus.waitstates.seq(addr, true);
-            self.charge(cycles, wait);
+            self.charge(cycles, 1 + wait);
             first = false;
             if (load) {
                 self.regs[register] = try self.bus.read(u32, addr);
             } else {
-                try self.bus.write(u32, addr, self.regs[register]);
+                const value = if (register == rn and writeback and register != first_reg)
+                    final_base
+                else if (register == 15)
+                    self.regs[15] +% 8
+                else
+                    self.regs[register];
+                try self.bus.write(u32, addr, value);
             }
             addr +%= 4;
         }
         if (load) self.charge(cycles, 1);
-        if (writeback) self.regs[rn] = if (up) base +% total else base -% total;
+        if (writeback and (!load or (list & (@as(u16, 1) << rn) == 0))) {
+            self.regs[rn] = final_base;
+        }
+
+        if (load and (list & (1 << 15) != 0)) {
+            if (psr_user and saved_mode != 0x10 and saved_mode != 0x1f) {
+                self.returnFromException();
+            }
+            // A block load of PC branches; the low bits are ignored.
+            self.regs[15] &= if (self.cpsr & 0x20 != 0) @as(u32, 0xffff_fffe) else @as(u32, 0xffff_fffc);
+            self.sequential_fetch = false;
+        }
     }
 
     /// Cycles a multiply spends on its multiplier operand: one internal cycle
@@ -980,10 +1433,18 @@ pub const Core = struct {
         const rn: u4 = @truncate(word >> 12);
         const rs: u4 = @truncate(word >> 8);
         const rm: u4 = @truncate(word);
-        const result = self.regs[rm] *% self.regs[rs] +% (if (accumulate) self.regs[rn] else 0);
-        self.regs[rd] = result;
-        if (set_flags) self.setMultiplicationFlags(result, self.cpsr);
-        self.charge(cycles, multiplierCycles(self.regs[rs]) + @as(u32, @intFromBool(accumulate)));
+        // The flag behaviour (including the C carry-out) follows the hardware
+        // multiplier model the aggregate core uses.
+        const product = if (accumulate)
+            arm_mul.mla(self.readReg(rm), self.readReg(rs), self.readReg(rn))
+        else
+            arm_mul.mul(self.readReg(rm), self.readReg(rs));
+        self.regs[rd] = @truncate(product.value);
+        if (set_flags) {
+            self.setNzResult(self.regs[rd]);
+            self.setCarry(product.carry);
+        }
+        self.charge(cycles, multiplierCycles(self.readReg(rs)) + @as(u32, @intFromBool(accumulate)));
     }
 
     fn longMultiply(self: *Core, word: u32, cycles: *u32) Error!void {
@@ -994,31 +1455,29 @@ pub const Core = struct {
         const lo: u4 = @truncate(word >> 12);
         const rs: u4 = @truncate(word >> 8);
         const rm: u4 = @truncate(word);
-        var wide: i64 = if (signed)
-            @as(i64, @as(i32, @bitCast(self.regs[rm]))) * @as(i64, @as(i32, @bitCast(self.regs[rs])))
+        const m_val = self.readReg(rm);
+        const s_val = self.readReg(rs);
+        const acc_lo = self.regs[lo];
+        const acc_hi = self.regs[hi];
+        const product = if (accumulate)
+            (if (signed) arm_mul.smlal(acc_lo, acc_hi, m_val, s_val) else arm_mul.umlal(acc_lo, acc_hi, m_val, s_val))
+        else if (signed)
+            arm_mul.smull(m_val, s_val)
         else
-            @as(i64, self.regs[rm]) * @as(i64, self.regs[rs]);
-        if (accumulate) {
-            const existing = (@as(u64, self.regs[hi]) << 32) | self.regs[lo];
-            wide +%= @bitCast(existing);
-        }
-        self.regs[lo] = @truncate(@as(u64, @bitCast(wide)));
-        self.regs[hi] = @truncate(@as(u64, @bitCast(wide)) >> 32);
+            arm_mul.umull(m_val, s_val);
+        self.regs[lo] = @truncate(product.value);
+        self.regs[hi] = @truncate(product.value >> 32);
         if (set_flags) {
-            const negative = self.regs[hi] & 0x8000_0000 != 0;
-            self.setNZ(negative, self.regs[hi] == 0 and self.regs[lo] == 0);
+            self.setNZ(product.value >> 63 != 0, product.value == 0);
+            self.setCarry(product.carry);
         }
-        self.charge(cycles, multiplierCycles(self.regs[rs]) + 1 + @as(u32, @intFromBool(accumulate)));
+        self.charge(cycles, multiplierCycles(self.readReg(rs)) + 1 + @as(u32, @intFromBool(accumulate)));
     }
 
     fn setNZ(self: *Core, negative: bool, zero: bool) void {
         self.cpsr = (self.cpsr & ~@as(u32, 0xc000_0000)) |
             (if (negative) @as(u32, 1) << 31 else 0) |
             (if (zero) @as(u32, 1) << 30 else 0);
-    }
-
-    fn setMultiplicationFlags(self: *Core, result: u32, _: u32) void {
-        self.setNZ(result & 0x8000_0000 != 0, result == 0);
     }
 
     fn branch(self: *Core, word: u32, cycles: *u32) Error!void {
@@ -1028,7 +1487,7 @@ pub const Core = struct {
         // The PC reads as `pc + 8`, and `regs[15]` is already `pc + 4`.
         const target = self.regs[15] +% 4 +% @as(u32, @bitCast(offset));
         const refill = self.bus.waitstates.branch(target, true);
-        self.charge(cycles, refill);
+        self.charge(cycles, 2 + refill);
         self.regs[15] = target;
         self.sequential_fetch = false;
     }
@@ -1151,7 +1610,7 @@ test "thumb arithmetic and a conditional branch" {
         0x02, 0x21, // mov r1, #2
         0x40, 0x18, // add r0, r0, r1
         0x03, 0x28, // cmp r0, #3
-        0x01, 0xd0, // beq +2
+        0x00, 0xd0, // beq +0 (Thumb PC is instruction + 4)
         0x09, 0x22, // mov r2, #9 (skipped)
         0x08, 0x23, // mov r3, #8
     };
@@ -1178,15 +1637,21 @@ test "an interrupt vectors to 0x18 and banks the status" {
     // The first boundary arms the entry; the next one takes it.
     _ = try core.step();
     _ = try core.step();
+    // Entry: vector, mode, I, T, SPSR, LR, and the banked stack.
     try std.testing.expectEqual(@as(u32, 0x18), core.regs[15]);
     try std.testing.expectEqual(@as(u32, 0x12), core.cpsr & 0x1f);
     try std.testing.expect(core.cpsr & 0x80 != 0);
+    try std.testing.expect(core.cpsr & 0x20 == 0);
     try std.testing.expectEqual(@as(u32, 0x1f), core.spsr);
     try std.testing.expectEqual(@as(u32, 0x0800_0108), core.regs[14]);
+    try std.testing.expectEqual(@as(u32, 0x0300_7f00), core.user_sp);
+    try std.testing.expectEqual(@as(u32, 0x0300_7fa0), core.regs[13]);
+    // The dispatcher prologue records the acknowledged sources.
+    try std.testing.expectEqual(@as(u16, 1), try bus.read(u16, 0x0300_7ff8));
 }
 
 test "an unimplemented supervisor call is reported" {
-    const rom = [_]u8{ 0xff, 0x00, 0x00, 0xef }; // swi 0xff
+    const rom = [_]u8{ 0x00, 0x00, 0xff, 0xef }; // swi 0xff
     var bus: Bus = .{ .rom = &rom };
     var core = Core.init(&bus);
     core.cpsr = 0x1f;
@@ -1222,8 +1687,8 @@ test "movs pc, lr returns from an interrupt" {
     try std.testing.expectEqual(@as(u32, 0x0800_0108), core.regs[15]);
 }
 
-test "the division service returns through the link register" {
-    const rom = [_]u8{ 0x06, 0x00, 0x00, 0xef }; // swi 6
+test "the division service returns to the instruction after the SWI" {
+    const rom = [_]u8{ 0x00, 0x00, 0x06, 0xef }; // swi 6
     var bus: Bus = .{ .rom = &rom };
     var core = Core.init(&bus);
     core.regs[0] = 7;
@@ -1232,7 +1697,8 @@ test "the division service returns through the link register" {
     try std.testing.expectEqual(@as(u32, 3), core.regs[0]);
     try std.testing.expectEqual(@as(u32, 1), core.regs[1]);
     try std.testing.expectEqual(@as(u32, 0x0800_0004), core.regs[15]);
-    try std.testing.expectEqual(@as(u32, 0x0800_0004), core.regs[14]);
+    // The real SWI banks LR in SVC mode, so the caller's LR is untouched.
+    try std.testing.expectEqual(@as(u32, 0), core.regs[14]);
     try std.testing.expect(cycles >= 4);
 }
 
@@ -1260,6 +1726,246 @@ test "CpuSet fills a halfword region" {
     var cycles: u32 = 0;
     try core.biosCall(0x0b, &cycles);
     try std.testing.expectEqual(@as(u16, 0xbeef), try bus.read(u16, 0x0200_0104));
+}
+
+test "a PC-relative literal load sees PC plus eight" {
+    var rom: [16]u8 = @splat(0);
+    const program = [_]u32{
+        0xe59f_0004, // ldr r0, [pc, #4]  -> 0x0800_000c
+        0xe1a0_0000, // nop
+        0xe1a0_0000, // nop
+        0x1234_5678,
+    };
+    for (program, 0..) |word, i| std.mem.writeInt(u32, rom[i * 4 ..][0..4], word, .little);
+    var bus: Bus = .{ .rom = &rom };
+    var core = Core.init(&bus);
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 0x1234_5678), core.regs[0]);
+}
+
+test "reading the ARM PC register sees PC plus eight" {
+    const rom = [_]u8{
+        0x0f, 0x00, 0xa0, 0xe1, // mov r0, pc
+    };
+    var bus: Bus = .{ .rom = &rom };
+    var core = Core.init(&bus);
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 0x0800_0008), core.regs[0]);
+}
+
+test "the HLE dispatcher saves, calls the guest handler, and returns" {
+    var rom: [0x200]u8 = @splat(0);
+    // Thumb handler at 0x0800_0040: bx lr (0x4770).
+    std.mem.writeInt(u16, rom[0x40..][0..2], 0x4770, .little);
+    var bus: Bus = .{ .rom = &rom };
+    var core = Core.init(&bus);
+    core.cpsr = 0x1f | 0x20; // system + Thumb
+    core.regs[15] = 0x0800_0100;
+    core.regs[13] = 0x0300_7000;
+    core.regs[14] = 0x0300_1234;
+    core.regs[0] = 0x1111_1111;
+    core.regs[1] = 0x2222_2222;
+    core.regs[2] = 0x3333_3333;
+    core.regs[3] = 0x4444_4444;
+    core.regs[12] = 0x5555_5555;
+    try bus.write(u32, 0x0300_7ffc, 0x0800_0041); // guest handler, Thumb
+    bus.ime = 1;
+    bus.ie = 1;
+    bus.irq_flags = 1;
+    core.tick(4); // One cycle remains before the interrupted Thumb fetch.
+    _ = try core.step();
+    _ = try core.step();
+    const irq_spsr = core.spsr;
+    try std.testing.expectEqual(@as(u32, 0x18), core.regs[15]);
+    // Prologue: push the six registers, jump to the handler, LR = 0x138.
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 0x0300_7f88), core.regs[13]);
+    try std.testing.expectEqual(@as(u32, 0x1111_1111), try bus.read(u32, 0x0300_7f88));
+    try std.testing.expectEqual(@as(u32, 0x5555_5555), try bus.read(u32, 0x0300_7f98));
+    try std.testing.expectEqual(@as(u32, 0x0800_0106), try bus.read(u32, 0x0300_7f9c));
+    try std.testing.expectEqual(@as(u32, 0x0800_0040), core.regs[15]);
+    try std.testing.expectEqual(@as(u32, 0x138), core.regs[14]);
+    try std.testing.expect(core.cpsr & 0x20 != 0); // handler runs in Thumb
+    // The handler returns with bx lr, which lands on the ARM epilogue.
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 0x138), core.regs[15]);
+    try std.testing.expect(core.cpsr & 0x20 == 0);
+    // Epilogue: pop, restore the caller's status and banks, drop the request.
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 0x0800_0102), core.regs[15]);
+    try std.testing.expectEqual(@as(u32, 0x1f | 0x20), core.cpsr);
+    try std.testing.expectEqual(@as(u32, 0x0300_7000), core.regs[13]);
+    try std.testing.expectEqual(@as(u32, 0x0300_1234), core.regs[14]);
+    try std.testing.expectEqual(@as(u32, 0x1111_1111), core.regs[0]);
+    try std.testing.expectEqual(@as(u32, 0x5555_5555), core.regs[12]);
+    try std.testing.expectEqual(@as(u16, 0), bus.irq_flags);
+    try std.testing.expectEqual(irq_spsr, @as(u32, 0x1f | 0x20));
+}
+
+test "VBlankIntrWait stays resident until the flag word reports the source" {
+    const rom = [_]u8{ 0x05, 0xdf, 0x00, 0x47 }; // swi 5; nop
+    var bus: Bus = .{ .rom = &rom };
+    var core = Core.init(&bus);
+    core.cpsr = 0x1f | 0x20;
+    core.regs[15] = 0x0800_0000;
+    core.regs[13] = 0x0300_7000;
+    // The first call discards the pending VBlank bit and halts on the SWI.
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 0x0800_0000), core.regs[15]);
+    try std.testing.expectEqual(@as(u16, 1), bus.ime);
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 0x0800_0000), core.regs[15]);
+    // The dispatcher records VBlank in the flag word; the SWI now returns.
+    try bus.write(u16, 0x0300_7ff8, 1);
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 0x0800_0002), core.regs[15]);
+    try std.testing.expectEqual(@as(u16, 0), try bus.read(u16, 0x0300_7ff8));
+}
+
+test "Thumb bx pc skips veneer padding and enters ARM code" {
+    const rom = [_]u8{ 0x78, 0x47, 0xfd, 0xe7, 0x2a, 0, 0xa0, 0xe3 };
+    var bus: Bus = .{ .rom = &rom };
+    var core = Core.init(&bus);
+    core.cpsr |= 0x20;
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 0x0800_0004), core.regs[15]);
+    try std.testing.expectEqual(@as(u32, 0x1f), core.cpsr);
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 42), core.regs[0]);
+    try std.testing.expectEqual(@as(u32, 0x0300_7f00), core.regs[13]);
+}
+
+test "IWRAM stores cost a data beat and a timer write does not tick twice" {
+    var bus: Bus = .{ .rom = &.{} };
+    var core = Core.init(&bus);
+    core.regs[15] = 0x0300_0000;
+    core.regs[1] = 0x0400_0100;
+    core.regs[3] = 0x0080_0000;
+    try bus.write(u32, 0x0300_0000, 0xe581_3000); // str r3,[r1]
+    try bus.write(u32, 0x0300_0004, 0xe1c1_20b0); // strh r2,[r1]
+    try bus.write(u32, 0x0300_0008, 0xe1d1_00b0); // ldrh r0,[r1]
+    try std.testing.expectEqual(@as(u32, 2), try core.step());
+    try std.testing.expectEqual(@as(u32, 2), try core.step());
+    try std.testing.expectEqual(@as(u16, 1), bus.timers.channels[0].counter);
+    try std.testing.expectEqual(@as(u32, 3), try core.step());
+    try std.testing.expectEqual(@as(u32, 2), core.regs[0]);
+    try std.testing.expectEqual(@as(u16, 4), bus.timers.channels[0].counter);
+}
+
+test "timer IRQ counts its overflow edge even inside a multi-cycle wait" {
+    var bus: Bus = .{ .rom = &.{}, .ime = 1, .ie = 8 };
+    var core = Core.init(&bus);
+    bus.timers.writeReload(0, 0xfffd);
+    bus.timers.writeControl(0, 0xc0);
+    core.tick(6); // Overflow on cycle three, four active cycles so far.
+    try std.testing.expectEqual(@as(?u32, 1), core.irq_delay);
+    core.tick(1);
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 0x18), core.regs[15]);
+}
+
+test "IRQ propagation counts bus cycles and cancels when IF clears" {
+    var bus: Bus = .{ .rom = &.{}, .ime = 1, .ie = 1, .irq_flags = 1 };
+    var core = Core.init(&bus);
+    core.regs[15] = 0x0300_0000;
+    core.tick(4);
+    try std.testing.expectEqual(@as(?u32, 1), core.irq_delay);
+    bus.irq_flags = 0;
+    _ = try core.step();
+    try std.testing.expectEqual(@as(?u32, null), core.irq_delay);
+    bus.irq_flags = 1;
+    core.tick(5);
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 0x18), core.regs[15]);
+    try std.testing.expectEqual(@as(u32, 0x0300_0008), core.regs[14]);
+}
+
+test "ARM Halt waits for enabled IF independently of IME" {
+    const rom = [_]u8{ 0, 0, 2, 0xef };
+    var bus: Bus = .{ .rom = &rom, .ie = 1, .irq_flags = 2 };
+    var core = Core.init(&bus);
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 0x0800_0000), core.regs[15]);
+    bus.irq_flags |= 1;
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 0x0800_0004), core.regs[15]);
+}
+
+test "msr cpsr_c switches mode" {
+    const rom = [_]u8{ 0x00, 0xf0, 0x21, 0xe1 }; // msr cpsr_c, r0
+    var bus: Bus = .{ .rom = &rom };
+    var core = Core.init(&bus);
+    core.cpsr = 0x1f;
+    core.regs[0] = 0x0000_00d3;
+    core.regs[13] = 0x0300_7f00;
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 0x0000_00d3), core.cpsr);
+    try std.testing.expectEqual(@as(u32, 0x0300_7fe0), core.regs[13]);
+}
+
+test "a libgba-style IRQ round trip restores the interrupted state" {
+    var rom: [0x200]u8 = @splat(0);
+    // Interrupted code at 0x0800_0040: mov r5, r5 (nop).
+    std.mem.writeInt(u32, rom[0x40..][0..4], 0xE1A0_5005, .little);
+    // Handler at 0x0800_0100: save the caller-saved set, switch IRQ -> System
+    // and back, return through LR like libgba's dispatcher.
+    const handler = [_]u32{
+        0xE92D_400B, // stmfd sp!, {r0, r1, r3, lr}
+        0xE14F_0000, // mrs r0, spsr
+        0xE3A0_3000, // mov r3, #0
+        0xE10F_0000, // mrs r0, cpsr
+        0xE3C0_00DF, // bic r0, r0, #0xdf
+        0xE380_001F, // orr r0, r0, #0x1f
+        0xE121_F000, // msr cpsr_c, r0
+        0xE52D_E004, // str lr, [sp, #-4]!
+        0xE49D_E004, // ldr lr, [sp], #4
+        0xE10F_0000, // mrs r0, cpsr
+        0xE3C0_00DF, // bic r0, r0, #0xdf
+        0xE380_0092, // orr r0, r0, #0x92
+        0xE121_F000, // msr cpsr_c, r0
+        0xE8BD_400B, // ldmfd sp!, {r0, r1, r3, lr}
+        0xE12F_FF1E, // bx lr
+    };
+    for (handler, 0..) |word, i| std.mem.writeInt(u32, rom[0x100 + i * 4 ..][0..4], word, .little);
+
+    var prng = std.Random.DefaultPrng.init(0x51ee_77aa);
+    const random = prng.random();
+    for (0..200) |_| {
+        var bus: Bus = .{ .rom = &rom };
+        var core = Core.init(&bus);
+        try bus.write(u32, 0x0300_7ffc, 0x0800_0100); // ARM handler
+        var regs: [16]u32 = undefined;
+        for (0..16) |i| regs[i] = random.int(u32);
+        regs[15] = 0x0800_0040;
+        regs[13] = 0x0300_7e00;
+        regs[14] = 0x0300_1234;
+        const cpsr = 0x1f;
+        core.regs = regs;
+        core.cpsr = cpsr;
+        core.sequential_fetch = false;
+        bus.ime = 1;
+        bus.ie = 1;
+        bus.irq_flags = 1;
+        _ = try core.step(); // arm the entry and run the nop
+        _ = try core.step(); // enter the exception
+        try std.testing.expectEqual(@as(u32, 0x18), core.regs[15]);
+        bus.irq_flags = 0; // the handler acknowledges VBlank
+        var returned = false;
+        for (0..200) |_| {
+            _ = try core.step();
+            if (core.cpsr & 0x1f == 0x1f and core.regs[15] == 0x0800_0044) {
+                returned = true;
+                break;
+            }
+        }
+        try std.testing.expect(returned);
+        try std.testing.expectEqual(cpsr, core.cpsr);
+        try std.testing.expectEqual(regs[13], core.regs[13]);
+        try std.testing.expectEqual(regs[14], core.regs[14]);
+        for ([_]usize{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 }) |i| {
+            try std.testing.expectEqual(regs[i], core.regs[i]);
+        }
+    }
 }
 
 test "thumb BL uses the first half's PC plus four" {
