@@ -7,7 +7,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
-from run_screen_suite import classify, decode  # noqa: E402
+from run_screen_suite import classify, decode
 
 
 class ClassifyTests(unittest.TestCase):
@@ -47,17 +47,17 @@ class ComparisonTests(unittest.TestCase):
     def test_native_reference_and_non_native_review(self):
         import tempfile
 
-        from run_screen_suite import compare_frame, sha256
+        from run_screen_suite import compare_frame, load_image_module, sha256
 
         try:
-            from PIL import Image
-        except ImportError:
+            image_module = load_image_module()
+        except ModuleNotFoundError:
             self.skipTest("Pillow is optional")
         with tempfile.TemporaryDirectory() as tmp:
             frame = pathlib.Path(tmp) / "frame.rgb555"
             ref = pathlib.Path(tmp) / "expected.png"
             frame.write_bytes(bytes(240 * 160 * 2))
-            image = Image.new("RGB", (240, 160))
+            image = image_module.new("RGB", (240, 160))
             image.save(ref)
             self.assertEqual(compare_frame(frame, ref, sha256(ref))["status"], "pass")
             image.putpixel((0, 0), (255, 0, 0))

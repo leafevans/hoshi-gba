@@ -4,6 +4,7 @@
 
 import argparse
 import hashlib
+import importlib
 import json
 import pathlib
 import re
@@ -156,8 +157,18 @@ def run_rom(core, rom, frame_path, frames, cheats, key_mask=0):
     return completed.returncode
 
 
+def load_image_module():
+    """Keep Pillow optional for console-only runs."""
+    return importlib.import_module("PIL.Image")
+
+
 def compare_frame(frame, reference, digest):
-    from PIL import Image
+    try:
+        image_module = load_image_module()
+    except ModuleNotFoundError as exc:
+        raise SystemExit(
+            "--compare-frames requires Pillow: python -m pip install Pillow"
+        ) from exc
 
     if sha256(reference) != digest:
         raise ValueError(f"reference SHA-256 mismatch: {reference}")
@@ -165,7 +176,7 @@ def compare_frame(frame, reference, digest):
     size = FRAME_WIDTH * FRAME_HEIGHT
     if len(data) != size * 2:
         raise ValueError("invalid RGB555 frame length")
-    with Image.open(reference) as image:
+    with image_module.open(reference) as image:
         if image.size != (FRAME_WIDTH, FRAME_HEIGHT):
             return {
                 "status": "undetermined",
