@@ -601,7 +601,38 @@ pub const Core = struct {
                     },
                 }
             },
-            0b01000 => { // ALU operations
+            0b01000 => { // ALU operations, or the hi-register group
+                if (op & 0xfc00 == 0x4400) {
+                    const action: u2 = @truncate(op >> 8);
+                    const rs: u4 = (@as(u4, @truncate((op >> 3) & 0x7))) | (@as(u4, @truncate((op >> 6) & 1)) << 3);
+                    const rd: u4 = (@as(u4, @truncate(op & 0x7))) | (@as(u4, @truncate((op >> 7) & 1)) << 3);
+                    if (action == 3) { // BX
+                        const target = self.regs[rs];
+                        self.setThumb(target & 1 != 0);
+                        self.regs[15] = target & ~@as(u32, 1);
+                        self.charge(cycles, self.bus.waitstates.branch(self.regs[15], target & 1 == 0));
+                        self.sequential_fetch = false;
+                        return;
+                    }
+                    const a = self.regs[rd];
+                    const b = self.regs[rs];
+                    switch (action) {
+                        0 => self.regs[rd] = a +% b,
+                        1 => {
+                            const difference = a -% b;
+                            self.setFlags(difference, a >= b, ((a ^ b) & (a ^ difference) & 0x8000_0000) != 0);
+                        },
+                        2 => {
+                            self.regs[rd] = b;
+                            if (rd == 15) {
+                                self.sequential_fetch = false;
+                                return;
+                            }
+                        },
+                        else => {},
+                    }
+                    return;
+                }
                 const subop: u4 = @truncate(op >> 6);
                 const rd: u4 = @truncate(op & 0x7);
                 const rs: u4 = @truncate((op >> 3) & 0x7);
@@ -806,7 +837,11 @@ pub const Core = struct {
             if (pc_bit) {
                 const wait = if (first) self.bus.waitstates.nonseq(addr, true) else self.bus.waitstates.seq(addr, true);
                 self.charge(cycles, wait);
-                self.regs[15] = (try self.bus.read(u32, addr)) & 0xffff_fffe;
+                const target = try self.bus.read(u32, addr);
+                // A Thumb pop that loads the PC also selects the instruction
+                // set from the loaded address's low bit.
+                self.setThumb(target & 1 != 0);
+                self.regs[15] = target & 0xffff_fffe;
                 self.charge(cycles, 1);
                 self.sequential_fetch = false;
             }
