@@ -282,6 +282,26 @@ pub const Core = struct {
                 carry = wide > 0xffff_ffff;
                 overflow = (~(a ^ b) & (a ^ result) & 0x8000_0000) != 0;
             },
+            0x5 => { // ADC
+                const wide = @as(u64, a) + @as(u64, b) + @as(u64, @intFromBool(carry_in));
+                result = @truncate(wide);
+                carry = wide > 0xffff_ffff;
+                overflow = (~(a ^ b) & (a ^ result) & 0x8000_0000) != 0;
+            },
+            0x6 => { // SBC
+                const borrow: u64 = @intFromBool(!carry_in);
+                const wide = @as(u64, a) - @as(u64, b) - borrow;
+                result = @truncate(wide);
+                carry = @as(u64, a) >= @as(u64, b) + borrow;
+                overflow = ((a ^ b) & (a ^ result) & 0x8000_0000) != 0;
+            },
+            0x7 => { // RSC
+                const borrow: u64 = @intFromBool(!carry_in);
+                const wide = @as(u64, b) - @as(u64, a) - borrow;
+                result = @truncate(wide);
+                carry = @as(u64, b) >= @as(u64, a) + borrow;
+                overflow = ((b ^ a) & (b ^ result) & 0x8000_0000) != 0;
+            },
             0x8 => { // TST
                 result = a & b;
                 self.setFlags(result, operand.carry, false);
@@ -311,7 +331,6 @@ pub const Core = struct {
             0xd => result = b, // MOV
             0xe => result = a & ~b, // BIC
             0xf => result = ~b, // MVN
-            else => return error.UnsupportedInstruction,
         }
         if (set_flags) self.setFlags(result, carry, overflow);
         if (op != 0x8 and op != 0x9 and op != 0xa and op != 0xb) {
