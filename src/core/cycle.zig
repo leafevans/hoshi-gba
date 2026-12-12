@@ -20,6 +20,8 @@
 //! guessing.
 const std = @import("std");
 const arm_mul = @import("arm_mul.zig");
+const irq_mod = @import("irq.zig");
+const video_mod = @import("video.zig");
 const bus_mod = @import("bus.zig");
 const bios_mod = @import("bios.zig");
 const Bus = bus_mod.Bus;
@@ -50,8 +52,6 @@ pub const Core = struct {
     /// Interrupt sources latched for the BIOS dispatcher; acknowledged on return
     /// so a handler that never writes REG_IF cannot re-enter forever.
     bios_irq_ack: u16 = 0,
-    /// This entry came from an IME unmask, which uses a shorter BIOS cost.
-    irq_unmasked_entry: bool = false,
     /// IntrWait keeps the SWI resident; the entry-time flag discard happens once.
     intr_waiting: bool = false,
     /// User/system saved status, needed when MSR switches banks.
@@ -79,7 +79,9 @@ pub const Core = struct {
     const bios_irq_return: u32 = 0x0000_0138;
     /// Cycles the HLE dispatcher charges for its prologue and epilogue.
     const bios_entry_cycles: u32 = 17;
-    const bios_entry_cycles_unmasked: u32 = 16;
+    // HLE estimates for unwinding the BIOS wait loops, excluding charged fetches.
+    const halt_resume_cycles: u32 = 32 - 3;
+    const intr_wait_resume_cycles: u32 = 40;
     const bios_exit_cycles: u32 = 8 + 3;
 
     /// Read a register as an instruction operand. During ARM execution
@@ -92,11 +94,14 @@ pub const Core = struct {
 
     /// Execute one instruction and return the cycles it took.
     pub fn step(self: *Core) Error!u32 {
+        // Only the first resumed CPU step can see the DMA bus latch.
+        self.bus.cpu_dma_sample = null;
+        defer self.bus.dma_bus_pending = false;
         self.bus.data_cycle_paid = true;
         defer self.bus.data_cycle_paid = false;
         self.instruction = null;
         self.sampleIrq();
-        if (self.irq_delay != null and self.irq_delay.? == 0) {
+        if (self.cpsr & 0x80 == 0 and self.irq_delay != null and self.irq_delay.? == 0) {
             var cycles: u32 = 0;
             self.irq_delay = null;
             // The BIOS handler records the acknowledged sources in the IWRAM
@@ -105,7 +110,6 @@ pub const Core = struct {
             self.bus.irq_guest_ack = 0;
             const bios_if = try self.bus.read(u16, bios_flag_word);
             try self.bus.write(u16, bios_flag_word, bios_if | self.bios_irq_ack);
-            self.irq_unmasked_entry = self.bus.ime_unmasked;
             self.bus.ime_unmasked = false;
             self.enterException(irq_vector, self.regs[15] +% 4, 0x12, &cycles);
             return cycles;
@@ -182,7 +186,10 @@ pub const Core = struct {
             return cycles;
         }
         switch ((word >> 25) & 0x7) {
-            0, 1 => try self.dataProcessing(word),
+            0, 1 => {
+                try self.dataProcessing(word);
+                if (!self.sequential_fetch) self.charge(&cycles, 2 + self.bus.waitstates.branch(self.regs[15], self.cpsr & 0x20 == 0));
+            },
             2, 3 => try self.singleTransfer(word, &cycles),
             4 => try self.blockTransfer(word, &cycles),
             5 => try self.branch(word, &cycles),
@@ -200,7 +207,7 @@ pub const Core = struct {
     }
 
     fn sampleIrq(self: *Core) void {
-        if (self.cpsr & 0x80 != 0 or self.bus.ime & 1 == 0 or self.bus.ie & self.bus.irq_flags == 0) {
+        if (self.bus.ime & 1 == 0 or self.bus.ie & self.bus.irq_flags == 0) {
             self.irq_delay = null;
         } else if (self.irq_delay == null) self.irq_delay = 5;
     }
@@ -209,7 +216,7 @@ pub const Core = struct {
         self.sampleIrq();
         // The clock edge that raises IF is the first propagation cycle.
         // Split waits only while a timer can assert an unmasked IRQ.
-        if (self.irq_delay == null and self.cpsr & 0x80 == 0 and self.bus.ime & 1 != 0 and
+        if (self.irq_delay == null and self.bus.ime & 1 != 0 and
             self.bus.ie & 0x78 != 0 and self.bus.timers.enabledMask() != 0)
         {
             for (0..count) |_| {
@@ -692,36 +699,9 @@ pub const Core = struct {
                     return;
                 }
             },
-            0x0b => { // CpuSet
-                const control = self.regs[2];
-                const count: u32 = control & 0x1f_ffff;
-                const wide = control & 0x0400_0000 != 0;
-                const fill = control & 0x0100_0000 != 0;
-                const unit: u32 = if (wide) 4 else 2;
-                const transfer = count * unit;
-                var i: u32 = 0;
-                while (i < count) : (i += 1) {
-                    if (wide) {
-                        const value = if (fill) try self.bus.read(u32, self.regs[0]) else try self.bus.read(u32, self.regs[0] +% i * 4);
-                        try self.bus.write(u32, self.regs[1] +% i * 4, value);
-                    } else {
-                        const value = if (fill) try self.bus.read(u16, self.regs[0]) else try self.bus.read(u16, self.regs[0] +% i * 2);
-                        try self.bus.write(u16, self.regs[1] +% i * 2, value);
-                    }
-                }
-                self.charge(cycles, transfer + 16);
-            },
-            0x0c => { // CpuFastSet
-                const control = self.regs[2];
-                const count: u32 = control & 0x1f_ffff;
-                const fill = control & 0x0100_0000 != 0;
-                const words = (count + 7) & ~@as(u32, 7);
-                var i: u32 = 0;
-                while (i < words) : (i += 1) {
-                    const value = if (fill) try self.bus.read(u32, self.regs[0]) else try self.bus.read(u32, self.regs[0] +% i * 4);
-                    try self.bus.write(u32, self.regs[1] +% i * 4, value);
-                }
-                self.charge(cycles, (words * 4) + 16);
+            0x0b, 0x0c => {
+                try self.biosCopy(comment == 0x0c, cycles);
+                self.charge(cycles, 16);
             },
             0x0d => { // GetBiosChecksum
                 self.regs[0] = 0xbaae_187f;
@@ -756,10 +736,20 @@ pub const Core = struct {
             0x02, 0x03 => { // Halt / Stop wake on enabled IF even with IME clear.
                 if (self.bus.ie & self.bus.irq_flags == 0) {
                     self.regs[15] = return_pc -% (if (thumb) @as(u32, 2) else 4);
-                    self.charge(cycles, 3);
+                    // Do not poll past a wake edge. The fetch has already elapsed.
+                    var wait: u32 = 3;
+                    if (self.bus.ie & irq_mod.serial != 0) {
+                        if (self.bus.sio.cyclesUntilIrq()) |remaining| wait = @min(wait, remaining);
+                        if (self.bus.sio.irq) wait = 0;
+                    }
+                    if (self.bus.ie & irq_mod.hblank != 0 and self.bus.dispstat & 0x10 != 0) {
+                        const phase: u32 = @intCast((self.bus.clock() + self.bus.ticked) % video_mod.cycles_per_line);
+                        if (phase <= video_mod.hblank_start) wait = @min(wait, video_mod.hblank_start - phase);
+                    }
+                    self.charge(cycles, wait);
                     return;
                 }
-                self.charge(cycles, 32);
+                self.charge(cycles, halt_resume_cycles);
             },
             else => return error.UnsupportedInstruction,
         }
@@ -767,6 +757,29 @@ pub const Core = struct {
         self.sequential_fetch = false;
         // The service stub's last fetched word stays in the BIOS stream.
         self.bus.bios_prefetch = 0xE3A0_2004;
+    }
+
+    // CpuSet and CpuFastSet use the transfer bus, not the CPU prefetch latch.
+    fn biosCopy(self: *Core, fast: bool, cycles: *u32) Error!void {
+        var src = self.regs[0];
+        var dst = self.regs[1];
+        const control = self.regs[2];
+        const requested = control & 0x1f_ffff;
+        if (src < 0x0200_0000 or requested == 0) return;
+        const count = if (fast) (requested + 7) & ~@as(u32, 7) else requested;
+        const wide = fast or control & (1 << 26) != 0;
+        const fill = control & (1 << 24) != 0;
+        const stride: u32 = if (wide) 4 else 2;
+        var value: u32 = 0;
+        for (0..count) |i| {
+            if (!fill or i == 0) {
+                value = if (wide) try self.bus.readDma(u32, src) else if (src & 1 != 0) try self.bus.readDma(u8, src) else try self.bus.readDma(u16, src);
+            }
+            if (wide) try self.bus.write(u32, dst, value) else try self.bus.write(u16, dst, @truncate(value));
+            if (!fill) src +%= stride;
+            dst +%= stride;
+        }
+        self.charge(cycles, count * stride);
     }
 
     /// BIOS IntrWait/VBlankIntrWait. The dispatcher records acknowledged
@@ -786,9 +799,9 @@ pub const Core = struct {
             self.charge(cycles, 3);
             return false;
         }
-        self.intr_waiting = false;
         try self.bus.write(u16, bios_flag_word, flag & ~mask);
-        self.charge(cycles, 3);
+        self.charge(cycles, 3 + intr_wait_resume_cycles);
+        self.intr_waiting = false;
         return true;
     }
 
@@ -817,7 +830,7 @@ pub const Core = struct {
             }
             self.sequential_fetch = false;
             self.bus.bios_prefetch = 0xe25e_f004;
-            self.charge(cycles, if (self.irq_unmasked_entry) bios_entry_cycles_unmasked else bios_entry_cycles);
+            self.charge(cycles, bios_entry_cycles);
             return;
         }
         // 0x138: restore the caller's registers, drop the acknowledged sources,
@@ -1493,6 +1506,22 @@ pub const Core = struct {
     }
 };
 
+test "DMA open bus expires after the first resumed instruction" {
+    const rom = [_]u8{
+        0x00, 0x00, 0x91, 0xe5, // ldr r0, [r1]
+        0x00, 0x20, 0x91, 0xe5, // ldr r2, [r1]
+        0x00, 0x00, 0xa0, 0xe1,
+        0x78, 0x56, 0x34, 0x12,
+    };
+    var bus: Bus = .{ .rom = &rom, .dma_bus_pending = true, .dma_bus = 0xdead_beef };
+    var core = Core.init(&bus);
+    core.regs[1] = 0x0000_4000;
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 0xdead_beef), core.regs[0]);
+    _ = try core.step();
+    try std.testing.expectEqual(@as(u32, 0x1234_5678), core.regs[2]);
+}
+
 test "data processing, flags, and the internal cycle" {
     const rom = [_]u8{
         0x01, 0x00, 0xa0, 0xe3, // mov r0, #1
@@ -1714,6 +1743,23 @@ test "a timer sees the instruction's cycles in order" {
     try std.testing.expect(counter == cycles or counter + 1 == cycles);
 }
 
+test "BIOS copies reject protected sources and zero-extend odd halfword reads" {
+    var bus: Bus = .{ .rom = &.{} };
+    var core = Core.init(&bus);
+    var cycles: u32 = 0;
+    core.regs[1] = 0x0300_0040;
+    core.regs[2] = 1;
+    try bus.write(u32, core.regs[1], 0x1122_3344);
+    try core.biosCall(0x0b, &cycles);
+    try core.biosCall(0x0c, &cycles);
+    try std.testing.expectEqual(@as(u32, 0x1122_3344), try bus.read(u32, core.regs[1]));
+    try bus.write(u32, 0x0200_0000, 0xfe12_ab34);
+    core.regs[0] = 0x0200_0001;
+    core.regs[2] = 2;
+    try core.biosCall(0x0b, &cycles);
+    try std.testing.expectEqual(@as(u32, 0x00fe_00ab), try bus.read(u32, core.regs[1]));
+}
+
 test "CpuSet fills a halfword region" {
     var rom = [_]u8{ 0, 0, 0, 0 };
     var bus: Bus = .{ .rom = &rom };
@@ -1878,6 +1924,41 @@ test "IRQ propagation counts bus cycles and cancels when IF clears" {
     _ = try core.step();
     try std.testing.expectEqual(@as(u32, 0x18), core.regs[15]);
     try std.testing.expectEqual(@as(u32, 0x0300_0008), core.regs[14]);
+}
+
+test "Halt polls stop at the serial and HBlank edges" {
+    var bus: Bus = .{ .rom = &.{}, .ie = irq_mod.serial };
+    var core = Core.init(&bus);
+    core.regs[15] = 0x0300_0000;
+    try bus.write(u32, core.regs[15], 0xef02_0000);
+    bus.sio.siocnt = 0x4083;
+    bus.sio.remaining = 2;
+    try std.testing.expectEqual(@as(u32, 2), try core.step());
+    try std.testing.expect(bus.sio.takeIrq());
+    bus.ie = irq_mod.hblank;
+    bus.dispstat |= 0x10;
+    bus.beginInstruction();
+    bus.scheduler.now = video_mod.hblank_start - 3;
+    try std.testing.expectEqual(@as(u32, 3), try core.step());
+    try std.testing.expectEqual(@as(u32, 0x0300_0000), core.regs[15]);
+}
+
+test "prescaled timers share the clock phase across enable times" {
+    var bus: Bus = .{ .rom = &.{} };
+    var core = Core.init(&bus);
+    core.regs[15] = 0x0300_0000;
+    core.regs[1] = 0x0400_0100;
+    core.regs[3] = 0x0081_0000;
+    try bus.write(u32, core.regs[15], 0xe581_3000);
+    try bus.write(u32, core.regs[15] + 4, 0xe581_3004);
+    bus.scheduler.now = 56;
+    _ = try core.step();
+    _ = try core.step();
+    core.tick(3);
+    try std.testing.expectEqual(@as(u16, 0), bus.timers.channels[0].counter);
+    core.tick(1);
+    try std.testing.expectEqual(@as(u16, 1), bus.timers.channels[0].counter);
+    try std.testing.expectEqual(@as(u16, 1), bus.timers.channels[1].counter);
 }
 
 test "ARM Halt waits for enabled IF independently of IME" {

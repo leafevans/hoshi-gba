@@ -278,3 +278,26 @@ sample before the data beat completes. Same replay and ID checks as above.
 An unmasked timer can raise IF inside a multi-cycle wait. Its overflow edge
 counts as the first of the five propagation cycles. Entry stays at the next
 instruction boundary. Video IRQ edges still arrive from the frame loop.
+
+### Halt and prescaler replay
+
+Halt polls stop at serial completion or the next enabled HBlank. Timer
+prescalers share the scheduler phase, and CPSR.I gates IRQ entry separately
+from propagation. ARM data-processing writes to PC pay refill cycles.
+The BIOS wait exit costs are HLE estimates, not hardware measurements.
+
+| Section | Cycle core | Default |
+| --- | ---: | ---: |
+| Memory | 1552/1552 | 1552/1552 |
+| I/O read | 130/130 | 130/130 |
+| Timing | 372/2020 | 2020/2020 |
+| Timer count-up | 915/936 | 729/936 |
+| Timer IRQ | 90/90 | 90/90 |
+| Shifter | 140/140 | 140/140 |
+| Carry | 93/93 | 93/93 |
+| Multiply long | 72/72 | 72/72 |
+| BIOS math | 615/615 | 615/615 |
+| DMA | 1244/1244 | 1244/1244 |
+| SIO read | 90/90 | 90/90 |
+| SIO timing | 4/4 | 4/4 |
+| Misc Edge | 7/12 | 7/12 |

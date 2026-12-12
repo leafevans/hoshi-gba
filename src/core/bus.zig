@@ -594,6 +594,10 @@ pub const Bus = struct {
                     }
                     if (!was_enabled and self.timers.channels[idx].enabled()) {
                         if (self.data_cycle_paid) {
+                            // The prescaler runs even while its channel is disabled.
+                            const channel = &self.timers.channels[idx];
+                            const mask = (@as(u32, 1) << channel.prescalerShift()) - 1;
+                            channel.prescaler_cycles = @as(u32, @truncate(self.clock() + self.ticked + 1)) & mask;
                             self.timer_start_pending |= @as(u4, 1) << idx;
                         } else self.timers.advanceChannel(idx, self.timerStartOffset());
                         // A freshly started channel raises its first interrupt after
