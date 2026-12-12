@@ -675,6 +675,20 @@ pub const Core = struct {
         self.chargeInternal(cycles, 1);
     }
 
+    const Load = enum { byte, signed_byte, half, signed_half, word };
+
+    // ARM7TDMI rotates unaligned words and treats an odd LDRSH as LDRSB.
+    inline fn loadData(self: *Core, address: u32, kind: Load) Error!u32 {
+        const actual = if (kind == .signed_half and address & 1 != 0) Load.signed_byte else kind;
+        return switch (actual) {
+            .byte => try self.bus.read(u8, address),
+            .signed_byte => @bitCast(@as(i32, @as(i8, @bitCast(try self.bus.read(u8, address))))),
+            .signed_half => @bitCast(@as(i32, @as(i16, @bitCast(try self.bus.readCpuHalf(address))))),
+            .half => std.math.rotr(u32, try self.bus.readCpuHalf(address), @as(u5, @intCast((address & 1) * 8))),
+            .word => std.math.rotr(u32, try self.bus.read(u32, address), @as(u5, @intCast((address & 3) * 8))),
+        };
+    }
+
     fn singleTransfer(self: *Core, word: u32, cycles: *u32) Error!void {
         const reg_offset = word & (1 << 25) != 0;
         const pre = word & (1 << 24) != 0;
@@ -705,11 +719,7 @@ pub const Core = struct {
         const wide = !byte_mode;
         self.chargeData(cycles, address, self.bus.waitstates.nonseq(address, wide) + @as(u32, @intFromBool(!load)));
         if (load) {
-            const value: u32 = if (byte_mode) try self.bus.read(u8, address) else blk: {
-                // Unaligned word loads rotate the aligned word.
-                const raw = try self.bus.read(u32, address);
-                break :blk std.math.rotr(u32, raw, @as(u5, @intCast((address & 3) * 8)));
-            };
+            const value = try self.loadData(address, if (byte_mode) .byte else .word);
             if (!pre or writeback) self.regs[rn] = adjusted;
             self.regs[rd] = value;
             // Loads spend one internal cycle before the value is available.
@@ -741,18 +751,12 @@ pub const Core = struct {
         // Sample the load at the beginning of its data beat. Stores commit at the end.
         self.chargeData(cycles, address, self.bus.waitstates.nonseq(address, false) + @as(u32, @intFromBool(!load)));
         if (load) {
-            const value: u32 = switch (sh) {
-                1 => blk: {
-                    const raw: u32 = try self.bus.readCpuHalf(address);
-                    break :blk if (address & 1 != 0) std.math.rotr(u32, raw, 8) else raw;
-                },
-                2 => @bitCast(@as(i32, @as(i8, @bitCast(try self.bus.read(u8, address))))),
-                3 => if (address & 1 != 0)
-                    @bitCast(@as(i32, @as(i8, @bitCast(try self.bus.read(u8, address)))))
-                else
-                    @bitCast(@as(i32, @as(i16, @bitCast(try self.bus.readCpuHalf(address))))),
-                else => return error.UnsupportedInstruction, // LDRD/STRD are ARMv5TE
-            };
+            const value = try self.loadData(address, switch (sh) {
+                1 => .half,
+                2 => .signed_byte,
+                3 => .signed_half,
+                else => return error.UnsupportedInstruction,
+            });
             if (!pre or writeback) self.regs[rn] = adjusted;
             self.regs[rd] = value;
             self.chargeInternal(cycles, 2); // data beat and load interlock
@@ -1220,13 +1224,7 @@ pub const Core = struct {
                 const addr = self.regs[rb] +% (if (byte_mode) imm5 else imm5 * 4);
                 self.chargeData(cycles, addr, self.bus.waitstates.nonseq(addr, !byte_mode) + @as(u32, @intFromBool(!load)));
                 if (load) {
-                    if (byte_mode) {
-                        self.regs[rd] = try self.bus.read(u8, addr);
-                    } else {
-                        // Unaligned word loads rotate the aligned word.
-                        const raw = try self.bus.read(u32, addr);
-                        self.regs[rd] = std.math.rotr(u32, raw, @as(u5, @intCast((addr & 3) * 8)));
-                    }
+                    self.regs[rd] = try self.loadData(addr, if (byte_mode) .byte else .word);
                     self.chargeInternal(cycles, 2);
                 } else {
                     if (byte_mode) try self.bus.write(u8, addr, @truncate(self.regs[rd])) else try self.bus.write(u32, addr, self.regs[rd]);
@@ -1334,15 +1332,9 @@ pub const Core = struct {
             self.chargeData(cycles, addr, 1 + self.bus.waitstates.nonseq(addr, false));
             switch (kind) {
                 0 => try self.bus.write(u16, addr, @truncate(self.regs[rd])), // STRH
-                1 => self.regs[rd] = @bitCast(@as(i32, @as(i8, @bitCast(try self.bus.read(u8, addr))))), // LDRSB
-                2 => { // LDRH
-                    const raw: u32 = try self.bus.readCpuHalf(addr);
-                    self.regs[rd] = if (addr & 1 != 0) std.math.rotr(u32, raw, 8) else raw;
-                },
-                else => self.regs[rd] = if (addr & 1 != 0) // LDRSH
-                    @bitCast(@as(i32, @as(i8, @bitCast(try self.bus.read(u8, addr)))))
-                else
-                    @bitCast(@as(i32, @as(i16, @bitCast(try self.bus.readCpuHalf(addr))))),
+                1 => self.regs[rd] = try self.loadData(addr, .signed_byte),
+                2 => self.regs[rd] = try self.loadData(addr, .half),
+                3 => self.regs[rd] = try self.loadData(addr, .signed_half),
             }
             if (kind != 0) self.chargeInternal(cycles, 1);
             return;
@@ -1351,13 +1343,7 @@ pub const Core = struct {
         const byte_mode = op & (1 << 10) != 0;
         self.chargeData(cycles, addr, 1 + self.bus.waitstates.nonseq(addr, !byte_mode));
         if (load) {
-            if (byte_mode) {
-                self.regs[rd] = try self.bus.read(u8, addr);
-            } else {
-                // Unaligned word loads rotate the aligned word.
-                const raw = try self.bus.read(u32, addr);
-                self.regs[rd] = std.math.rotr(u32, raw, @as(u5, @intCast((addr & 3) * 8)));
-            }
+            self.regs[rd] = try self.loadData(addr, if (byte_mode) .byte else .word);
             self.chargeInternal(cycles, 1);
         } else {
             if (byte_mode) try self.bus.write(u8, addr, @truncate(self.regs[rd])) else try self.bus.write(u32, addr, self.regs[rd]);

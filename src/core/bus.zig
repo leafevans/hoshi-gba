@@ -162,6 +162,11 @@ pub const Bus = struct {
 
     /// Deliver FIFO clocks before mixing the sample at the end of each slice.
     pub fn advanceAudioTimers(self: *Bus, start: u64, cycles: u32, skip: u4) void {
+        if (cycles == 0) return;
+        if (self.timers.enabledMask() == 0) {
+            self.sound.advance(cycles);
+            return;
+        }
         var elapsed: u32 = 0;
         while (elapsed < cycles) {
             const slice = @min(cycles - elapsed, self.sound.cyclesToSample());
@@ -384,7 +389,7 @@ pub const Bus = struct {
 
     /// Write a value of type T (u8, u16, or u32) to the guest bus.
     /// Halfword and word writes force-align the address down.
-    fn writeInner(self: *Bus, comptime T: type, address: u32, value: T) Error!void {
+    pub fn write(self: *Bus, comptime T: type, address: u32, value: T) Error!void {
         const aligned = address & ~@as(u32, @sizeOf(T) - 1);
         if (self.routesEeprom(aligned)) {
             try self.writeEepromHalf(@truncate(value), 1);
@@ -692,20 +697,6 @@ pub const Bus = struct {
         if (region == 6 and self.vramUnmapped(aligned)) return;
         const slice = self.ramSlice(aligned) catch return;
         std.mem.writeInt(T, slice[0..@sizeOf(T)], value, .little);
-    }
-    fn isIoAddress(address: u32) bool {
-        return address >> 24 == 4;
-    }
-
-    fn isRamAddress(address: u32) bool {
-        const region = address >> 24;
-        return region == 2 or region == 3;
-    }
-
-    /// A store takes effect before its access cycle is counted, so a timer or
-    /// serial transfer it starts does not see that cycle.
-    pub fn write(self: *Bus, comptime T: type, address: u32, value: T) Error!void {
-        try self.writeInner(T, address, value);
     }
 
     // Display status bits 0-2 map to IF bits 0-2 and enables 3-5.

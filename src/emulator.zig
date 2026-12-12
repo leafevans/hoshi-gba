@@ -92,7 +92,6 @@ pub const Emulator = struct {
             self.bus.now = self.total_cycles;
             self.bus.scheduler.now = self.total_cycles;
             const old_line = self.bus.vcount;
-            const enabled_before = self.bus.timers.enabledMask();
             const stalled = self.dma_stall != 0;
             const cycles = if (stalled)
                 @min(self.dma_stall, video_mod.cycles_per_line - self.video.cycle % video_mod.cycles_per_line)
@@ -109,9 +108,11 @@ pub const Emulator = struct {
             const charge = self.bus.timer_write_charge;
             self.bus.timer_write_charge = 0;
             self.bus.timer_phase = 0;
-            const started = self.bus.timers.enabledMask() & ~enabled_before;
-            self.bus.advanceAudioTimers(self.bus.clock() + ticked + charge, unticked_cycles -| charge, started);
-            self.bus.sio.advance(unticked_cycles);
+            // CPU steps already advanced their devices; DMA stalls leave a remainder.
+            if (unticked_cycles != 0) {
+                self.bus.advanceAudioTimers(self.bus.clock() + ticked + charge, unticked_cycles -| charge, 0);
+                self.bus.sio.advance(unticked_cycles);
+            }
             if (self.bus.sio.takeIrq()) self.bus.irq_flags |= irq_mod.serial;
             // Direct sound refills its FIFO with DMA1/2 in "special" timing.
             if (self.bus.sound.fifoNeedsRefill(0)) self.bus.dma.triggerSpecial(1);

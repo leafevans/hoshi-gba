@@ -11,6 +11,7 @@ const irq_mod = @import("irq.zig");
 
 pub const Timers = struct {
     channels: [4]Channel = @splat(.{}),
+    enabled_mask: u4 = 0,
     /// Only TM0 and TM1 can clock direct sound. Preserve repeated wraps.
     sound_overflows: [2]u32 = @splat(0),
     /// Timer IRQ bits raised by the last `writeControl` enable edge.
@@ -100,6 +101,8 @@ pub const Timers = struct {
         const was_enabled = ch.enabled();
         self.edge_irq = 0;
         ch.control = value & Channel.writable_bits;
+        const bit = @as(u4, 1) << index;
+        if (ch.enabled()) self.enabled_mask |= bit else self.enabled_mask &= ~bit;
         if (was_enabled or !ch.enabled()) return;
         // Enabling a timer loads the reload value into the counter one cycle
         // later. A /1 counter that already holds 0xFFFF ticks and overflows in
@@ -137,15 +140,11 @@ pub const Timers = struct {
         return irq;
     }
 
-    pub fn enabledMask(self: *const Timers) u4 {
-        var mask: u4 = 0;
-        for (self.channels, 0..) |ch, i| {
-            if (ch.enabled()) mask |= @as(u4, 1) << @as(u2, @intCast(i));
-        }
-        return mask;
+    pub inline fn enabledMask(self: *const Timers) u4 {
+        return self.enabled_mask;
     }
 
-    /// Advance all enabled timers by `cycles` and return the newly raised IRQ mask (bits 3-6).
+    /// Advance enabled timers and return the newly raised IRQ mask.
     pub fn advance(self: *Timers, cycles: u32) u16 {
         return self.advanceTimed(cycles, 0, 0, null);
     }
@@ -217,6 +216,18 @@ pub const Timers = struct {
         return 1 + remaining / period;
     }
 };
+
+test "enabled mask tracks independent control writes and reset" {
+    var timers: Timers = .{};
+    timers.writeControl(1, 0x80);
+    timers.writeControl(3, 0x84);
+    timers.writeControl(1, 0xc1);
+    try std.testing.expectEqual(@as(u4, 0b1010), timers.enabledMask());
+    timers.writeControl(1, 0);
+    try std.testing.expectEqual(@as(u4, 0b1000), timers.enabledMask());
+    timers = .{};
+    try std.testing.expectEqual(@as(u4, 0), timers.enabledMask());
+}
 
 test "Timer prescaler counts, reloads on overflow, and raises IRQ" {
     var timers: Timers = .{};

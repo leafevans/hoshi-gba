@@ -82,6 +82,25 @@ Scores are read from the suite's full debug-console matrix, not the truncated
 current tree. The ROM-level counts below come from the same build. [timing-model.md](../docs/timing-model.md)
 covers what the remaining gaps need.
 
+## Desktop benchmarks
+
+Build the same driver against both revisions, changing only the core source
+and the output name. Run from the repository root with Zig 0.17.1:
+
+```powershell
+zig build-exe -OReleaseFast --dep hoshi_gba '-Mroot=tools/bench.zig' -OReleaseFast '-Mhoshi_gba=src/root.zig' '-femit-bin=.zig-cache/before.exe'
+# Repeat for the candidate with -femit-bin=.zig-cache/after.exe
+python -B tools/bench.py .zig-cache/before.exe .zig-cache/after.exe --frames 240 --runs 6
+```
+
+The runner alternates both executables, excludes one warm-up per workload,
+and reports median wall time including process startup and hashing. Each run
+hashes every frame, audio samples, registers, timer counters, cycle count and
+(for DMA) destination bytes. Any mismatch stops the comparison. The bundled
+Mode 3 fixture runs alone, with cascading timers, with repeating HBlank DMA,
+and with a square-wave mixer. Use `--rom path/to/suite.gba` for an additional
+no-input replay. Compare only on the same host and architecture.
+
 ## gba-tests profiles
 
 Three pinned upstream checkouts are supported. Fetch the checkout, check out the
