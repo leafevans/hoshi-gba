@@ -56,8 +56,10 @@ pub const Core = struct {
 
     pub fn init(bus: *Bus) Core {
         var core: Core = .{ .bus = bus };
-        // The BIOS hands control to the cartridge at 0x08000000.
+        // The BIOS hands control to the cartridge at 0x08000000 with the
+        // system stack already pointing into IWRAM.
         core.regs[15] = 0x0800_0000;
+        core.regs[13] = 0x0300_7f00;
         return core;
     }
 
