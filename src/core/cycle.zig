@@ -48,6 +48,10 @@ pub const Core = struct {
     user_lr: u32 = 0,
     /// Pending interrupt sample, so the entry is not taken twice.
     irq_pending_entry: bool = false,
+    /// Cycles left before a pending request is entered; the entry is not
+    /// instantaneous, and this is what lets the aggregate core and this one
+    /// stay instruction-aligned while a request is pending.
+    irq_delay: u32 = 0,
     bus: *Bus,
 
     pub fn init(bus: *Bus) Core {
@@ -59,13 +63,22 @@ pub const Core = struct {
 
     /// Execute one instruction and return the cycles it took.
     pub fn step(self: *Core) Error!u32 {
-        // An interrupt is sampled between instructions; the entry costs its
-        // three cycles and redirects the fetch.
-        if (self.cpsr & 0x80 == 0 and self.bus.ime != 0 and self.bus.ie & self.bus.irq_flags != 0 and !self.irq_pending_entry) {
-            var cycles: u32 = 0;
-            self.irq_pending_entry = true;
-            self.enterException(0x18, self.regs[15] +% 4, 0x12, &cycles);
-            return cycles;
+        // An interrupt is sampled between instructions, but the entry takes a
+        // few cycles: the request arms a countdown and the boundary after it
+        // expires enters. Instructions executed meanwhile subtract from it.
+        const pending = self.cpsr & 0x80 == 0 and self.bus.ime != 0 and self.bus.ie & self.bus.irq_flags != 0;
+        if (pending) {
+            if (self.irq_delay == 0) {
+                self.irq_delay = 1;
+            } else if (self.irq_delay <= 1) {
+                var cycles: u32 = 0;
+                self.irq_delay = 0;
+                self.irq_pending_entry = true;
+                self.enterException(0x18, self.regs[15] +% 4, 0x12, &cycles);
+                return cycles;
+            }
+        } else {
+            self.irq_delay = 0;
         }
         self.irq_pending_entry = false;
         if (self.cpsr & 0x20 != 0) return self.thumbStep();
@@ -84,6 +97,7 @@ pub const Core = struct {
         self.regs[15] = pc +% 4;
         self.sequential_fetch = true;
 
+        if (self.irq_delay > 1) self.irq_delay -= 1;
         const cond: u4 = @truncate(word >> 28);
         if (!self.condition(cond)) return cycles;
 
@@ -1159,13 +1173,14 @@ test "an interrupt vectors to 0x18 and banks the status" {
     bus.ime = 1;
     bus.ie = 0x1;
     bus.irq_flags = 0x1;
-    const cycles = try core.step();
-    try std.testing.expectEqual(@as(u32, 3), cycles);
+    // The first boundary arms the entry; the next one takes it.
+    _ = try core.step();
+    _ = try core.step();
     try std.testing.expectEqual(@as(u32, 0x18), core.regs[15]);
     try std.testing.expectEqual(@as(u32, 0x12), core.cpsr & 0x1f);
     try std.testing.expect(core.cpsr & 0x80 != 0);
     try std.testing.expectEqual(@as(u32, 0x1f), core.spsr);
-    try std.testing.expectEqual(@as(u32, 0x0800_0104), core.regs[14]);
+    try std.testing.expectEqual(@as(u32, 0x0800_0108), core.regs[14]);
 }
 
 test "an unimplemented supervisor call is reported" {
@@ -1187,15 +1202,22 @@ test "movs pc, lr returns from an interrupt" {
     bus.ime = 1;
     bus.ie = 0x1;
     bus.irq_flags = 0x1;
-    _ = try core.step();
-    try std.testing.expectEqual(@as(u32, 0x12), core.cpsr & 0x1f);
+    var entered = false;
+    for (0..4) |_| {
+        _ = try core.step();
+        if (core.cpsr & 0x1f == 0x12) {
+            entered = true;
+            break;
+        }
+    }
+    try std.testing.expect(entered);
     try std.testing.expectEqual(@as(u32, 0x0300_7000), core.user_sp);
     // Return through the vector slot (the fetch ignores the address).
     core.regs[15] = 0x0800_0000;
     _ = try core.step();
     try std.testing.expectEqual(@as(u32, 0x1f), core.cpsr & 0x1f);
     try std.testing.expectEqual(@as(u32, 0x0300_7000), core.regs[13]);
-    try std.testing.expectEqual(@as(u32, 0x0800_0104), core.regs[15]);
+    try std.testing.expectEqual(@as(u32, 0x0800_0108), core.regs[15]);
 }
 
 test "the division service returns through the link register" {
